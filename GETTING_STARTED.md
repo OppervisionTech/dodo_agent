@@ -20,8 +20,15 @@ Guia para instalar o agente em qualquer servidor e começar a observar sua aplic
 ### Linux (recomendado)
 
 ```bash
-curl -fsSL https://get.aegisops.io/agent | sudo bash \
+# Copie versão, URL e SHA256 exatos do onboarding do portal (manifesto do ambiente).
+VERSION=v0.3.5
+BASE=https://github.com/OppervisionTech/dodo-agent-releases/releases/download/$VERSION
+curl -fsSL "$BASE/get.sh" -o get.sh
+curl -fsSL "$BASE/get.sh.sha256" | sha256sum --check -
+sudo bash get.sh --version "$VERSION" \
   --mode server \
+  --endpoint ENDPOINT_GRPC_DO_PORTAL \
+  --enrollment-endpoint URL_ENROLLMENT_DO_PORTAL \
   --api-key aegis_sk_SUA_KEY_AQUI
 ```
 
@@ -49,8 +56,15 @@ Os dois últimos volumes mantêm a identidade do host entre recriações do cont
 ### Kubernetes
 
 ```bash
-curl -fsSL https://get.aegisops.io/agent | bash \
+# Copie versão, URL e SHA256 exatos do onboarding do portal (manifesto do ambiente).
+VERSION=v0.3.5
+BASE=https://github.com/OppervisionTech/dodo-agent-releases/releases/download/$VERSION
+curl -fsSL "$BASE/get.sh" -o get.sh
+curl -fsSL "$BASE/get.sh.sha256" | sha256sum --check -
+bash get.sh --version "$VERSION" \
   --mode k8s \
+  --endpoint ENDPOINT_GRPC_DO_PORTAL \
+  --enrollment-endpoint URL_ENROLLMENT_DO_PORTAL \
   --api-key aegis_sk_SUA_KEY_AQUI \
   --namespace dodo
 ```
