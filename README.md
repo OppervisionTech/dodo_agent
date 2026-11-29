@@ -24,7 +24,7 @@ A single Rust binary that runs on every monitored host, collects all telemetry s
 | Security & Ports | 15 s | inotify, eBPF, auditd |
 | TLS Certificates | 1 h | /etc/ssl, K8s secrets |
 | Logs & Journaling | streaming | journald, syslog, app logs |
-| OTEL Passthrough | continuous | localhost:4317/4318 |
+| OTEL Passthrough | continuous | localhost:4317/4318 (`DODO_OTEL_BIND_HOST` for private/bridge IP) |
 | Kubernetes & Containers | 15 s | K8s API, cAdvisor |
 | Inventory & Identity | boot + 1 h | /etc, IMDSv2, WMI |
 | Self-metrics | 30 s | internal counters |
