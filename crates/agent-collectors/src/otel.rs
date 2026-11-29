@@ -33,8 +33,52 @@ use crate::helpers;
 // Constants
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 const GRPC_LISTEN_ADDR: &str = "127.0.0.1:4317";
+#[cfg(test)]
 const HTTP_LISTEN_ADDR: &str = "127.0.0.1:4318";
+const GRPC_PORT: u16 = 4317;
+const HTTP_PORT: u16 = 4318;
+
+/// Env var that lets containers on the same host reach the receiver, e.g.
+/// `DODO_OTEL_BIND_HOST=172.17.0.1` (docker0 bridge). Only loopback or
+/// private (RFC1918 / IPv6 ULA) addresses are accepted: the receiver has no
+/// auth, so it must never be exposed on 0.0.0.0 or a public interface.
+pub const OTEL_BIND_HOST_ENV: &str = "DODO_OTEL_BIND_HOST";
+
+/// Returns true when `ip` is safe to bind the unauthenticated receiver on.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn is_allowed_bind_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// Resolves the bind IP from an optional override, falling back to loopback
+/// when unset, unparsable, or not private.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn resolve_bind_ip(raw: Option<&str>) -> std::net::IpAddr {
+    let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => loopback,
+        Some(v) => match v.parse::<std::net::IpAddr>() {
+            Ok(ip) if is_allowed_bind_ip(ip) => ip,
+            _ => {
+                warn!(
+                    value = v,
+                    "{OTEL_BIND_HOST_ENV} must be a loopback or private IP; using 127.0.0.1"
+                );
+                loopback
+            }
+        },
+    }
+}
+
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn bind_ip() -> std::net::IpAddr {
+    resolve_bind_ip(std::env::var(OTEL_BIND_HOST_ENV).ok().as_deref())
+}
 const BUFFER_CAPACITY: usize = 10_000;
 const CAPACITY_REJECTION: &str = "receiver capacity exceeded";
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -832,12 +876,12 @@ mod grpc_server {
         shared: Arc<OtelShared>,
         cancel: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let addr: SocketAddr = GRPC_LISTEN_ADDR.parse()?;
+        let addr = SocketAddr::new(bind_ip(), GRPC_PORT);
 
-        // Validate bind address is localhost
+        // Validate bind address is loopback or private
         assert!(
-            addr.ip().is_loopback(),
-            "OTEL gRPC MUST bind to loopback only"
+            is_allowed_bind_ip(addr.ip()),
+            "OTEL gRPC MUST bind to loopback or a private address only"
         );
 
         let handler = Arc::new(OtlpGrpc {
@@ -1066,11 +1110,11 @@ mod http_server {
         shared: Arc<OtelShared>,
         cancel: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let addr: SocketAddr = HTTP_LISTEN_ADDR.parse()?;
+        let addr = SocketAddr::new(bind_ip(), HTTP_PORT);
 
         assert!(
-            addr.ip().is_loopback(),
-            "OTEL HTTP MUST bind to loopback only"
+            is_allowed_bind_ip(addr.ip()),
+            "OTEL HTTP MUST bind to loopback or a private address only"
         );
 
         let app = axum::Router::new()
@@ -1381,8 +1425,9 @@ impl OtelCollector {
             });
 
             info!(
-                grpc_addr = GRPC_LISTEN_ADDR,
-                http_addr = HTTP_LISTEN_ADDR,
+                bind_ip = %bind_ip(),
+                grpc_port = GRPC_PORT,
+                http_port = HTTP_PORT,
                 rate_limit = rate_limit,
                 buffer_capacity = BUFFER_CAPACITY,
                 "OTEL passthrough collector started"
@@ -1591,6 +1636,27 @@ mod tests {
     fn listen_addresses_are_localhost() {
         assert!(GRPC_LISTEN_ADDR.starts_with("127.0.0.1"));
         assert!(HTTP_LISTEN_ADDR.starts_with("127.0.0.1"));
+        assert!(GRPC_LISTEN_ADDR.ends_with(&GRPC_PORT.to_string()));
+        assert!(HTTP_LISTEN_ADDR.ends_with(&HTTP_PORT.to_string()));
+    }
+
+    #[test]
+    fn bind_host_override_only_accepts_private_addresses() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_bind_ip(None), lo);
+        assert_eq!(resolve_bind_ip(Some("")), lo);
+        assert_eq!(
+            resolve_bind_ip(Some("172.17.0.1")),
+            "172.17.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_bind_ip(Some("10.0.0.5")),
+            "10.0.0.5".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(resolve_bind_ip(Some("0.0.0.0")), lo);
+        assert_eq!(resolve_bind_ip(Some("8.8.8.8")), lo);
+        assert_eq!(resolve_bind_ip(Some("::")), lo);
+        assert_eq!(resolve_bind_ip(Some("garbage")), lo);
     }
 
     #[test]
