@@ -4,10 +4,69 @@
 //! so that downstream workers can deserialize them directly.
 
 use std::collections::HashMap;
+use std::sync::RwLock;
 use std::time::SystemTime;
 
 use agent_core::{Envelope, SignalType};
 use prost::Message;
+
+// ---------------------------------------------------------------------------
+// Unified env/version tags
+// ---------------------------------------------------------------------------
+
+/// Source keys per tag, canonical name first. Mirrors the downstream workers
+/// (log-worker `tags.go`, metric-worker `tags.go`).
+pub(crate) const UNIFIED_TAG_KEYS: [(&str, &[&str]); 2] = [
+    (
+        "env",
+        &[
+            "env",
+            "deployment.environment.name",
+            "deployment.environment",
+            "k8s.pod.labels.app.kubernetes.io/environment",
+            "app.kubernetes.io/environment",
+            "environment",
+        ],
+    ),
+    (
+        "version",
+        &[
+            "version",
+            "service.version",
+            "k8s.pod.labels.app.kubernetes.io/version",
+            "app.kubernetes.io/version",
+        ],
+    ),
+];
+
+/// Configured `env` and `version`, in `UNIFIED_TAG_KEYS` order.
+static AGENT_TAGS: RwLock<[Option<String>; 2]> = RwLock::new([None, None]);
+
+/// Set the agent-wide `env` / `version` added to traces, metrics and logs.
+pub fn set_agent_tags(env: Option<String>, version: Option<String>) {
+    let clean = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+    *AGENT_TAGS.write().unwrap_or_else(|e| e.into_inner()) = [clean(env), clean(version)];
+}
+
+fn apply_unified_tags(map: &mut HashMap<String, String>) {
+    let tags = AGENT_TAGS.read().unwrap_or_else(|e| e.into_inner());
+    fill_tags(map, &tags);
+}
+
+/// Set `env` / `version` where missing: from the signal's own attributes if it
+/// carries an equivalent key, else from the agent config.
+fn fill_tags(map: &mut HashMap<String, String>, defaults: &[Option<String>; 2]) {
+    for ((tag, keys), default) in UNIFIED_TAG_KEYS.iter().zip(defaults) {
+        let value = keys
+            .iter()
+            .find_map(|k| map.get(*k).filter(|v| !v.trim().is_empty()))
+            .or(default.as_ref())
+            .cloned();
+        if let Some(value) = value {
+            map.insert(tag.to_string(), value);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Protobuf types matching dodo.proto.v1
@@ -153,10 +212,11 @@ pub fn metric_envelope(
     metric_type: &str,
 ) -> Envelope {
     let ts = now_unix_ns();
-    let label_map: HashMap<String, String> = labels
+    let mut label_map: HashMap<String, String> = labels
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    apply_unified_tags(&mut label_map);
 
     let mt = match metric_type {
         "gauge" => MetricType::Gauge,
@@ -198,10 +258,11 @@ pub fn log_envelope(
     span_id: Option<&str>,
 ) -> Envelope {
     let ts = now_unix_ns();
-    let fields: HashMap<String, String> = attributes
+    let mut fields: HashMap<String, String> = attributes
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    apply_unified_tags(&mut fields);
 
     let payload = LogPayload {
         message: message.to_string(),
@@ -351,10 +412,11 @@ pub fn trace_envelope(
     status_code: &str,
 ) -> Envelope {
     let ts = now_unix_ns();
-    let attr_map: HashMap<String, String> = attributes
+    let mut attr_map: HashMap<String, String> = attributes
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    apply_unified_tags(&mut attr_map);
 
     let payload = serde_json::json!({
         "trace_id": trace_id,
@@ -400,6 +462,24 @@ mod tests {
         assert!((parsed.value - 42.5).abs() < f64::EPSILON);
         assert_eq!(parsed.metric_type, MetricType::Gauge as i32);
         assert_eq!(parsed.labels.get("host").unwrap(), "h1");
+    }
+
+    #[test]
+    fn unified_tags_prefer_signal_attributes_over_agent_config() {
+        let config = [Some("prod".to_string()), Some("1.0".to_string())];
+
+        let mut map = HashMap::new();
+        fill_tags(&mut map, &config);
+        assert_eq!(map["env"], "prod");
+        assert_eq!(map["version"], "1.0");
+
+        let mut map = HashMap::from([
+            ("deployment.environment".to_string(), "staging".to_string()),
+            ("service.version".to_string(), "2.0".to_string()),
+        ]);
+        fill_tags(&mut map, &config);
+        assert_eq!(map["env"], "staging");
+        assert_eq!(map["version"], "2.0");
     }
 
     #[test]

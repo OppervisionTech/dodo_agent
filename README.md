@@ -85,6 +85,8 @@ cargo clippy --features linux
 
 The agent reads a YAML config file (default: `/etc/aegis/agent.yaml`). See [`config/agent.yaml`](config/agent.yaml) for the default configuration.
 
+Optional `env` and `version` (or `DODO_ENV` / `DODO_VERSION`, which override the file) tag every OTLP and agent-native trace, metric and log, so queries such as `env:production version:1.4.2` work. Resource attributes sent by the app (`deployment.environment`, `service.version`) take precedence. Changing them requires a restart. Envelopes submitted through the native SDK batch API are forwarded unchanged.
+
 Key behaviors:
 - **Batching**: flush every 5 s or 500 envelopes (whichever comes first)
 - **Disk buffer**: 512 MB local buffer when ingestor is unreachable, priority-ordered drain (security > heartbeat > metrics > logs)

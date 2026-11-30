@@ -115,6 +115,8 @@ async fn main() -> Result<()> {
         platform_info.os_family.clone(),
     ));
 
+    agent_collectors::helpers::set_agent_tags(config.env.clone(), config.version.clone());
+
     // Initialize redaction engine
     let redaction_engine = Arc::new(
         agent_core::RedactionEngine::new(&config.redaction_patterns)
