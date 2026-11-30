@@ -335,11 +335,11 @@ pub(crate) mod otlp {
         pub attributes: Vec<KeyValue>,
         #[prost(fixed64, tag = "3")]
         pub time_unix_nano: u64,
-        #[prost(uint64, tag = "4")]
+        #[prost(fixed64, tag = "4")]
         pub count: u64,
         #[prost(double, optional, tag = "5")]
         pub sum: Option<f64>,
-        #[prost(uint64, repeated, tag = "6")]
+        #[prost(fixed64, repeated, tag = "6")]
         pub bucket_counts: Vec<u64>,
         #[prost(double, repeated, tag = "7")]
         pub explicit_bounds: Vec<f64>,
@@ -1668,6 +1668,74 @@ mod tests {
             u64::MAX
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    // Wire bytes are built by hand from the opentelemetry-proto definitions, so
+    // a wrong type in the structs above cannot also hide in the test encoder.
+    fn len_field(tag: u8, body: &[u8]) -> Vec<u8> {
+        assert!(tag < 16 && body.len() < 128);
+        [&[tag << 3 | 2, body.len() as u8], body].concat()
+    }
+    fn i64_field(tag: u8, le: [u8; 8]) -> Vec<u8> {
+        [&[tag << 3 | 1][..], &le].concat()
+    }
+    fn metric_request(name: &str, data_tag: u8, data_point: &[u8]) -> Vec<u8> {
+        let data = len_field(1, data_point);
+        let metric = [len_field(1, name.as_bytes()), len_field(data_tag, &data)].concat();
+        len_field(1, &len_field(2, &len_field(2, &metric)))
+    }
+
+    #[test]
+    fn decodes_spec_encoded_histogram() {
+        let point = [
+            i64_field(2, 1u64.to_le_bytes()),   // start_time_unix_nano
+            i64_field(3, 2u64.to_le_bytes()),   // time_unix_nano
+            i64_field(4, 3u64.to_le_bytes()),   // count: fixed64
+            i64_field(5, 7.5f64.to_le_bytes()), // sum
+            // bucket_counts: packed fixed64
+            len_field(6, &[1u64.to_le_bytes(), 2u64.to_le_bytes()].concat()),
+            len_field(7, &5f64.to_le_bytes()), // explicit_bounds
+        ]
+        .concat();
+        let req =
+            otlp::ExportMetricsServiceRequest::decode(&metric_request("latency", 9, &point)[..])
+                .expect("spec-correct histogram must decode");
+
+        let Some(otlp::metric::Data::Histogram(hist)) =
+            &req.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!("expected histogram");
+        };
+        let dp = &hist.data_points[0];
+        assert_eq!((dp.time_unix_nano, dp.count), (2, 3));
+        assert_eq!(dp.bucket_counts, [1, 2]);
+        assert_eq!(dp.explicit_bounds, [5.0]);
+
+        let values: Vec<(String, f64)> = convert_metrics(&req)
+            .iter()
+            .map(|e| {
+                let p = MetricPayload::decode(&e.payload[..]).unwrap();
+                (p.name, p.value)
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [("latency.sum".into(), 7.5), ("latency.count".into(), 3.0)]
+        );
+    }
+
+    #[test]
+    fn decodes_spec_encoded_integer_gauge() {
+        let point = [
+            i64_field(3, 2u64.to_le_bytes()),    // time_unix_nano
+            i64_field(6, (-4i64).to_le_bytes()), // as_int: sfixed64
+        ]
+        .concat();
+        let req =
+            otlp::ExportMetricsServiceRequest::decode(&metric_request("delta", 5, &point)[..])
+                .unwrap();
+        let payload = MetricPayload::decode(&convert_metrics(&req)[0].payload[..]).unwrap();
+        assert_eq!(payload.value, -4.0);
     }
 
     #[test]
