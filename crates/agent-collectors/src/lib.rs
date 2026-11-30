@@ -14,6 +14,7 @@ pub mod disk;
 pub mod heartbeat;
 pub mod inventory;
 pub mod kubernetes;
+mod kubernetes_state;
 pub mod logs;
 pub mod memory;
 pub mod network;
