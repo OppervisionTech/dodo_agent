@@ -11,7 +11,9 @@
 //!    the same rollout; the backend deduplicates on (workload, revision).
 //! 2. **Pod resources on this node** — requests, limits and usage (from
 //!    metrics.k8s.io) per container, the input for container rightsizing.
-//! 3. **This node** — allocatable CPU/memory and its instance type, so cost
+//! 3. **Cluster object state** — Deployment replicas, HPAs and PVCs, from one
+//!    agent only (see `kubernetes_state`).
+//! 4. **This node** — allocatable CPU/memory and its instance type, so cost
 //!    can be attributed to workloads.
 //!
 //! # SECURITY
@@ -27,6 +29,8 @@ use std::time::Duration;
 use agent_core::{Collector, CollectorError, Envelope, SignalType};
 use agent_platform::Platform;
 use serde_json::{json, Value};
+
+use crate::kubernetes_state;
 
 const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 /// Pod/node resource metrics every Nth tick (15s ticks → once a minute).
@@ -133,7 +137,9 @@ pub struct KubernetesCollector {
 impl KubernetesCollector {
     pub fn new(platform: Arc<dyn Platform>) -> Self {
         let in_kubernetes = std::env::var("KUBERNETES_SERVICE_HOST").is_ok();
-        let pod_name = std::env::var("HOSTNAME").ok();
+        let pod_name = std::env::var("POD_NAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok();
         let namespace = std::env::var("POD_NAMESPACE")
             .or_else(|_| std::env::var("KUBERNETES_NAMESPACE"))
             .ok();
@@ -215,6 +221,56 @@ impl KubernetesCollector {
             .into_iter()
             .map(|w| rollout_envelope(&w, previous.get(&w.key())))
             .collect()
+    }
+
+    /// Every item of a list, following `continue` (bounded).
+    async fn list_all(&self, api: &K8sApi, path: &str) -> Result<Value, CollectorError> {
+        let mut items = Vec::new();
+        let mut next = String::new();
+        for _ in 0..20 {
+            let mut page = api.get(&format!("{path}{next}")).await?;
+            if let Some(Value::Array(page_items)) = page.get_mut("items").map(Value::take) {
+                items.extend(page_items);
+            }
+            match page.pointer("/metadata/continue").and_then(Value::as_str) {
+                Some(token) if !token.is_empty() => next = format!("&continue={token}"),
+                _ => break,
+            }
+        }
+        Ok(json!({ "items": items }))
+    }
+
+    async fn scan_state(&self, api: &K8sApi) -> Vec<Envelope> {
+        if let (Some(ns), Some(pod)) = (self.namespace.as_deref(), self.pod_name.as_deref()) {
+            let path = format!("/api/v1/namespaces/{ns}/pods?limit=500");
+            match self.list_all(api, &path).await {
+                Ok(pods) if !kubernetes_state::is_reporter(&pods, pod) => return Vec::new(),
+                Ok(_) => {}
+                // Without knowing, stay quiet rather than report N times.
+                Err(e) => {
+                    tracing::debug!(error = %e, "reporter election failed");
+                    return Vec::new();
+                }
+            }
+        }
+        type Build = fn(&Value) -> Vec<Envelope>;
+        let sources: [(&str, Build); 3] = [
+            (
+                kubernetes_state::DEPLOYMENTS_PATH,
+                kubernetes_state::deployment_metrics,
+            ),
+            (kubernetes_state::HPA_PATH, kubernetes_state::hpa_metrics),
+            (kubernetes_state::PVC_PATH, kubernetes_state::pvc_metrics),
+        ];
+        let mut out = Vec::new();
+        for (path, build) in sources {
+            // Each kind on its own: an older ClusterRole may not allow all.
+            match self.list_all(api, path).await {
+                Ok(list) => out.extend(build(&list)),
+                Err(e) => tracing::debug!(error = %e, "cluster state list failed"),
+            }
+        }
+        out
     }
 
     async fn scan_resources(&self, api: &K8sApi, node: &str) -> Vec<Envelope> {
@@ -305,6 +361,7 @@ impl Collector for KubernetesCollector {
 
             let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
             if tick % RESOURCES_EVERY == 0 {
+                envelopes.extend(self.scan_state(api).await);
                 if let Some(node) = self.node_name.as_deref() {
                     envelopes.extend(self.scan_resources(api, node).await);
                 }
@@ -856,6 +913,22 @@ pub(crate) fn pod_resource_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cluster state against a real API server through `kubectl proxy`.
+    #[tokio::test]
+    #[ignore = "needs a cluster: K8S_PROXY_URL=http://127.0.0.1:8001"]
+    async fn live_cluster_state() {
+        let api = K8sApi {
+            base: std::env::var("K8S_PROXY_URL").expect("K8S_PROXY_URL"),
+            token: String::new(),
+            client: reqwest::Client::new(),
+        };
+        let mut c = KubernetesCollector::new(Arc::from(agent_platform::create_platform()));
+        c.namespace = None; // no DaemonSet around: report
+        for env in c.scan_state(&api).await {
+            crate::helpers::print_metric(&env);
+        }
+    }
     use agent_platform::common::MockPlatform;
 
     #[tokio::test]

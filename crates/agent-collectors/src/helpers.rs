@@ -244,6 +244,19 @@ pub fn metric_envelope(
     }
 }
 
+/// Prints a metric envelope; used by the `--ignored` live tests.
+#[cfg(test)]
+pub(crate) fn print_metric(env: &Envelope) {
+    let m = MetricPayload::decode(env.payload.as_slice()).expect("metric payload");
+    let mut labels: Vec<_> = m
+        .labels
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "host_id" | "host"))
+        .collect();
+    labels.sort();
+    println!("{} = {} {:?}", m.name, m.value, labels);
+}
+
 // ---------------------------------------------------------------------------
 // Log envelope
 // ---------------------------------------------------------------------------
