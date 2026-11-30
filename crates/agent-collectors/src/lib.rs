@@ -26,8 +26,16 @@ pub mod self_metrics;
 // Feature-gated collectors (HU260-263)
 #[cfg(feature = "docker")]
 pub mod docker;
+#[cfg(feature = "kafka-collector")]
+pub mod kafka;
+#[cfg(feature = "kafka-collector")]
+mod kafka_protocol;
 #[cfg(feature = "mongodb")]
 pub mod mongodb_collector;
+#[cfg(feature = "mysql-collector")]
+pub mod mysql;
+#[cfg(feature = "nginx")]
+pub mod nginx;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "redis-collector")]
@@ -50,8 +58,14 @@ pub use self_metrics::SelfMetricsCollector;
 
 #[cfg(feature = "docker")]
 pub use docker::DockerCollector;
+#[cfg(feature = "kafka-collector")]
+pub use kafka::KafkaCollector;
 #[cfg(feature = "mongodb")]
 pub use mongodb_collector::MongodbCollector;
+#[cfg(feature = "mysql-collector")]
+pub use mysql::MysqlCollector;
+#[cfg(feature = "nginx")]
+pub use nginx::NginxCollector;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresCollector;
 #[cfg(feature = "redis-collector")]

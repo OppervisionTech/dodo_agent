@@ -122,3 +122,23 @@ collectors:
     interval_seconds: 10
     # Set DODO_AGENT_REDIS_URL env var to activate.
     # Example: redis://:password@localhost:6379
+
+  - name: nginx
+    enabled: true
+    interval_seconds: 15
+    # Set DODO_AGENT_NGINX_URL env var to activate (stub_status page).
+    # Example: http://127.0.0.1:8080/nginx_status
+
+  - name: mysql
+    enabled: true
+    interval_seconds: 15
+    # Set DODO_AGENT_MYSQL_DSN env var to activate.
+    # Example: mysql://dodo_monitor:password@localhost:3306/
+    # Grant: SELECT ON performance_schema.*
+
+  - name: kafka
+    enabled: true
+    interval_seconds: 30
+    # Set DODO_AGENT_KAFKA_BROKERS env var to activate (PLAINTEXT only).
+    # Example: kafka-1:9092,kafka-2:9092
+    # Set it on ONE agent per Kafka cluster.

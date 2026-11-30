@@ -66,6 +66,8 @@ axum = "0.7"
 # Database clients (feature-gated in agent-collectors)
 tokio-postgres = "0.7"
 mongodb = "3"
+# rustls + ring: no C TLS library to cross-compile.
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
 
 # TLS
 rustls = "0.23"
@@ -105,6 +107,9 @@ docker = ["agent-collectors/docker"]
 postgres = ["agent-collectors/postgres"]
 mongodb = ["agent-collectors/mongodb"]
 redis-collector = ["agent-collectors/redis-collector"]
+nginx = ["agent-collectors/nginx"]
+kafka-collector = ["agent-collectors/kafka-collector"]
+mysql-collector = ["agent-collectors/mysql-collector"]
 
 linux = [
     "agent-platform/linux",
@@ -115,6 +120,9 @@ linux = [
     "postgres",
     "mongodb",
     "redis-collector",
+    "nginx",
+    "kafka-collector",
+    "mysql-collector",
     "dep:agent-ebpf",
 ]
 windows = [
@@ -124,12 +132,17 @@ windows = [
     "postgres",
     "mongodb",
     "redis-collector",
+    "nginx",
+    "kafka-collector",
+    "mysql-collector",
 ]
 lite = [
     "otel",
     "agent-platform/lite",
     "docker",
     "redis-collector",
+    "nginx",
+    "kafka-collector",
 ]
 
 [dependencies]

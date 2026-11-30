@@ -373,6 +373,24 @@ fn default_collectors() -> Vec<CollectorLocalConfig> {
             interval_seconds: 10,
             parameters: Default::default(),
         },
+        CollectorLocalConfig {
+            name: "nginx".into(),
+            enabled: true,
+            interval_seconds: 15,
+            parameters: Default::default(),
+        },
+        CollectorLocalConfig {
+            name: "mysql".into(),
+            enabled: true,
+            interval_seconds: 15,
+            parameters: Default::default(),
+        },
+        CollectorLocalConfig {
+            name: "kafka".into(),
+            enabled: true,
+            interval_seconds: 30,
+            parameters: Default::default(),
+        },
     ]
 }
 
