@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6](https://github.com/OppervisionTech/dodo_agent/compare/v0.3.5...v0.3.6) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** url 2.5.9 (RUSTSEC-2026-0592) ([f3908e7](https://github.com/OppervisionTech/dodo_agent/commit/f3908e7cee4726e30eac6a0f33d6bb35325e13bc))
+* **otel:** decode OTLP histogram count and buckets as fixed64 ([b49f563](https://github.com/OppervisionTech/dodo_agent/commit/b49f563929c3795d5c38a40afa6e4190d40e2df3))
+
 ## [Unreleased]
 
 ## [0.3.5] - 2026-11-16
