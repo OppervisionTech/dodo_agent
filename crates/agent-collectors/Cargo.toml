@@ -12,6 +12,9 @@ docker = []
 postgres = ["dep:tokio-postgres"]
 mongodb = ["dep:mongodb"]
 redis-collector = []
+nginx = []
+kafka-collector = []
+mysql-collector = ["dep:mysql_async"]
 
 [dependencies]
 agent-core = { workspace = true }
@@ -46,6 +49,7 @@ http-body-util = { version = "0.1", optional = true }
 # Database clients (optional, feature-gated)
 tokio-postgres = { workspace = true, optional = true }
 mongodb = { workspace = true, optional = true }
+mysql_async = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }

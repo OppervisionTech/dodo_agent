@@ -519,6 +519,18 @@ collectors:
   - name: redis
     enabled: false
     interval_seconds: 10
+
+  - name: nginx
+    enabled: false
+    interval_seconds: 15
+
+  - name: mysql
+    enabled: false
+    interval_seconds: 15
+
+  - name: kafka
+    enabled: false
+    interval_seconds: 30
 YAML
   ok "Config written: ${CONFIG_DIR}/agent.yaml"
 }
@@ -641,6 +653,18 @@ collectors:
   - name: redis
     enabled: false
     interval_seconds: 10
+
+  - name: nginx
+    enabled: false
+    interval_seconds: 15
+
+  - name: mysql
+    enabled: false
+    interval_seconds: 15
+
+  - name: kafka
+    enabled: false
+    interval_seconds: 30
 YAML
   ok "Dev config written: ${config_file}"
 }

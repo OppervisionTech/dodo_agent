@@ -639,6 +639,26 @@ fn register_collectors(
                     agent_state.host_id.clone(),
                 )));
             }
+            #[cfg(feature = "nginx")]
+            "nginx" => {
+                registry.register(Box::new(agent_collectors::NginxCollector::new(
+                    agent_state.host_id.clone(),
+                    agent_state.hostname.clone(),
+                )));
+            }
+            #[cfg(feature = "mysql-collector")]
+            "mysql" => {
+                registry.register(Box::new(agent_collectors::MysqlCollector::new(
+                    agent_state.host_id.clone(),
+                    agent_state.hostname.clone(),
+                )));
+            }
+            #[cfg(feature = "kafka-collector")]
+            "kafka" => {
+                registry.register(Box::new(agent_collectors::KafkaCollector::new(
+                    agent_state.host_id.clone(),
+                )));
+            }
             #[cfg(feature = "redis-collector")]
             "redis" => {
                 registry.register(Box::new(agent_collectors::RedisCollector::new(
