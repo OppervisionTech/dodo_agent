@@ -613,7 +613,7 @@ fn convert_traces(req: &otlp::ExportTraceServiceRequest) -> Vec<Envelope> {
                     .unwrap_or("UNSET");
 
                 let mut attrs: Vec<(&str, &str)> = Vec::new();
-                let attr_strings: Vec<(String, String)> = span
+                let mut attr_strings: Vec<(String, String)> = span
                     .attributes
                     .iter()
                     .filter_map(|kv| {
@@ -634,6 +634,7 @@ fn convert_traces(req: &otlp::ExportTraceServiceRequest) -> Vec<Envelope> {
                         })
                     })
                     .collect();
+                push_resource_tags(resource_attrs, &mut attr_strings);
                 for (k, v) in &attr_strings {
                     attrs.push((k.as_str(), v.as_str()));
                 }
@@ -674,7 +675,8 @@ fn convert_metrics(req: &otlp::ExportMetricsServiceRequest) -> Vec<Envelope> {
                 match &metric.data {
                     Some(otlp::metric::Data::Gauge(gauge)) => {
                         for dp in &gauge.data_points {
-                            let (value, labels) = extract_number_dp(dp, &service_name);
+                            let (value, labels) =
+                                extract_number_dp(dp, &service_name, resource_attrs);
                             let label_refs: Vec<(&str, &str)> = labels
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -690,7 +692,8 @@ fn convert_metrics(req: &otlp::ExportMetricsServiceRequest) -> Vec<Envelope> {
                     Some(otlp::metric::Data::Sum(sum)) => {
                         let mtype = if sum.is_monotonic { "counter" } else { "gauge" };
                         for dp in &sum.data_points {
-                            let (value, labels) = extract_number_dp(dp, &service_name);
+                            let (value, labels) =
+                                extract_number_dp(dp, &service_name, resource_attrs);
                             let label_refs: Vec<(&str, &str)> = labels
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -708,6 +711,7 @@ fn convert_metrics(req: &otlp::ExportMetricsServiceRequest) -> Vec<Envelope> {
                             let mut labels: Vec<(String, String)> =
                                 dp.attributes.iter().filter_map(kv_to_string_pair).collect();
                             labels.push(("service.name".to_string(), service_name.clone()));
+                            push_resource_tags(resource_attrs, &mut labels);
                             let label_refs: Vec<(&str, &str)> = labels
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -776,6 +780,7 @@ fn convert_logs(req: &otlp::ExportLogsServiceRequest) -> Vec<Envelope> {
                     .filter_map(kv_to_string_pair)
                     .collect();
                 attrs.push(("service.name".to_string(), service_name.clone()));
+                push_resource_tags(resource_attrs, &mut attrs);
                 let attr_refs: Vec<(&str, &str)> = attrs
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -809,6 +814,7 @@ fn convert_logs(req: &otlp::ExportLogsServiceRequest) -> Vec<Envelope> {
 fn extract_number_dp(
     dp: &otlp::NumberDataPoint,
     service_name: &str,
+    resource_attrs: &[otlp::KeyValue],
 ) -> (f64, Vec<(String, String)>) {
     let value = match &dp.value {
         Some(otlp::number_data_point::Value::AsDouble(d)) => *d,
@@ -818,7 +824,25 @@ fn extract_number_dp(
     let mut labels: Vec<(String, String)> =
         dp.attributes.iter().filter_map(kv_to_string_pair).collect();
     labels.push(("service.name".to_string(), service_name.to_string()));
+    push_resource_tags(resource_attrs, &mut labels);
     (value, labels)
+}
+
+/// Carry the app's resource env/version (e.g. `deployment.environment`,
+/// `service.version`) as `env`/`version`, so it wins over the agent config.
+/// The record's own attributes win over the resource.
+fn push_resource_tags(resource_attrs: &[otlp::KeyValue], attrs: &mut Vec<(String, String)>) {
+    for (tag, keys) in helpers::UNIFIED_TAG_KEYS {
+        if attrs.iter().any(|(k, _)| keys.contains(&k.as_str())) {
+            continue;
+        }
+        let value = keys
+            .iter()
+            .find_map(|k| otlp::get_attribute(resource_attrs, k).filter(|v| !v.is_empty()));
+        if let Some(value) = value {
+            attrs.push((tag.to_string(), value));
+        }
+    }
 }
 
 fn kv_to_string_pair(kv: &otlp::KeyValue) -> Option<(String, String)> {

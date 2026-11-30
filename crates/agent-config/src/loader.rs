@@ -27,6 +27,12 @@ pub fn load_or_default(path: &str) -> ConfigResult<LocalAgentConfig> {
     if let Ok(endpoint) = std::env::var("DODO_ENROLLMENT_ENDPOINT") {
         config.enrollment_endpoint = endpoint;
     }
+    if let Ok(env) = std::env::var("DODO_ENV") {
+        config.env = Some(env);
+    }
+    if let Ok(version) = std::env::var("DODO_VERSION") {
+        config.version = Some(version);
+    }
     validate(&config)?;
     Ok(config)
 }

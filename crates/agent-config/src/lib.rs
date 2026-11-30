@@ -33,6 +33,13 @@ pub struct LocalAgentConfig {
     pub collectors: Vec<CollectorLocalConfig>,
     #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
+    /// Deployment environment (e.g. "production"), sent as the `env` tag on
+    /// traces, metrics and logs. `DODO_ENV` overrides it.
+    #[serde(default)]
+    pub env: Option<String>,
+    /// Deployed version, sent as the `version` tag. `DODO_VERSION` overrides it.
+    #[serde(default)]
+    pub version: Option<String>,
     #[serde(default)]
     pub redaction_patterns: Vec<String>,
     #[serde(default = "default_config_pull_interval")]
@@ -107,6 +114,8 @@ impl Default for LocalAgentConfig {
             logging: LoggingLocalConfig::default(),
             collectors: default_collectors(),
             labels: std::collections::HashMap::new(),
+            env: None,
+            version: None,
             redaction_patterns: Vec::new(),
             config_pull_interval_seconds: 60,
             agent_id_path: default_agent_id_path(),
@@ -371,7 +380,7 @@ fn default_collectors() -> Vec<CollectorLocalConfig> {
 pub fn is_hot_reloadable(field: &str) -> bool {
     matches!(
         field,
-        "collectors" | "labels" | "buffer" | "logging" | "redaction_patterns"
+        "collectors" | "labels" | "env" | "version" | "buffer" | "logging" | "redaction_patterns"
     )
 }
 

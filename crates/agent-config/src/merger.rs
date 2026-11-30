@@ -14,6 +14,14 @@ pub fn merge(local: &LocalAgentConfig, remote: &LocalAgentConfig) -> LocalAgentC
         merged.labels = remote.labels.clone();
     }
 
+    if remote.env.is_some() {
+        merged.env = remote.env.clone();
+    }
+
+    if remote.version.is_some() {
+        merged.version = remote.version.clone();
+    }
+
     if !remote.redaction_patterns.is_empty() {
         merged.redaction_patterns = remote.redaction_patterns.clone();
     }
