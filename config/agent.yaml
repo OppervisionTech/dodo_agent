@@ -29,6 +29,12 @@ agent_id_path: "/var/lib/aegis/agent_id"
 
 labels: {}
 
+# Added as `env` / `version` to traces, metrics and logs (DQL `env:` / `version:`).
+# DODO_ENV / DODO_VERSION override these. An app's own resource attributes
+# (deployment.environment, service.version) take precedence. Restart to apply.
+# env: "production"
+# version: "1.4.2"
+
 redaction_patterns: []
 
 collectors:
