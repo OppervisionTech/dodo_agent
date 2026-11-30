@@ -635,6 +635,7 @@ fn convert_traces(req: &otlp::ExportTraceServiceRequest) -> Vec<Envelope> {
                     })
                     .collect();
                 push_resource_tags(resource_attrs, &mut attr_strings);
+                push_k8s_tags(resource_attrs, &mut attr_strings);
                 for (k, v) in &attr_strings {
                     attrs.push((k.as_str(), v.as_str()));
                 }
@@ -841,6 +842,19 @@ fn push_resource_tags(resource_attrs: &[otlp::KeyValue], attrs: &mut Vec<(String
             .find_map(|k| otlp::get_attribute(resource_attrs, k).filter(|v| !v.is_empty()));
         if let Some(value) = value {
             attrs.push((tag.to_string(), value));
+        }
+    }
+}
+
+/// Keep the app's Kubernetes identity on spans, so the UI can link a span to
+/// its pod metrics. Not applied to metrics: it would multiply series.
+fn push_k8s_tags(resource_attrs: &[otlp::KeyValue], attrs: &mut Vec<(String, String)>) {
+    for key in ["k8s.pod.name", "k8s.namespace.name"] {
+        if attrs.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        if let Some(value) = otlp::get_attribute(resource_attrs, key).filter(|v| !v.is_empty()) {
+            attrs.push((key.to_string(), value));
         }
     }
 }
@@ -1861,5 +1875,33 @@ mod tests {
         // Drain
         rx.recv().await;
         rx.recv().await;
+    }
+}
+
+#[cfg(test)]
+mod k8s_tag_tests {
+    use super::*;
+
+    #[test]
+    fn copies_pod_name_without_overriding_span_attribute() {
+        let kv = |k: &str, v: &str| otlp::KeyValue {
+            key: k.to_string(),
+            value: Some(otlp::AnyValue {
+                value: Some(otlp::any_value::Value::StringValue(v.to_string())),
+            }),
+        };
+        let resource = [
+            kv("k8s.pod.name", "shop-api-1"),
+            kv("k8s.namespace.name", "shop"),
+        ];
+        let mut attrs = vec![("k8s.namespace.name".to_string(), "own".to_string())];
+        push_k8s_tags(&resource, &mut attrs);
+        assert_eq!(
+            attrs,
+            vec![
+                ("k8s.namespace.name".to_string(), "own".to_string()),
+                ("k8s.pod.name".to_string(), "shop-api-1".to_string()),
+            ]
+        );
     }
 }
