@@ -48,6 +48,7 @@ pub struct PostgresCollector {
     #[cfg(feature = "postgres")]
     client: Mutex<Option<tokio_postgres::Client>>,
     previous: Mutex<Option<PreviousState>>,
+    statements: Mutex<crate::sql_stats::Tracker>,
 }
 
 impl PostgresCollector {
@@ -60,6 +61,7 @@ impl PostgresCollector {
             #[cfg(feature = "postgres")]
             client: Mutex::new(None),
             previous: Mutex::new(None),
+            statements: Mutex::new(Default::default()),
         }
     }
 
@@ -359,6 +361,44 @@ impl PostgresCollector {
                 }
             }
             Err(e) => debug!(error = %e, "failed to query database size"),
+        }
+
+        // -- Per-statement stats (needs the pg_stat_statements extension) --
+        // Normalized text only: values never leave the host (see sql_stats).
+        let mut rows_stmt = client
+            .query(
+                "SELECT query, calls::float8, total_exec_time::float8, rows::float8 \
+                 FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 300",
+                &[],
+            )
+            .await;
+        if rows_stmt.is_err() {
+            // PostgreSQL < 13 names the column total_time.
+            rows_stmt = client
+                .query(
+                    "SELECT query, calls::float8, total_time::float8, rows::float8 \
+                     FROM pg_stat_statements ORDER BY total_time DESC LIMIT 300",
+                    &[],
+                )
+                .await;
+        }
+        match rows_stmt {
+            Ok(rows) => {
+                let stats = crate::sql_stats::merge(rows.iter().filter_map(|r| {
+                    Some((
+                        r.try_get::<_, String>(0).ok()?,
+                        r.try_get::<_, f64>(1).ok()?,
+                        r.try_get::<_, f64>(2).ok()?,
+                        r.try_get::<_, f64>(3).ok()?,
+                    ))
+                }));
+                envelopes.extend(self.statements.lock().await.observe(
+                    "postgresql",
+                    &self.host_id,
+                    stats,
+                ));
+            }
+            Err(e) => debug!(error = %e, "pg_stat_statements unavailable"),
         }
 
         Ok(envelopes)
