@@ -7,6 +7,7 @@
 pub mod client_config;
 pub mod delta;
 pub mod helpers;
+pub mod sql_stats;
 
 pub mod certs;
 pub mod cpu;
