@@ -147,6 +147,37 @@ fn write_certs(ca_pem: &str, cert_pem: &str, key_pem: &str, certs_dir: &str) -> 
     Ok(())
 }
 
+/// PEM file with extra trust anchors for enrollment and token refresh, for
+/// installs whose enrollment endpoint is signed by a private CA. Added to the
+/// public roots; server verification is never disabled.
+pub const ENROLLMENT_CA_ENV: &str = "DODO_ENROLLMENT_CA_FILE";
+
+fn http_client(ca_file: Option<&std::path::Path>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30));
+    if let Some(path) = ca_file {
+        // A configured CA that cannot be loaded is an error, never skipped.
+        let pem = std::fs::read(path)
+            .with_context(|| format!("reading {ENROLLMENT_CA_ENV} {}", path.display()))?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("parsing {ENROLLMENT_CA_ENV}"))?;
+        if certificates.is_empty() {
+            bail!("{ENROLLMENT_CA_ENV} has no PEM certificate");
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    builder.build().context("building enrollment HTTP client")
+}
+
+fn configured_ca_file() -> Option<std::path::PathBuf> {
+    std::env::var_os(ENROLLMENT_CA_ENV)
+        .filter(|value| !value.is_empty())
+        .map(Into::into)
+}
+
 /// Checks whether certificates need to be obtained and, if so, performs enrollment.
 ///
 /// Called at agent startup (before transport init) and by the config watcher for renewal.
@@ -209,11 +240,7 @@ pub async fn enroll_if_needed(
         write_private_file(&key_path, key_pem.as_bytes())?;
     }
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("building enrollment HTTP client")?;
+    let client = http_client(configured_ca_file().as_deref())?;
 
     let resp = client
         .post(enrollment_endpoint)
@@ -312,11 +339,7 @@ pub async fn refresh_token(
     certs_dir: &str,
     token: &crate::SharedToken,
 ) -> Result<Duration> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("building token refresh HTTP client")?;
+    let client = http_client(configured_ca_file().as_deref())?;
 
     #[derive(serde::Serialize)]
     struct RefreshRequest<'a> {
@@ -382,6 +405,25 @@ mod tests {
             refresh_endpoint("https://example.test/"),
             "https://example.test/v1/token/refresh"
         );
+    }
+
+    #[test]
+    fn private_ca_file_is_loaded_or_rejected() {
+        let directory = crate::test_network::Directory::new();
+        let path = directory.0.join("ca.pem");
+        assert!(http_client(None).is_ok());
+        assert!(http_client(Some(&path)).is_err(), "missing file");
+        for invalid in [
+            "",
+            "not a certificate",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(http_client(Some(&path)).is_err(), "{invalid:?}");
+        }
+        let ca = Certificate::from_params(CertificateParams::default()).unwrap();
+        std::fs::write(&path, ca.serialize_pem().unwrap()).unwrap();
+        assert!(http_client(Some(&path)).is_ok());
     }
 
     #[tokio::test]
