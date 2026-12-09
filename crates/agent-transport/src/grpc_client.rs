@@ -94,10 +94,7 @@ impl GrpcClient {
             let part = with_retry(&retry_config, "submit_batch", || {
                 let batch = chunk.clone();
                 let this = &self;
-                async move {
-                    let channel = this.ensure_connected().await?;
-                    this.do_submit(channel, batch).await
-                }
+                async move { this.attempt(batch).await }
             })
             .await;
             match (&mut result, part) {
@@ -139,6 +136,44 @@ impl GrpcClient {
         }
 
         result
+    }
+
+    /// One send, with a deadline that also covers the cached channel's own
+    /// reconnects: the connect deadline only bounds the first connect, and
+    /// `timeout_ms` starts only once the channel is ready (HU281). A stuck
+    /// channel is dropped so the next attempt connects from scratch.
+    async fn attempt(&self, batch: Vec<proto::AgentEnvelope>) -> TransportResult<SubmitResult> {
+        let deadline = self.attempt_deadline();
+        let sent = tokio::time::timeout(deadline, async {
+            let channel = self.ensure_connected().await?;
+            self.do_submit(channel, batch).await
+        })
+        .await;
+        match sent {
+            Ok(Err(e @ TransportError::Unresponsive(_))) => {
+                self.disconnect().await;
+                Err(e)
+            }
+            Ok(result) => result,
+            Err(_) => {
+                self.disconnect().await;
+                Err(TransportError::Unresponsive(format!(
+                    "{}: no answer within {}s",
+                    self.config.endpoint_address,
+                    deadline.as_secs()
+                )))
+            }
+        }
+    }
+
+    /// Connect deadline plus the per-call timeout (30 s when there is none).
+    fn attempt_deadline(&self) -> std::time::Duration {
+        let call = if self.config.timeout_ms > 0 {
+            std::time::Duration::from_millis(u64::from(self.config.timeout_ms))
+        } else {
+            std::time::Duration::from_secs(30)
+        };
+        crate::tls::CONNECT_DEADLINE + call
     }
 
     async fn do_submit(
@@ -237,6 +272,7 @@ mod tests {
     }
     use prost::Message;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn state() -> agent_core::AgentState {
         agent_core::AgentState::new(
@@ -287,6 +323,164 @@ mod tests {
             assert!(message.buffered);
             assert_eq!(message.retry_count, 2);
         }
+    }
+
+    /// A TLS gRPC server that answers one SubmitBatch on the first connection,
+    /// drops it, and then accepts every later connection without ever answering
+    /// the TLS handshake: Kong restarting behind a stuck LB (HU281 review).
+    /// Returns the address and the CA file to trust.
+    async fn answers_once_then_mute(
+        directory: &crate::test_network::Directory,
+    ) -> (String, String, tokio::task::JoinHandle<()>) {
+        use tokio_rustls::rustls;
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::Certificate::from_params(ca_params).expect("CA");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new());
+        params.subject_alt_names = vec![rcgen::SanType::IpAddress(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+        )];
+        let cert = rcgen::Certificate::from_params(params).expect("server cert");
+        let chain = vec![rustls::pki_types::CertificateDer::from(
+            cert.serialize_der_with_signer(&ca).expect("sign"),
+        )];
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.serialize_private_key_der().into());
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("server TLS");
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let ca_path = directory.0.join("ca.pem");
+        std::fs::write(&ca_path, ca.serialize_pem().expect("CA pem")).expect("write CA");
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut first = true;
+            while let Ok((socket, _)) = listener.accept().await {
+                if !first {
+                    held.push(socket);
+                    continue;
+                }
+                first = false;
+                let Ok(stream) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let Ok(mut connection) = h2::server::handshake(stream).await else {
+                    continue;
+                };
+                if let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let mut body = request.into_body();
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                    }
+                    let headers = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("headers");
+                    if let Ok(mut stream) = respond.send_response(headers, false) {
+                        let payload = proto::SubmitBatchResponse {
+                            accepted: 1,
+                            rejected: 0,
+                            errors: vec![],
+                        }
+                        .encode_to_vec();
+                        let mut frame = vec![0];
+                        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&payload);
+                        let _ = stream.send_data(frame.into(), false);
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", "0".parse().expect("status"));
+                        let _ = stream.send_trailers(trailers);
+                    }
+                    // Drive the connection long enough to flush the answer.
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(300), connection.accept()).await;
+                }
+            }
+        });
+        (address, ca_path.to_str().expect("path").to_string(), task)
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_goes_mute_after_connecting_gives_up_within_the_attempt_deadline() {
+        // HU281 review: the connect deadline covered only the first connect.
+        // The cached channel reconnects on its own, and that reconnect had no
+        // deadline at all: the second send hung for good (timeout_ms starts
+        // only once the channel is ready).
+        let directory = crate::test_network::Directory::new();
+        let (address, ca, _server) = answers_once_then_mute(&directory).await;
+        let client = GrpcClient::new(TransportConfig {
+            endpoint_address: address,
+            ca_cert_path: ca,
+            timeout_ms: 2000,
+            retry_max: 0,
+            ..Default::default()
+        });
+        let state = state();
+        client
+            .submit_batch(envelopes()[..1].to_vec(), &state)
+            .await
+            .expect("the first send is answered");
+        // Let the channel notice the dropped connection and start its own
+        // reconnect, which now meets a mute TLS handshake.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut outcomes = Vec::new();
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(20),
+                client.submit_batch(envelopes()[..1].to_vec(), &state),
+            )
+            .await
+            .expect("no send may hang past the attempt deadline");
+            assert!(started.elapsed() < Duration::from_secs(15), "{outcome:?}");
+            let unresponsive = matches!(outcome, Err(TransportError::Unresponsive(_)));
+            outcomes.push(format!("{outcome:?}"));
+            if unresponsive {
+                return;
+            }
+        }
+        panic!("the stuck upstream was never reported as unresponsive: {outcomes:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unresponsive_upstream_is_not_retried() {
+        // HU281 review: with retry_max 3 (the staging config) a mute upstream
+        // took 4 x 10 s plus backoff per batch; the disk is where it belongs.
+        let server = crate::test_network::mute().await;
+        let client = GrpcClient::new(TransportConfig {
+            endpoint_address: server.address.clone(),
+            timeout_ms: 2000,
+            retry_max: 3,
+            retry_backoff_ms: 1000,
+            ..Default::default()
+        });
+        let state = state();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.submit_batch(envelopes()[..1].to_vec(), &state),
+        )
+        .await
+        .expect("the send must give up");
+        assert!(
+            matches!(result, Err(TransportError::Unresponsive(_))),
+            "{result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(13),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

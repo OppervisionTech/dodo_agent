@@ -25,6 +25,10 @@ pub enum TransportError {
     RetryExhausted { attempts: u32, last_error: String },
     #[error("not retryable: {0}")]
     NotRetryable(String),
+    /// The upstream did not answer within the connect or attempt deadline
+    /// (HU281). Not retried: the batch goes to the disk buffer instead.
+    #[error("upstream did not answer in time: {0}")]
+    Unresponsive(String),
 }
 
 pub type TransportResult<T> = Result<T, TransportError>;
