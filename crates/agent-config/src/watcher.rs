@@ -37,14 +37,14 @@ mod tests {
             .unwrap();
         let file = Fixture(path);
         let mut config = LocalAgentConfig::default();
-        std::fs::write(&file.0, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&file.0, serde_saphyr::to_string(&config).unwrap()).unwrap();
         let initial = loader::config_hash(&config);
         let mut watcher = ConfigWatcher::new(file.0.to_str().unwrap().into(), 1, initial.clone());
         let (tx, mut rx) = tokio::sync::watch::channel(config.clone());
         watcher.check_for_changes(&tx).await;
         assert!(!rx.has_changed().unwrap());
         config.logging.level = "debug".into();
-        std::fs::write(&file.0, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&file.0, serde_saphyr::to_string(&config).unwrap()).unwrap();
         watcher.check_for_changes(&tx).await;
         rx.changed().await.unwrap();
         assert_eq!(rx.borrow_and_update().logging.level, "debug");
@@ -54,10 +54,10 @@ mod tests {
         watcher.check_for_changes(&tx).await;
         assert_eq!(watcher.current_hash, valid_hash);
         assert!(!rx.has_changed().unwrap());
-        std::fs::write(&file.0, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&file.0, serde_saphyr::to_string(&config).unwrap()).unwrap();
         drop(rx);
         config.logging.level = "error".into();
-        std::fs::write(&file.0, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&file.0, serde_saphyr::to_string(&config).unwrap()).unwrap();
         watcher.check_for_changes(&tx).await;
         for interval in [0, 1] {
             let mut watcher =

@@ -4,7 +4,7 @@ use tracing::info;
 
 /// Parse a configuration from YAML text, without validation.
 pub fn parse_yaml(contents: &str) -> ConfigResult<LocalAgentConfig> {
-    Ok(serde_yaml::from_str(contents)?)
+    Ok(serde_saphyr::from_str(contents)?)
 }
 
 /// Load configuration from a YAML file.
