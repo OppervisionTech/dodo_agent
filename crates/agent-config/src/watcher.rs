@@ -44,8 +44,13 @@ pub fn classify(
         }
         match key.as_str() {
             "collectors" => {
-                change.effective.collectors = candidate.collectors.clone();
-                change.applied.push(key);
+                let (effective, applied, restart) =
+                    classify_collectors(&current.collectors, &candidate.collectors);
+                change.effective.collectors = effective;
+                if applied {
+                    change.applied.push(key);
+                }
+                change.needs_restart.extend(restart);
             }
             "redaction_patterns" => {
                 change.effective.redaction_patterns = candidate.redaction_patterns.clone();
@@ -73,6 +78,87 @@ pub fn classify(
     change.applied.sort();
     change.needs_restart.sort();
     Ok(change)
+}
+
+/// Collector parameters that name files or directories a collector reads or
+/// writes.
+const PATH_PARAMETERS: &[&str] = &["paths", "scan_paths", "monitored_files", "seen_ports_path"];
+
+/// Split collector changes (HU280 D10). Needing a restart: any change to the
+/// security collector (it guards file integrity and writes its port state),
+/// and any change that makes a collector read new paths. Stopping a read
+/// (disabling or removing the entry) applies at runtime. Returns the effective
+/// entries (restart-only entries keep their running version), whether anything
+/// applies, and the entries that wait for a restart (names only).
+fn classify_collectors(
+    current: &[crate::CollectorLocalConfig],
+    candidate: &[crate::CollectorLocalConfig],
+) -> (Vec<crate::CollectorLocalConfig>, bool, Vec<String>) {
+    let current_keys = crate::collector_keys(current);
+    let candidate_keys = crate::collector_keys(candidate);
+    let old: std::collections::HashMap<&str, &crate::CollectorLocalConfig> = current_keys
+        .iter()
+        .map(String::as_str)
+        .zip(current)
+        .collect();
+    let mut effective = Vec::new();
+    let mut applied = false;
+    let mut restart = Vec::new();
+    for (key, entry) in candidate_keys.iter().zip(candidate) {
+        let before = old.get(key.as_str()).copied();
+        if before == Some(entry) {
+            effective.push(entry.clone());
+        } else if collector_needs_restart(&entry.name, before, Some(entry)) {
+            restart.push(format!("collectors.{key}"));
+            if let Some(before) = before {
+                effective.push(before.clone());
+            }
+        } else {
+            applied = true;
+            effective.push(entry.clone());
+        }
+    }
+    for (key, entry) in current_keys.iter().zip(current) {
+        if candidate_keys.contains(key) {
+            continue;
+        }
+        if collector_needs_restart(&entry.name, Some(entry), None) {
+            restart.push(format!("collectors.{key}"));
+            effective.push(entry.clone());
+        } else {
+            applied = true;
+        }
+    }
+    restart.sort();
+    (effective, applied, restart)
+}
+
+/// Whether going from `before` to `after` (different) needs a restart.
+fn collector_needs_restart(
+    name: &str,
+    before: Option<&crate::CollectorLocalConfig>,
+    after: Option<&crate::CollectorLocalConfig>,
+) -> bool {
+    if name == "security" {
+        return true;
+    }
+    let (old, new) = (read_paths(before), read_paths(after));
+    !new.is_empty() && new != old
+}
+
+/// The path parameters an entry reads, empty when it is disabled or absent.
+fn read_paths(
+    entry: Option<&crate::CollectorLocalConfig>,
+) -> std::collections::BTreeMap<&'static str, &str> {
+    let mut paths = std::collections::BTreeMap::new();
+    if let Some(entry) = entry.filter(|e| e.enabled) {
+        for key in PATH_PARAMETERS {
+            if let Some(value) = entry.parameters.get(*key) {
+                paths.insert(*key, value.as_str());
+            }
+        }
+    }
+    paths
 }
 
 /// Keys of two JSON objects, sorted and without repeats.
@@ -330,6 +416,114 @@ mod tests {
         ConfigWatcher::new(file.path(), 1, config)
             .expect("watcher")
             .with_env(no_env)
+    }
+
+    fn with_param(name: &str, key: &str, value: &str) -> crate::CollectorLocalConfig {
+        let mut entry = collector(name);
+        entry.parameters.insert(key.into(), value.into());
+        entry
+    }
+
+    fn base() -> LocalAgentConfig {
+        LocalAgentConfig {
+            collectors: vec![
+                collector("cpu"),
+                with_param("logs", "paths", "/var/log/app.log"),
+                with_param("security", "monitored_files", "/etc/passwd"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    type Mutation = Box<dyn Fn(&mut LocalAgentConfig)>;
+
+    #[test]
+    fn new_paths_and_any_security_change_need_a_restart() {
+        // HU280 D10: with hot reload, new paths would be read (as root in a
+        // pod) and the security baseline could be reset within one poll.
+        let current = base();
+        let cases: Vec<(&str, Mutation, &str)> = vec![
+            (
+                "logs reads another path",
+                Box::new(|c| {
+                    c.collectors[1]
+                        .parameters
+                        .insert("paths".into(), "/etc/shadow".into());
+                }),
+                "collectors.logs#0",
+            ),
+            (
+                "certs added with scan paths",
+                Box::new(|c| {
+                    c.collectors
+                        .push(with_param("certs", "scan_paths", "/root"));
+                }),
+                "collectors.certs#0",
+            ),
+            (
+                "security disabled",
+                Box::new(|c| c.collectors[2].enabled = false),
+                "collectors.security#0",
+            ),
+            (
+                "security removed",
+                Box::new(|c| {
+                    c.collectors.remove(2);
+                }),
+                "collectors.security#0",
+            ),
+            (
+                "security parameter",
+                Box::new(|c| {
+                    c.collectors[2]
+                        .parameters
+                        .insert("seen_ports_path".into(), "/etc/cron.d/x".into());
+                }),
+                "collectors.security#0",
+            ),
+        ];
+        for (label, mutate, field) in cases {
+            let mut candidate = current.clone();
+            mutate(&mut candidate);
+            let change = classify(&current, &candidate).expect("classify");
+            assert_eq!(change.needs_restart, [field], "{label}");
+            assert!(change.applied.is_empty(), "{label}: {:?}", change.applied);
+            assert_eq!(change.effective.collectors, current.collectors, "{label}");
+        }
+    }
+
+    #[test]
+    fn safe_collector_changes_still_apply_next_to_restart_only_ones() {
+        let current = base();
+        // Stop reading (disable logs) and a non-path parameter apply at runtime.
+        let mut candidate = current.clone();
+        candidate.collectors[1].enabled = false;
+        candidate.collectors[0]
+            .parameters
+            .insert("extra".into(), "1".into());
+        let change = classify(&current, &candidate).expect("classify");
+        assert_eq!(change.applied, ["collectors"]);
+        assert!(change.needs_restart.is_empty());
+        assert_eq!(change.effective.collectors, candidate.collectors);
+
+        // Mixed: cpu disabled applies, the security change waits for a restart.
+        let mut candidate = current.clone();
+        candidate.collectors[0].enabled = false;
+        candidate.collectors[2].enabled = false;
+        let change = classify(&current, &candidate).expect("classify");
+        assert_eq!(change.applied, ["collectors"]);
+        assert_eq!(change.needs_restart, ["collectors.security#0"]);
+        assert!(!change.effective.collectors[0].enabled);
+        assert_eq!(change.effective.collectors[2], current.collectors[2]);
+
+        // A max_lines_per_sec change on logs is not a new path.
+        let mut candidate = current.clone();
+        candidate.collectors[1]
+            .parameters
+            .insert("max_lines_per_sec".into(), "10".into());
+        let change = classify(&current, &candidate).expect("classify");
+        assert_eq!(change.applied, ["collectors"]);
+        assert!(change.needs_restart.is_empty());
     }
 
     #[test]

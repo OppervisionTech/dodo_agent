@@ -394,14 +394,17 @@ fn default_collectors() -> Vec<CollectorLocalConfig> {
     ]
 }
 
-/// Items that support hot reload vs items that require restart.
-pub fn is_hot_reloadable(field: &str) -> bool {
-    matches!(
-        field,
-        "collectors" | "labels" | "env" | "version" | "buffer" | "logging" | "redaction_patterns"
-    )
-}
-
-pub fn requires_restart(field: &str) -> bool {
-    matches!(field, "endpoint" | "tls")
+/// One key per collector entry: "name#n" for the n-th entry with that name.
+/// The reload classification and the runtime use the same keys (HU280).
+pub fn collector_keys(collectors: &[CollectorLocalConfig]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    collectors
+        .iter()
+        .map(|c| {
+            let index = seen.entry(c.name.as_str()).or_default();
+            let key = format!("{}#{}", c.name, index);
+            *index += 1;
+            key
+        })
+        .collect()
 }

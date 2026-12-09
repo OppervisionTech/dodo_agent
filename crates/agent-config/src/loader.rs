@@ -44,7 +44,24 @@ fn read_settings(path: &str) -> ConfigResult<LocalAgentConfig> {
     parse_yaml(&contents)
 }
 
+/// True when the file holds at least one top-level setting. The text check
+/// catches empty files, comments and document markers; the parsed check
+/// catches what only looks like content (`{} # c`, `%YAML 1.2`, `!!map {}`).
+/// A document that does not parse counts as content, so `parse_yaml` reports
+/// the error with its position.
 fn has_settings(contents: &str) -> bool {
+    has_text_content(contents)
+        && !matches!(
+            serde_saphyr::from_str::<serde_json::Value>(contents),
+            Ok(serde_json::Value::Object(ref map)) if map.is_empty()
+        )
+        && !matches!(
+            serde_saphyr::from_str::<serde_json::Value>(contents),
+            Ok(serde_json::Value::Null)
+        )
+}
+
+fn has_text_content(contents: &str) -> bool {
     let mut content = String::new();
     for line in contents.trim_start_matches('\u{feff}').lines() {
         let mut line = line.trim();
@@ -192,12 +209,12 @@ pub fn validate(config: &LocalAgentConfig) -> ConfigResult<()> {
             }
         }
     }
-    // Validate collector intervals
-    for c in &config.collectors {
+    // Validate collector intervals. Messages name entries by position, never
+    // by value: they are logged on every rejected reload (HU280 SAC2).
+    for (i, c) in config.collectors.iter().enumerate() {
         if c.enabled && c.interval_seconds == 0 {
             return Err(ConfigError::Validation(format!(
-                "collector '{}' has interval_seconds=0, must be >= 1",
-                c.name
+                "collectors[{i}] has interval_seconds=0, must be >= 1"
             )));
         }
     }
@@ -238,10 +255,10 @@ pub fn validate(config: &LocalAgentConfig) -> ConfigResult<()> {
     }
 
     // Validate redaction patterns (check they compile)
-    for pattern in &config.redaction_patterns {
+    for (i, pattern) in config.redaction_patterns.iter().enumerate() {
         if regex::Regex::new(pattern).is_err() {
             return Err(ConfigError::Validation(format!(
-                "invalid redaction regex pattern: {pattern}"
+                "redaction_patterns[{i}] is not a valid regex"
             )));
         }
     }
@@ -274,6 +291,26 @@ pub fn hash_value<T: serde::Serialize>(value: &T) -> ConfigResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_errors_never_quote_config_values() {
+        // HU280 SAC2: validate() messages are logged on every rejected reload
+        // and printed at boot, so they name fields by position, not by value.
+        let config = LocalAgentConfig {
+            redaction_patterns: vec!["ok".into(), "s3cr3t-pattern(".into()],
+            ..Default::default()
+        };
+        let message = validate(&config).expect_err("invalid regex").to_string();
+        assert!(!message.contains("s3cr3t"), "{message}");
+        assert!(message.contains("redaction_patterns[1]"), "{message}");
+        let mut config = LocalAgentConfig::default();
+        config.collectors[0].name = "s3cr3t-name".into();
+        config.collectors[0].enabled = true;
+        config.collectors[0].interval_seconds = 0;
+        let message = validate(&config).expect_err("zero interval").to_string();
+        assert!(!message.contains("s3cr3t"), "{message}");
+        assert!(message.contains("collectors[0]"), "{message}");
+    }
 
     #[test]
     fn unsafe_addresses_state_layout_and_invalid_runtime_limits_fail_validation() {
@@ -439,6 +476,11 @@ mod tests {
             "",
             "\n\n",
             "# only comments\n",
+            "{} # empty\n",
+            "{ # c\n}\n",
+            "%YAML 1.2\n---\n",
+            "!!map {}\n",
+            "... # end\n",
             "---\n",
             "--- # c\n...\n",
             "{}\n",

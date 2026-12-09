@@ -688,9 +688,8 @@ fn build_collector(
                 agent_state.host_id.clone(),
             )));
         }
-        unknown => {
-            warn!(collector = unknown, "unknown collector name, skipping");
-        }
+        // Unknown names: the caller logs the entry's position (HU280 SAC2).
+        _ => {}
     }
     None
 }
@@ -737,19 +736,19 @@ fn desired_collectors(
     )>,
     agent_config::ConfigError,
 > {
-    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut desired = Vec::new();
-    for cc in &config.collectors {
-        let index = seen.entry(cc.name.as_str()).or_default();
-        let key = format!("{}#{}", cc.name, index);
-        *index += 1;
+    let keys = agent_config::collector_keys(&config.collectors);
+    for (key, cc) in keys.into_iter().zip(&config.collectors) {
         if !cc.enabled {
             continue;
         }
+        // interval_seconds is left out: it is not used (card PDYcGLqz), and a
+        // change to it must not recreate the collector.
+        let settings = (&cc.name, &cc.parameters);
         let fingerprint = if cc.name == "process" {
-            agent_config::loader::hash_value(&(cc, &config.redaction_patterns))?
+            agent_config::loader::hash_value(&(settings, &config.redaction_patterns))?
         } else {
-            agent_config::loader::hash_value(cc)?
+            agent_config::loader::hash_value(&settings)?
         };
         desired.push((
             agent_core::scheduler::DesiredCollector { key, fingerprint },
@@ -834,6 +833,12 @@ impl CollectorRuntime {
                 .iter()
                 .map(|(want, cc)| (want.key.clone(), cc.clone()))
                 .collect();
+        let positions: std::collections::HashMap<String, usize> =
+            agent_config::collector_keys(&config.collectors)
+                .into_iter()
+                .enumerate()
+                .map(|(index, key)| (key, index))
+                .collect();
         let context = &self.context;
         let report = self
             .supervisor
@@ -843,7 +848,13 @@ impl CollectorRuntime {
                     let cc = entries
                         .get(key)
                         .ok_or_else(|| anyhow::anyhow!("no config entry for collector {key}"))?;
-                    Ok(build_collector(cc, context, &redaction))
+                    let built = build_collector(cc, context, &redaction);
+                    if built.is_none() {
+                        // Position, not name: names are config values (SAC2).
+                        let index = positions.get(key).copied().unwrap_or_default();
+                        warn!(index, "collectors[{index}] has an unknown name; skipped");
+                    }
+                    Ok(built)
                 },
             )
             .await?;
@@ -1394,6 +1405,11 @@ mod tests {
             .insert("extra".into(), "1".into());
         let changed = keys(&config);
         assert_ne!(changed[0], redacted[0]);
+        // interval_seconds is not used (card PDYcGLqz): changing it must not
+        // recreate the collector (logs would re-read every file).
+        config.collectors[1].interval_seconds = 99;
+        let interval = keys(&config);
+        assert_eq!(interval[1], changed[1]);
         assert_eq!(changed[1], redacted[1]);
     }
 
@@ -1512,6 +1528,43 @@ mod tests {
             redacted.contains("customer-42"),
             "the custom pattern is gone: {redacted}"
         );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reloading_otel_keeps_its_listener() {
+        // HU280 review: the replacement otel collector is built before the
+        // old one stops, while the old one still holds 127.0.0.1:4317. The
+        // new listener must come up once the old one lets go.
+        let agent_state = state();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+        let mut config = agent_config::LocalAgentConfig {
+            collectors: vec![entry("otel", true)],
+            ..Default::default()
+        };
+        let mut runtime = CollectorRuntime::start(
+            &effective(&config),
+            context(&agent_state),
+            tx,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("start");
+        let address: std::net::SocketAddr = "127.0.0.1:4317".parse().expect("address");
+        let listening = move || {
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200))
+                .is_ok()
+        };
+        wait_for(listening).await;
+        config.collectors[0]
+            .parameters
+            .insert("rate_limit".into(), "50".into());
+        let report = runtime.apply(&effective(&config)).await.expect("apply");
+        assert_eq!(report.started, strings(&["otel#0"]));
+        // Well past the old listener's shutdown.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(listening(), "OTLP gRPC listener is down after the reload");
         runtime.shutdown().await;
     }
 
