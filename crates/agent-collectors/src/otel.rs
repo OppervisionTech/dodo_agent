@@ -900,21 +900,25 @@ mod hex {
 // ---------------------------------------------------------------------------
 
 /// Bind `addr`, retrying while the port is taken: on a hot reload the new OTLP
-/// servers start before the old ones let the port go (HU280). Gives up after
-/// about 5 s, or at once when `cancel` fires.
+/// servers start before the old ones let the port go (HU280). Retries until
+/// `cancel` fires, backing off up to 1 s, and warns once if the port stays
+/// taken past a few seconds (another process may own it).
 #[cfg(feature = "otel")]
 async fn bind_with_retry(
     addr: std::net::SocketAddr,
     cancel: CancellationToken,
 ) -> std::io::Result<tokio::net::TcpListener> {
-    const ATTEMPTS: u32 = 50;
-    const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
-    let mut attempt = 0;
+    let mut pause = std::time::Duration::from_millis(50);
+    let mut waited = std::time::Duration::ZERO;
+    let mut warned = false;
     loop {
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => return Ok(listener),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < ATTEMPTS => {
-                attempt += 1;
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if !warned && waited >= std::time::Duration::from_secs(5) {
+                    warn!(addr = %addr, "OTLP port still in use; retrying until it is free");
+                    warned = true;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         return Err(std::io::Error::new(
@@ -922,8 +926,10 @@ async fn bind_with_retry(
                             "cancelled while waiting for the port",
                         ));
                     }
-                    _ = tokio::time::sleep(PAUSE) => {}
+                    _ = tokio::time::sleep(pause) => {}
                 }
+                waited += pause;
+                pause = (pause * 2).min(std::time::Duration::from_secs(1));
             }
             Err(e) => return Err(e),
         }

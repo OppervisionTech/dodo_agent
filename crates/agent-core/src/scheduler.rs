@@ -145,11 +145,20 @@ impl Supervisor {
     ) -> Result<Reconciled, E> {
         let mut report = Reconciled::default();
 
-        // 1. Build every new or changed collector before stopping anything.
+        // A key names one task: a repeated key would orphan the first one.
+        let mut seen = std::collections::HashSet::new();
+        let desired: Vec<DesiredCollector> = desired
+            .into_iter()
+            .filter(|want| seen.insert(want.key.clone()))
+            .collect();
+
+        // 1. Build every new, changed or dead collector before stopping anything.
         let mut built = Vec::new();
         for want in &desired {
             match self.running.get(&want.key) {
-                Some(running) if running.fingerprint == want.fingerprint => {
+                Some(running)
+                    if running.fingerprint == want.fingerprint && !running.handle.is_finished() =>
+                {
                     report.kept.push(want.key.clone());
                 }
                 _ => built.push((want.clone(), build(&want.key)?)),
@@ -166,12 +175,13 @@ impl Supervisor {
             .iter()
             .filter(|(key, running)| {
                 wanted.get(key.as_str()) != Some(&running.fingerprint.as_str())
+                    || running.handle.is_finished()
             })
             .map(|(key, _)| key.clone())
             .collect();
         for key in stale {
             if let Some(running) = self.running.remove(&key) {
-                stop(running).await;
+                stop(running, STOP_GRACE).await;
                 report.stopped.push(key);
             }
         }
@@ -226,19 +236,28 @@ impl Supervisor {
     /// Stop every collector.
     pub async fn shutdown(mut self) {
         for (_, running) in std::mem::take(&mut self.running) {
-            stop(running).await;
+            stop(running, std::time::Duration::ZERO).await;
         }
         self.publish_active();
     }
 }
 
-/// Cancel a collector task and wait for it to end. The task is aborted too:
-/// a collection in progress can take up to twice the interval (hours for
-/// inventory) before it would see the cancellation.
-async fn stop(running: RunningCollector) {
-    running.token.cancel();
-    running.handle.abort();
-    let _ = running.handle.await;
+/// How long a collector replaced or removed by a reload may take to finish
+/// the pass it is in (for example, envelopes waiting on a full channel).
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Cancel a collector task, give it `grace` to finish its current pass, then
+/// abort it: a pass can take up to twice the interval (hours for inventory)
+/// before it would see the cancellation. Shutdown uses no grace.
+async fn stop(running: RunningCollector, grace: std::time::Duration) {
+    let RunningCollector {
+        token, mut handle, ..
+    } = running;
+    token.cancel();
+    if tokio::time::timeout(grace, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
 }
 
 /// Run a single collector in a loop until the cancellation token fires.
@@ -560,6 +579,169 @@ mod tests {
             "logs keeps running"
         );
         supervisor.shutdown().await;
+    }
+
+    /// Panics on its first pass.
+    struct Panicker;
+    impl Collector for Panicker {
+        fn name(&self) -> &str {
+            "boom"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            Box::pin(async { panic!("collector bug") })
+        }
+    }
+
+    /// Produces `count` envelopes on its first pass and nothing after.
+    struct Burst {
+        count: usize,
+        done: Arc<AtomicU64>,
+    }
+    impl Collector for Burst {
+        fn name(&self) -> &str {
+            "burst"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            let first = self.done.fetch_add(1, Ordering::Relaxed) == 0;
+            let count = if first { self.count } else { 0 };
+            Box::pin(async move {
+                Ok((0..count)
+                    .map(|_| Envelope {
+                        signal_type: SignalType::Metric,
+                        payload: vec![1],
+                        timestamp_unix_ns: 1,
+                        buffered: false,
+                        retry_count: 0,
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_collector_task_is_rebuilt_on_the_next_reconcile() {
+        // HU280 review: a task that died (panic) stayed "active" forever.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let builds = Arc::new(AtomicU64::new(0));
+        let counter = builds.clone();
+        let mut build = move |_: &str| -> Result<Option<Box<dyn Collector>>, String> {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(if n == 0 {
+                Box::new(Panicker) as Box<dyn Collector>
+            } else {
+                Box::new(Ticker {
+                    name: "boom".into(),
+                    passes: Arc::new(AtomicU64::new(0)),
+                })
+            }))
+        };
+        supervisor
+            .reconcile(desired(&[("boom#0", "a")]), &mut build)
+            .await
+            .expect("first");
+        settle().await;
+        let report = supervisor
+            .reconcile(desired(&[("boom#0", "a")]), &mut build)
+            .await
+            .expect("second");
+        assert_eq!(report.started, keys(&["boom#0"]), "{report:?}");
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_repeated_key_never_leaves_an_orphan_task() {
+        // HU280 review: inserting the same key twice dropped the first task's
+        // handle, and it kept collecting after shutdown.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let instances: Arc<std::sync::Mutex<Vec<Arc<AtomicU64>>>> = Default::default();
+        let all = instances.clone();
+        let build = move |_: &str| -> Result<Option<Box<dyn Collector>>, String> {
+            let passes = Arc::new(AtomicU64::new(0));
+            all.lock().expect("instances").push(passes.clone());
+            Ok(Some(Box::new(Ticker {
+                name: "cpu".into(),
+                passes,
+            })))
+        };
+        supervisor
+            .reconcile(desired(&[("cpu#0", "a"), ("cpu#0", "b")]), build)
+            .await
+            .expect("reconcile");
+        assert_eq!(supervisor.running(), keys(&["cpu#0"]));
+        settle().await;
+        supervisor.shutdown().await;
+        let total = || -> u64 {
+            instances
+                .lock()
+                .expect("instances")
+                .iter()
+                .map(|p| p.load(Ordering::Relaxed))
+                .sum()
+        };
+        let after = total();
+        settle().await;
+        assert_eq!(total(), after, "a task kept running after shutdown");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_collector_lets_its_last_pass_reach_the_channel() {
+        // HU280 review: stop() aborted at once, dropping envelopes of a pass
+        // that was blocked on a full channel.
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let done = Arc::new(AtomicU64::new(0));
+        let counter = done.clone();
+        supervisor
+            .reconcile(desired(&[("burst#0", "a")]), move |_| {
+                Ok::<_, String>(Some(Box::new(Burst {
+                    count: 5,
+                    done: counter.clone(),
+                }) as Box<dyn Collector>))
+            })
+            .await
+            .expect("start");
+        // The pass has run and is blocked on the full channel.
+        settle().await;
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                received += 1;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            received
+        });
+        supervisor
+            .reconcile(desired(&[]), |_| Ok::<_, String>(None))
+            .await
+            .expect("stop");
+        supervisor.shutdown().await;
+        assert_eq!(consumer.await.expect("consumer"), 5);
     }
 
     #[tokio::test]

@@ -129,6 +129,112 @@ collectors:
 }
 
 #[tokio::test]
+async fn executable_applies_a_changed_config_without_restarting() {
+    // HU280 AC1 end to end: the running binary reads its config file again
+    // and starts a collector it did not boot with, without a restart.
+    let directory = network::Directory::new();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let captured = received.clone();
+    let server = network::grpc(move |request| {
+        if request.uri().path() != "/dodo.proto.v1.IngestorService/SubmitBatch" {
+            return (12, vec![]);
+        }
+        let batch = SubmitBatchRequest::decode(&request.body()[5..]).unwrap();
+        let count = batch.envelopes.len();
+        captured.lock().unwrap().extend(batch.envelopes);
+        (
+            0,
+            SubmitBatchResponse {
+                accepted: count as u32,
+                rejected: 0,
+                errors: vec![],
+            }
+            .encode_to_vec(),
+        )
+    })
+    .await;
+    let config = directory.0.join("agent.yaml");
+    let yaml = |extra: &str| {
+        format!(
+            r#"
+endpoint:
+  address: '{}'
+  timeout_ms: 2000
+  retry_max: 0
+tls:
+  enabled: false
+buffer:
+  path: '{}'
+  max_size_bytes: 1048576
+  flush_interval_ms: 50
+  max_batch_size: 10
+agent_id_path: '{}'
+config_pull_interval_seconds: 1
+collectors:
+  - name: heartbeat
+    enabled: true
+    interval_seconds: 1
+{extra}"#,
+            server.address,
+            directory.0.join("buffer").display(),
+            directory.0.join("agent-id").display()
+        )
+    };
+    std::fs::write(&config, yaml("")).unwrap();
+    // Its own host identity: without /etc/machine-id both test agents would
+    // first-start the same persisted host-id file at once, and the loser can
+    // read it while still empty (a race older than HU280).
+    let mut process = child(&config)
+        .env("DODO_HOST_ID", "hu280-hot-reload-test-host")
+        .spawn()
+        .unwrap();
+    let booted = tokio::time::timeout(Duration::from_secs(20), async {
+        while received.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(booted.is_ok(), "no heartbeat after boot");
+    let heartbeat = received.lock().unwrap()[0].signal_type;
+
+    std::fs::write(
+        &config,
+        yaml("  - name: inventory\n    enabled: true\n    interval_seconds: 3600\n"),
+    )
+    .unwrap();
+    let applied = tokio::time::timeout(Duration::from_secs(20), async {
+        while !received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|envelope| envelope.signal_type != heartbeat)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let still_running = process.try_wait().unwrap().is_none();
+
+    let pid = i32::try_from(process.id().unwrap()).unwrap();
+    assert!(pid > 0);
+    // SAFETY: checked positive PID from the still-owned Child above;
+    // never a process group. Child has no graceful SIGTERM API on Unix.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let output = tokio::time::timeout(Duration::from_secs(20), process.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let logs = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(applied.is_ok(), "the new collector never reported: {logs}");
+    assert!(still_running, "the agent restarted: {logs}");
+    assert!(logs.contains("config reload applied"), "{logs}");
+}
+
+#[tokio::test]
 async fn executable_rejects_malformed_configuration_before_creating_identity() {
     let directory = network::Directory::new();
     let config = directory.0.join("invalid.yaml");

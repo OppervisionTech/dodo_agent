@@ -785,12 +785,13 @@ impl CollectorRuntime {
         let mut runtime = Self {
             supervisor,
             context,
-            redaction: redaction.clone(),
+            redaction,
             current: effective.config.clone(),
             log_level,
         };
-        runtime.reconcile(&effective.config, redaction).await?;
+        // The heartbeat collector starts inside the reconcile: publish first.
         runtime.publish_hash(&effective.hash);
+        runtime.reconcile(&effective.config).await?;
         Ok(runtime)
     }
 
@@ -800,13 +801,23 @@ impl CollectorRuntime {
         &mut self,
         update: &agent_config::watcher::EffectiveConfig,
     ) -> Result<agent_core::scheduler::Reconciled> {
-        let redaction = if update.config.redaction_patterns == self.current.redaction_patterns {
-            self.redaction.clone()
+        // Collectors are built from self.redaction, so the engine they get is
+        // the one the runtime keeps; restore it if the reconcile fails.
+        let previous = if update.config.redaction_patterns == self.current.redaction_patterns {
+            None
         } else {
-            compile_redaction(&update.config.redaction_patterns)?
+            let next = compile_redaction(&update.config.redaction_patterns)?;
+            Some(std::mem::replace(&mut self.redaction, next))
         };
-        let report = self.reconcile(&update.config, redaction.clone()).await?;
-        self.redaction = redaction;
+        let report = match self.reconcile(&update.config).await {
+            Ok(report) => report,
+            Err(e) => {
+                if let Some(previous) = previous {
+                    self.redaction = previous;
+                }
+                return Err(e);
+            }
+        };
         if update.config.logging.level != self.current.logging.level {
             match &self.log_level {
                 Some(handle) => {
@@ -825,8 +836,8 @@ impl CollectorRuntime {
     async fn reconcile(
         &mut self,
         config: &agent_config::LocalAgentConfig,
-        redaction: Arc<agent_core::RedactionEngine>,
     ) -> Result<agent_core::scheduler::Reconciled> {
+        let redaction = self.redaction.clone();
         let desired = desired_collectors(config)?;
         let entries: std::collections::HashMap<String, agent_config::CollectorLocalConfig> =
             desired
@@ -1565,6 +1576,35 @@ mod tests {
         // Well past the old listener's shutdown.
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(listening(), "OTLP gRPC listener is down after the reload");
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_sets_the_log_level_through_the_handle() {
+        // HU280 AC2 at the runtime: apply() must use the handle it was given.
+        use tracing_subscriber::prelude::*;
+        let (filter, handle) =
+            tracing_subscriber::reload::Layer::new(tracing_subscriber::EnvFilter::new("info"));
+        let _subscriber = tracing_subscriber::registry().with(filter);
+        let agent_state = state();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+        let mut config = agent_config::LocalAgentConfig {
+            collectors: vec![entry("cpu", true)],
+            ..Default::default()
+        };
+        let mut runtime = CollectorRuntime::start(
+            &effective(&config),
+            context(&agent_state),
+            tx,
+            CancellationToken::new(),
+            Some(handle.clone()),
+        )
+        .await
+        .expect("start");
+        config.logging.level = "debug".into();
+        runtime.apply(&effective(&config)).await.expect("apply");
+        let level = handle.with_current(|f| f.to_string()).expect("filter");
+        assert_eq!(level, "debug");
         runtime.shutdown().await;
     }
 
