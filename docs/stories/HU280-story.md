@@ -60,9 +60,10 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 | D4 | **Mesma base para o hash.** Extrair `apply_env_overrides()` do `load_or_default()`. O watcher carrega o arquivo e aplica os mesmos overrides antes de comparar | Corrige o item 3 sem mudar o que os overrides fazem | `crates/agent-config/src/loader.rs` |
 | D5 | **`config_hash()` devolve `Result`.** Erro de serialização vira WARN no watcher, e a config atual continua | Corrige o item 5 | `loader.rs` |
 | D6 | **Arquivo presente sem nenhuma chave é erro de config.** No boot, o agent não sobe e diz por quê. No reload, mantém a config atual. Arquivo ausente continua usando os defaults mais os overrides, como hoje | Os defaults apontam para o staging: subir assim mandaria dado de cliente para o ambiente errado. Os instaladores (`get.sh`, `install.sh`, Helm) sempre escrevem a config completa. **Alternativa para o Gate 2:** manter o comportamento atual e só logar WARN | `loader.rs` (`load_or_default`) |
-| D7 | **Logging com `tracing_subscriber::reload`** em volta do `EnvFilter`. `RUST_LOG`, quando definido, continua com precedência, e o reload não muda o nível | Sem o handle de reload não dá para trocar o nível. O staging define `RUST_LOG=info`, então lá o `logging.level` do arquivo não vale nem no boot | `src/main.rs` (`init_tracing`) |
+| D7 | **Logging com `tracing_subscriber::reload`** em volta do `EnvFilter`. `RUST_LOG`, quando definido, continua com precedência, e o reload não muda o nível | Sem o handle de reload não dá para trocar o nível. O staging (DaemonSet) e as instalações do `get.sh` (unit systemd) definem `RUST_LOG=info`, então nelas o `logging.level` do arquivo não vale nem no boot | `src/main.rs` (`init_tracing`) |
 | D8 | **Redaction.** Com `redaction_patterns` diferente, o agent monta um `RedactionEngine` novo e recria só os coletores que o recebem (hoje, o de processos). Os padrões embutidos continuam sempre ativos | O engine é passado por `Arc` na criação do coletor. Recriar o coletor de processos não perde estado relevante | `crates/agent-collectors/src/process.rs`, `crates/agent-core/src/redaction.rs` |
 | D9 | **Validação no staging**: PR no dodo_gitops com a tag nova; depois, desligar e religar um coletor no ConfigMap (não o `logging.level`, por causa do `RUST_LOG`; nem o intervalo, item 9) e conferir que o pod não reinicia, que o agent loga o hash efetivo novo e que os envelopes do coletor param e voltam | Prova o hot reload de ponta a ponta. A volta é reverter o ConfigMap e a tag | — |
+| D10 | **Caminhos novos e o coletor `security` exigem restart** (decisão do dev em 2026-12-09, no review do #80). Qualquer mudança na entrada `security` (ligar, desligar, entrar ou sair da lista, parâmetros) e qualquer mudança que faça um coletor ler caminhos novos (`paths`, `scan_paths`, `monitored_files`, `seen_ports_path`) não é aplicada: WARN com o nome da entrada (`collectors.logs#0`), e a config efetiva fica com a versão em execução. Parar de ler (desligar ou remover a entrada) vale sem restart | O review mostrou que, com hot reload, quem edita a config passaria a ler qualquer arquivo legível pelo agent (no staging o pod roda como root; o `get.sh` dá `CAP_DAC_READ_SEARCH`) e a zerar a baseline de integridade do `security` em até 60 s, sem o restart visível que antes era necessário | `watcher.rs` (`classify_collectors`) |
 
 ---
 
@@ -70,13 +71,13 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 
 | # | Ameaça | Cenário | Risco | Mitigação |
 |---|--------|---------|-------|-----------|
-| T1 | Tampering | Quem altera o arquivo de config (acesso ao host ou ao ConfigMap) muda o que o agent coleta sem restart | Médio | O hot reload só antecipa o que já valeria no próximo restart. Passa pelo mesmo `validate()` do boot. Endpoint, TLS e enrollment exigem restart (D2, SAC1). Log INFO com hash antigo, hash novo e os nomes dos campos aplicados |
+| T1 | Tampering | Quem altera o arquivo de config (acesso ao host ou ao ConfigMap) muda o que o agent coleta sem restart | Médio | O hot reload só antecipa o que já valeria no próximo restart. Passa pelo mesmo `validate()` do boot. Endpoint, TLS e enrollment exigem restart (D2, SAC1). Log INFO com hash antigo, hash novo e os nomes dos campos aplicados. Caminhos novos e o coletor `security` exigem restart (D10) |
 | T2 | Denial of Service | Config inválida no reload para coletores e o agent fica sem coletar | Médio | O agent valida e monta os coletores novos **antes** de parar os antigos. Se algo falha, fica tudo como estava (SAC3) |
 | T3 | Denial of Service | Arquivo editado várias vezes recria coletores em laço, ou o reload duplica logs | Baixo | Só aplica com hash diferente; reconciliação por coletor (D1); o coletor de logs só é recriado se a config dele mudar |
 | T4 | Information Disclosure | Um reload remove padrões de redaction e dado sensível passa a sair do host | Médio | Os padrões embutidos ficam sempre ativos (SAC4). A troca dos padrões configurados é logada (quantidade antes e depois, sem os padrões) |
 | T5 | Information Disclosure | O log do reload imprime valores da config (parâmetros de coletor podem ter DSN, senha, token) | Médio | O log traz só hashes e nomes de campos, nunca valores (SAC2) |
-| T6 | Repudiation | Config muda sem rastro | Baixo | INFO no reload e hash efetivo no heartbeat (D3) |
-| T7 | Elevation of Privilege | Parâmetros de coletor mudam em tempo de execução (por exemplo, os caminhos do coletor de logs) | Baixo | O mesmo que no boot: o agent só lê o que o pod monta, e o ServiceAccount é read-only. Nada novo |
+| T6 | Repudiation | Config muda sem rastro | Baixo | INFO no reload ("config reload applied", com hash e chaves dos coletores) e hash efetivo no heartbeat (D3). Nenhum serviço do backend guarda o `config_hash` hoje, então o rastro é o log local do agent |
+| T7 | Elevation of Privilege | Parâmetros de caminho mudam em tempo de execução: o coletor de logs leria qualquer arquivo legível pelo agent (root no pod; `CAP_DAC_READ_SEARCH` no `get.sh`) e o `security` gravaria em outro caminho | Alto (antes do D10) | D10: caminhos novos e o coletor `security` só com restart. Outros parâmetros não ganham acesso novo |
 
 ---
 
@@ -146,6 +147,12 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 **QUANDO** o coletor de processos gera o próximo envelope
 **ENTÃO** os padrões embutidos continuam aplicados
 
+### SAC5 — Caminhos novos e `security` só com restart (D10)
+**DADO** o agent rodando com os coletores `logs` e `security`
+**QUANDO** o arquivo muda `logs.paths`, adiciona um coletor com caminho, ou liga, desliga, remove ou muda um parâmetro do `security`
+**ENTÃO** nada disso é aplicado, um WARN cita só a entrada (`collectors.logs#0`) e a config efetiva continua com a versão em execução; desligar o `logs` vale sem restart
+
+
 ---
 
 ## Tasks
@@ -200,3 +207,11 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
   - O review adversarial do #77 achou os itens 2, 3, 5 e 6 da situação atual. Ao conferir o código, apareceram o item 1 (canal descartado) e o 4 (checagem de restart comparando a config com ela mesma).
   - A HU279 corrigiu o hash instável (`sort_all_objects()`), e a validação no staging confirmou o fim do reload espúrio. Ela também mostrou a releitura dos logs no boot (item 7).
 - **2026-12-09, Gate 2 aprovado** (com o D6). Já na implementação, apareceu o item 9: o `interval_seconds` nunca foi usado. O dev decidiu deixar o intervalo fora desta HU (card https://trello.com/c/PDYcGLqz). O AC1, o AC7, o D2 e o D9 passaram a usar ligar e desligar coletor e mudança de parâmetro.
+- **2026-12-09, review adversarial do #80 (segurança):**
+  - Bloqueador corrigido: recarregar o coletor `otel` derrubava o receptor OTLP (4317/4318) até o restart, porque o coletor novo, montado antes de o antigo parar (T2), encontrava a porta ocupada. Os servidores OTLP agora tentam o bind de novo por até 5 s; teste de regressão com o coletor real.
+  - SAC2: as mensagens do `validate()` passaram a citar posições (`redaction_patterns[1]`, `collectors[0]`), não valores; nome de coletor desconhecido também vai por posição.
+  - O `interval_seconds`, que não é usado, saiu da impressão digital do coletor (mudar só ele recriava o coletor e relia os logs).
+  - D6 ganhou checagem sobre o valor parseado (`{} # c`, `%YAML 1.2`, `!!map {}`).
+  - D10 (caminhos novos e `security` só com restart), por decisão do dev.
+  - Menores: o label dos padrões de redaction deixou de vazar memória a cada troca; `is_hot_reloadable`/`requires_restart`, públicas, sem uso e contrárias ao D2, foram removidas.
+  - Limitações registradas: o watcher grava a config efetiva antes de o runtime aplicá-la (se o `apply` falhar, o watcher só tenta de novo quando o arquivo mudar; hoje o `apply` não tem caminho de falha alcançável, porque o `validate()` já compila os padrões e o `build_collector` não falha); e o `load_effective` valida depois dos overrides `DODO_*`, então um valor inválido no arquivo, coberto por um override, só aparece quando o override sai.
