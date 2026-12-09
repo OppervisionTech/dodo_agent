@@ -10,6 +10,106 @@ fn load_pem_bytes(path: &str, label: &str) -> TransportResult<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// SAC1 (HU279): a server whose certificate chains to a CA that is neither
+    /// `ca_cert_path` nor a system root is refused, with no plaintext fallback.
+    /// The same server is accepted once its CA is configured, so the refusal
+    /// comes from the trust check and from nothing else.
+    #[tokio::test]
+    async fn server_outside_the_trusted_cas_is_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio_rustls::rustls;
+
+        let ca = |name: &str| {
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            rcgen::Certificate::from_params(params).expect("CA")
+        };
+        let server_ca = ca("server CA");
+        let unrelated_ca = ca("unrelated CA");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new());
+        params.subject_alt_names = vec![rcgen::SanType::IpAddress(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+        )];
+        let server_cert = rcgen::Certificate::from_params(params).expect("server cert");
+        let chain = vec![rustls::pki_types::CertificateDer::from(
+            server_cert
+                .serialize_der_with_signer(&server_ca)
+                .expect("sign server cert"),
+        )];
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(server_cert.serialize_private_key_der().into());
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("server TLS config");
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let counter = handshakes.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (acceptor, counter) = (acceptor.clone(), counter.clone());
+                tokio::spawn(async move {
+                    if let Ok(stream) = acceptor.accept(socket).await {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(mut connection) = h2::server::handshake(stream).await {
+                            while let Some(Ok(_)) = connection.accept().await {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let directory = crate::test_network::Directory::new();
+        let write_ca = |name: &str, ca: &rcgen::Certificate| {
+            let path = directory.0.join(name);
+            std::fs::write(&path, ca.serialize_pem().expect("CA pem")).expect("write CA");
+            path.to_str().expect("path").to_string()
+        };
+        let mut config = TransportConfig {
+            endpoint_address: address,
+            timeout_ms: 0,
+            ca_cert_path: write_ca("unrelated-ca.pem", &unrelated_ca),
+            ..Default::default()
+        };
+        let refused = build_grpc_channel(&config).await;
+        assert!(
+            matches!(refused, Err(TransportError::Connection(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            0,
+            "TLS must not complete"
+        );
+
+        config.ca_cert_path = write_ca("server-ca.pem", &server_ca);
+        let accepted = build_grpc_channel(&config).await;
+        assert!(accepted.is_ok(), "{accepted:?}");
+        // With TLS 1.3 the client finishes first; wait for the server side.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while handshakes.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server completed the TLS handshake");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn missing_or_invalid_tls_material_and_endpoints_fail_closed() {
         let directory = crate::test_network::Directory::new();

@@ -27,3 +27,5 @@ uuid = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 h2 = "0.4"
+# SAC1 test server (HU279); ring only, no aws-lc (C) in the build.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

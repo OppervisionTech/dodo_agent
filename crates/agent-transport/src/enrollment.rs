@@ -314,15 +314,8 @@ fn refresh_proof(agent_id: &str, certs_dir: &str) -> Result<(String, u64, String
     let key_pem = std::fs::read_to_string(format!("{certs_dir}/agent-key.pem"))
         .context("reading refresh identity key")?;
     let (_, csr_pem) = generate_csr(agent_id, Some(&key_pem))?;
-    let mut cursor = std::io::Cursor::new(key_pem.as_bytes());
-    let der = rustls_pemfile::private_key(&mut cursor)?.context("missing PKCS8 private key")?;
     let rng = ring::rand::SystemRandom::new();
-    let key = ring::signature::EcdsaKeyPair::from_pkcs8(
-        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-        der.secret_der(),
-        &rng,
-    )
-    .map_err(|_| anyhow::anyhow!("invalid P256 identity key"))?;
+    let key = signing_key(&key_pem, &rng)?;
     let proof_timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let message = format!("dodo-token-refresh\n{agent_id}\n{proof_timestamp}");
     let signature = key
@@ -330,6 +323,21 @@ fn refresh_proof(agent_id: &str, certs_dir: &str) -> Result<(String, u64, String
         .map_err(|_| anyhow::anyhow!("signing refresh proof failed"))?;
     let proof_signature = base64::engine::general_purpose::STANDARD.encode(signature.as_ref());
     Ok((csr_pem, proof_timestamp, proof_signature))
+}
+
+/// The agent's ECDSA P-256 identity key: the first private key in its PEM file.
+fn signing_key(
+    key_pem: &str,
+    rng: &dyn ring::rand::SecureRandom,
+) -> Result<ring::signature::EcdsaKeyPair> {
+    let mut cursor = std::io::Cursor::new(key_pem.as_bytes());
+    let der = rustls_pemfile::private_key(&mut cursor)?.context("missing PKCS8 private key")?;
+    ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        der.secret_der(),
+        rng,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid P256 identity key"))
 }
 
 pub async fn refresh_token(
@@ -669,6 +677,94 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn unreadable_certificate_files_ask_for_renewal() {
+        // SAC2 (HU279): a certificate file that does not parse is never trusted.
+        let directory = crate::test_network::Directory::new();
+        let path = directory.0.join("agent.pem");
+        let path = path.to_str().expect("path");
+        let (key_pem, _) = generate_csr("test-agent", None).expect("key");
+        let valid = Certificate::from_params(CertificateParams::default())
+            .expect("cert")
+            .serialize_pem()
+            .expect("pem");
+        let unterminated = valid.lines().take(3).collect::<Vec<_>>().join("\n");
+        for (label, contents) in [
+            ("empty", String::new()),
+            ("binary garbage", "\u{0}\u{1}\u{2}\u{ff}".to_string()),
+            ("private key instead of certificate", key_pem),
+            ("unterminated section", unterminated),
+        ] {
+            std::fs::write(path, contents).expect("write");
+            assert!(cert_needs_renewal(path), "{label}");
+        }
+        // A corrupt section is skipped and the next certificate is used.
+        let corrupt_then_valid =
+            format!("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n{valid}");
+        std::fs::write(path, corrupt_then_valid).expect("write");
+        assert!(!cert_needs_renewal(path));
+    }
+
+    #[test]
+    fn unreadable_identity_keys_are_errors() {
+        // SAC2 (HU279): the refresh proof is never signed with a key that does
+        // not parse as a P-256 PKCS#8 private key.
+        let rng = ring::rand::SystemRandom::new();
+        let (key_pem, _) = generate_csr("test-agent", None).expect("key");
+        assert!(signing_key(&key_pem, &rng).is_ok());
+        let cert_pem = Certificate::from_params(CertificateParams::default())
+            .expect("cert")
+            .serialize_pem()
+            .expect("pem");
+        let mut ed25519 = CertificateParams::default();
+        ed25519.alg = &rcgen::PKCS_ED25519;
+        let ed25519 = Certificate::from_params(ed25519)
+            .expect("ed25519")
+            .serialize_private_key_pem();
+        let truncated = key_pem.lines().take(2).collect::<Vec<_>>().join("\n");
+        for (label, contents) in [
+            ("empty", String::new()),
+            ("binary garbage", "\u{0}\u{1}\u{2}\u{ff}".to_string()),
+            ("certificate instead of key", cert_pem),
+            ("truncated key", truncated),
+            (
+                "corrupt base64",
+                "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n".to_string(),
+            ),
+            ("Ed25519 key instead of P-256", ed25519),
+        ] {
+            assert!(signing_key(&contents, &rng).is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn refresh_proof_is_signed_with_the_first_key_in_the_file() {
+        // SAC3 (HU279): the proof verifies with the agent's public key and not
+        // with any other P-256 key, even one stored after it in the same file.
+        let rng = ring::rand::SystemRandom::new();
+        let (agent_key, _) = generate_csr("test-agent", None).expect("agent key");
+        let (other_key, _) = generate_csr("test-agent", None).expect("other key");
+        let message = b"dodo-token-refresh\ntest-agent\n0";
+        let signature = signing_key(&format!("{agent_key}{other_key}"), &rng)
+            .expect("signer")
+            .sign(&rng, message)
+            .expect("sign");
+        let verifies_with = |pem: &str| {
+            let public = KeyPair::from_pem(pem)
+                .expect("key")
+                .public_key_raw()
+                .to_vec();
+            ring::signature::UnparsedPublicKey::new(
+                &ring::signature::ECDSA_P256_SHA256_ASN1,
+                public,
+            )
+            .verify(message, signature.as_ref())
+            .is_ok()
+        };
+        assert!(verifies_with(&agent_key));
+        assert!(!verifies_with(&other_key));
     }
 
     /// The ingestor's enrollment handler reads `host_id` from the request
