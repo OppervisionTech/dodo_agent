@@ -1,0 +1,113 @@
+{
+  "agent_id_path": "/var/lib/aegis-agent/agent-id",
+  "buffer": {
+    "flush_interval_ms": 5000,
+    "max_batch_size": 500,
+    "max_size_bytes": 536870912,
+    "path": "/var/lib/aegis-agent/buffer"
+  },
+  "collectors": [
+    {
+      "enabled": true,
+      "interval_seconds": 5,
+      "name": "cpu",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 5,
+      "name": "memory",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "disk",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 5,
+      "name": "network",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "process",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 15,
+      "name": "kubernetes",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 1,
+      "name": "logs",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 30,
+      "name": "heartbeat",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 30,
+      "name": "self_metrics",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 3600,
+      "name": "inventory",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "security",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 10,
+      "name": "docker",
+      "parameters": {}
+    }
+  ],
+  "config_pull_interval_seconds": 0,
+  "endpoint": {
+    "address": "aegis-ingestor:50051",
+    "retry_backoff_ms": 1000,
+    "retry_max": 3,
+    "timeout_ms": 5000
+  },
+  "enrollment_endpoint": "",
+  "env": null,
+  "health": {
+    "enabled": true,
+    "listen": "127.0.0.1:9090"
+  },
+  "labels": {
+    "environment": "prod"
+  },
+  "logging": {
+    "file_path": "",
+    "level": "info",
+    "output": "stdout"
+  },
+  "redaction_patterns": [],
+  "tls": {
+    "ca_cert_path": "",
+    "client_cert_path": "",
+    "client_key_path": "",
+    "enabled": false,
+    "verify_server": false
+  },
+  "version": null
+}

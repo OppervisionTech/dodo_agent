@@ -60,6 +60,24 @@ fn staging_config_parses_like_the_reference() {
     );
 }
 
+/// Configs written by the installers and the Helm chart (rendered with the
+/// example hosts; recorded with serde_yaml 0.9.34 like the files above).
+#[test]
+fn installer_and_helm_configs_parse_like_the_reference() {
+    for name in [
+        "getsh-server",
+        "getsh-dev",
+        "install-sh",
+        "helm-default",
+        "helm-logs",
+    ] {
+        check(
+            manifest_dir().join(format!("tests/fixtures/{name}.yaml")),
+            &format!("{name}.json"),
+        );
+    }
+}
+
 #[test]
 fn invalid_yaml_is_a_parse_error() {
     let result = agent_config::loader::parse_yaml("collectors: [name: cpu\n  enabled: true");

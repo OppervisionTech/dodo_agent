@@ -3,8 +3,24 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 /// Parse a configuration from YAML text, without validation.
+///
+/// The options keep the behaviour of the parser used before HU279
+/// (`serde_yaml` 0.9), so a config that loaded before still loads: an empty
+/// or null value is `""` in a string field and an empty section falls back to
+/// its defaults, the last duplicate key wins, `<<` is an ordinary (ignored)
+/// key and only `true`/`false` are booleans. Errors give line and column but
+/// no snippet of the file, which may hold secrets next to the bad line.
 pub fn parse_yaml(contents: &str) -> ConfigResult<LocalAgentConfig> {
-    Ok(serde_saphyr::from_str(contents)?)
+    use serde_saphyr::options::{DuplicateKeyPolicy, MergeKeyPolicy};
+    let options = serde_saphyr::options! {
+        null_as_string: true,
+        duplicate_keys: DuplicateKeyPolicy::PassThrough,
+        merge_keys: MergeKeyPolicy::AsOrdinary,
+        strict_booleans: true,
+        allow_numeric_underscores: false,
+        with_snippet: false,
+    };
+    Ok(serde_saphyr::from_str_with_options(contents, options)?)
 }
 
 /// Load configuration from a YAML file.
