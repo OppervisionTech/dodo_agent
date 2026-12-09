@@ -215,3 +215,11 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
   - D10 (caminhos novos e `security` só com restart), por decisão do dev.
   - Menores: o label dos padrões de redaction deixou de vazar memória a cada troca; `is_hot_reloadable`/`requires_restart`, públicas, sem uso e contrárias ao D2, foram removidas.
   - Limitações registradas: o watcher grava a config efetiva antes de o runtime aplicá-la (se o `apply` falhar, o watcher só tenta de novo quando o arquivo mudar; hoje o `apply` não tem caminho de falha alcançável, porque o `validate()` já compila os padrões e o `build_collector` não falha); e o `load_effective` valida depois dos overrides `DODO_*`, então um valor inválido no arquivo, coberto por um override, só aparece quando o override sai.
+- **2026-12-09, review adversarial do #80 (concorrência):** confirmou a correção do OTLP. Corrigido no PR:
+  - Supervisor: chave repetida não deixa mais task órfã (a primeira vence); task de coletor que morreu (panic) é recriada no reconcile seguinte em vez de seguir como ativa; parar um coletor num reload dá 2 s para a passada em andamento terminar (envelopes esperando canal cheio) antes do abort. O shutdown continua abortando na hora.
+  - O bind do OTLP tenta até o cancelamento, com backoff de até 1 s e um WARN se a porta seguir ocupada.
+  - Runtime: o coletor recebe sempre o engine de redaction guardado no runtime (volta ao anterior se o reconcile falhar); o hash é publicado antes de os coletores subirem no boot.
+  - Testes que faltavam (mutações que passavam): ponta a ponta com o binário (o arquivo muda, o coletor novo reporta sem restart, o log diz "config reload applied") e o `apply` aplicando o `logging.level` pelo handle.
+  - Achado anterior à HU, exposto pelo teste novo: sem `/etc/machine-id`, dois agents que sobem juntos no mesmo host disputam o arquivo de identidade do host (`agent-platform`, `read_or_generate_persisted`), e o perdedor pode lê-lo ainda vazio e abortar. O teste novo usa `DODO_HOST_ID` próprio; a correção fica para outra HU.
+  - Limitação registrada: as chaves dos coletores são por posição entre entradas com o mesmo nome (`logs#0`, `logs#1`). Com entradas repetidas, remover uma do meio desloca as chaves; com o D10 isso não abre leitura nova (vira "precisa de restart"), e as configs reais não repetem coletor.
+
