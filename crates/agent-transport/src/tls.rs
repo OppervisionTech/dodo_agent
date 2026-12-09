@@ -37,6 +37,54 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 mod tests {
     use super::*;
 
+    /// HU281 AC1, SAC1, SAC2: a server that accepts TCP and never answers the
+    /// TLS ClientHello must not hold the connect forever. The connect gives
+    /// up with an error (never a channel, never plaintext) that names only the
+    /// address and the deadline.
+    #[tokio::test]
+    async fn a_mute_tls_server_times_out_the_connect() {
+        let server = crate::test_network::mute().await;
+        let config = TransportConfig {
+            endpoint_address: server.address.clone(),
+            timeout_ms: 0,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            build_grpc_channel(&config),
+        )
+        .await
+        .expect("the connect must give up within its deadline");
+        let elapsed = started.elapsed();
+        let Err(TransportError::Connection(message)) = result else {
+            panic!("expected a connection error: {result:?}");
+        };
+        assert!(elapsed < std::time::Duration::from_secs(13), "{elapsed:?}");
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains(&server.address), "{message}");
+    }
+
+    /// HU281 AC2: without TLS, tonic's connect does not wait for the server's
+    /// HTTP/2 answer, so a mute server does not hold it either; the deadline
+    /// still bounds it.
+    #[tokio::test]
+    async fn a_mute_plaintext_server_never_holds_the_connect() {
+        let server = crate::test_network::mute().await;
+        let config = TransportConfig {
+            endpoint_address: server.address.clone(),
+            tls_enabled: false,
+            timeout_ms: 0,
+            ..Default::default()
+        };
+        let _result = tokio::time::timeout(
+            std::time::Duration::from_secs(13),
+            build_grpc_channel(&config),
+        )
+        .await
+        .expect("the connect must not hang");
+    }
+
     /// HU279: an HTTP/2 stream reset keeps its gRPC code, as with tonic 0.12.
     /// The retry policy repeats Unavailable (REFUSED_STREAM while Kong or the
     /// ingestor roll out) and must not get Unknown instead; tonic 0.13 only
@@ -298,21 +346,11 @@ pub async fn build_grpc_channel(
         if config.timeout_ms > 0 {
             endpoint = endpoint.timeout(std::time::Duration::from_millis(config.timeout_ms as u64));
         }
-        // Unconditional: bounds the initial connect even when timeout_ms == 0
-        // (the command channel's deliberate "no per-call deadline, stream
-        // stays open indefinitely" setting) — otherwise a hung TCP/TLS
-        // handshake blocks forever, uninterruptible even by shutdown.
-        endpoint = endpoint.connect_timeout(std::time::Duration::from_secs(10));
+        // tonic applies connect_timeout to the TCP connect only; connect()
+        // below bounds the whole connect (HU281).
+        endpoint = endpoint.connect_timeout(CONNECT_DEADLINE);
 
-        let channel = endpoint.connect().await.map_err(|e| {
-            TransportError::Connection(format!(
-                "failed to connect to {}: {}",
-                config.endpoint_address,
-                error_chain(&e)
-            ))
-        })?;
-
-        return Ok(channel);
+        return connect(endpoint, &config.endpoint_address).await;
     }
 
     // mTLS for production (via Kong)
@@ -357,15 +395,34 @@ pub async fn build_grpc_channel(
     if config.timeout_ms > 0 {
         endpoint = endpoint.timeout(std::time::Duration::from_millis(config.timeout_ms as u64));
     }
-    endpoint = endpoint.connect_timeout(std::time::Duration::from_secs(10));
+    // TCP only, as above; connect() bounds TLS and HTTP/2 as well.
+    endpoint = endpoint.connect_timeout(CONNECT_DEADLINE);
 
-    let channel = endpoint.connect().await.map_err(|e| {
-        TransportError::Connection(format!(
-            "failed to connect to {}: {}",
-            config.endpoint_address,
+    connect(endpoint, &config.endpoint_address).await
+}
+
+/// Deadline for the whole connect: TCP, TLS and HTTP/2 handshakes (HU281).
+/// Without it a server that accepts TCP and never answers the handshake (a
+/// stuck LB or Kong) held the connect forever, and the transport loop, the
+/// channel lock and the command channel with it.
+const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Connect within [`CONNECT_DEADLINE`]. Running out of time is a connection
+/// error like any other: no retry and no fallback here; the callers already
+/// buffer to disk and back off.
+async fn connect(
+    endpoint: tonic::transport::Endpoint,
+    address: &str,
+) -> TransportResult<tonic::transport::Channel> {
+    match tokio::time::timeout(CONNECT_DEADLINE, endpoint.connect()).await {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(e)) => Err(TransportError::Connection(format!(
+            "failed to connect to {address}: {}",
             error_chain(&e)
-        ))
-    })?;
-
-    Ok(channel)
+        ))),
+        Err(_) => Err(TransportError::Connection(format!(
+            "failed to connect to {address}: timed out after {}s",
+            CONNECT_DEADLINE.as_secs()
+        ))),
+    }
 }

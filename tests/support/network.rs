@@ -151,6 +151,26 @@ where
     }
 }
 
+/// Accepts TCP connections and never answers, like a stuck LB or Kong: each
+/// socket stays open, silent, until the server is dropped (HU281).
+#[allow(dead_code)]
+pub async fn mute() -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (stop, _receiver) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    Server {
+        address,
+        stop,
+        task,
+    }
+}
+
 pub struct Directory(pub std::path::PathBuf);
 impl Default for Directory {
     fn default() -> Self {
