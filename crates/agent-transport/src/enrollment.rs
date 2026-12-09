@@ -16,7 +16,9 @@ pub fn cert_needs_renewal(path: &str) -> bool {
     let Ok(pem_bytes) = std::fs::read(path) else {
         return true;
     };
-    // First certificate that parses; corrupt sections are skipped.
+    // The first CERTIFICATE section decides. A section whose base64 does not
+    // decode is skipped (as with rustls-pemfile); one that decodes to something
+    // that is not a certificate is still chosen and fails below (renewal).
     let cert_der = CertificateDer::pem_slice_iter(&pem_bytes)
         .find_map(|r| r.ok())
         .map(|c| c.to_vec());
@@ -332,8 +334,14 @@ fn signing_key(
     key_pem: &str,
     rng: &dyn ring::rand::SecureRandom,
 ) -> Result<ring::signature::EcdsaKeyPair> {
-    let der =
-        PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("reading PKCS8 private key")?;
+    // Fixed messages, no source: the parser's error can quote the offending
+    // line, and in this file that line is the private key.
+    let der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|e| match e {
+        rustls_pki_types::pem::Error::NoItemsFound => {
+            anyhow::anyhow!("no private key in the identity key file")
+        }
+        _ => anyhow::anyhow!("malformed PEM in the identity key file"),
+    })?;
     ring::signature::EcdsaKeyPair::from_pkcs8(
         &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
         der.secret_der(),
@@ -694,19 +702,93 @@ mod tests {
             .expect("pem");
         let unterminated = valid.lines().take(3).collect::<Vec<_>>().join("\n");
         for (label, contents) in [
-            ("empty", String::new()),
-            ("binary garbage", "\u{0}\u{1}\u{2}\u{ff}".to_string()),
-            ("private key instead of certificate", key_pem),
-            ("unterminated section", unterminated),
+            ("empty", Vec::new()),
+            (
+                "binary garbage, not UTF-8",
+                vec![0x00, 0xff, 0xfe, 0x80, 0x0a],
+            ),
+            ("private key instead of certificate", key_pem.into_bytes()),
+            ("unterminated section", unterminated.into_bytes()),
         ] {
             std::fs::write(path, contents).expect("write");
             assert!(cert_needs_renewal(path), "{label}");
         }
-        // A corrupt section is skipped and the next certificate is used.
+        // A section whose base64 does not decode is skipped.
         let corrupt_then_valid =
             format!("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n{valid}");
         std::fs::write(path, corrupt_then_valid).expect("write");
         assert!(!cert_needs_renewal(path));
+    }
+
+    #[test]
+    fn the_first_certificate_in_the_file_decides_renewal() {
+        // T1 (HU279): the leaf comes first and decides; a later certificate in
+        // the file (a chain, a stale copy) must not hide or fake its expiry.
+        let directory = crate::test_network::Directory::new();
+        let path = directory.0.join("agent.pem");
+        let path = path.to_str().expect("path");
+        let mut params = CertificateParams::default();
+        params.not_after = rcgen::date_time_ymd(2000, 1, 1);
+        let expired = Certificate::from_params(params)
+            .expect("expired")
+            .serialize_pem()
+            .expect("pem");
+        let valid = Certificate::from_params(CertificateParams::default())
+            .expect("valid")
+            .serialize_pem()
+            .expect("pem");
+        std::fs::write(path, format!("{expired}{valid}")).expect("write");
+        assert!(cert_needs_renewal(path), "expired leaf, valid one after it");
+        std::fs::write(path, format!("{valid}{expired}")).expect("write");
+        assert!(
+            !cert_needs_renewal(path),
+            "valid leaf, expired one after it"
+        );
+    }
+
+    #[test]
+    fn refresh_csr_and_proof_come_from_the_key_on_disk() {
+        // T1 (HU279): the renewal CSR and the refresh proof use the one key in
+        // agent-key.pem, so the renewed certificate matches the proven key.
+        use base64::Engine as _;
+        let directory = crate::test_network::Directory::new();
+        let dir = directory.0.join("certs");
+        let (key, _) = generate_csr("test-agent", None).expect("key");
+        write_private_file(
+            dir.join("agent-key.pem").to_str().expect("path"),
+            key.as_bytes(),
+        )
+        .expect("persist key");
+        let (csr_pem, timestamp, signature) =
+            refresh_proof("test-agent", dir.to_str().expect("dir")).expect("proof");
+        let csr_der =
+            rustls_pki_types::CertificateSigningRequestDer::from_pem_slice(csr_pem.as_bytes())
+                .expect("CSR PEM");
+        let (_, csr) = x509_parser::certification_request::X509CertificationRequest::from_der(
+            csr_der.as_ref(),
+        )
+        .expect("CSR DER");
+        let csr_public = csr
+            .certification_request_info
+            .subject_pki
+            .subject_public_key
+            .data
+            .to_vec();
+        let key_public = KeyPair::from_pem(&key)
+            .expect("key")
+            .public_key_raw()
+            .to_vec();
+        assert_eq!(csr_public, key_public, "CSR carries another key");
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(signature)
+            .expect("base64");
+        let message = format!("dodo-token-refresh\ntest-agent\n{timestamp}");
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_ASN1,
+            csr_public,
+        )
+        .verify(message.as_bytes(), &signature)
+        .expect("proof verifies with the CSR key");
     }
 
     #[test]
@@ -736,9 +818,34 @@ mod tests {
                 "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n".to_string(),
             ),
             ("Ed25519 key instead of P-256", ed25519),
+            (
+                "corrupt section before the key",
+                format!("-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n{key_pem}"),
+            ),
+            (
+                "PKCS#1 section before the PKCS#8 key",
+                format!(
+                    "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n{key_pem}"
+                ),
+            ),
         ] {
             assert!(signing_key(&contents, &rng).is_err(), "{label}");
         }
+    }
+
+    #[test]
+    fn identity_key_errors_never_carry_key_material() {
+        // The PEM parser's error can quote the offending line. That line is
+        // the private key, and the error is logged on every retry and printed
+        // with {:?} when the agent exits.
+        let rng = ring::rand::SystemRandom::new();
+        let (key_pem, _) = generate_csr("test-agent", None).expect("key");
+        let body = key_pem.lines().nth(1).expect("base64 line").to_string();
+        let glued = key_pem.replacen("-----\n", "-----", 1);
+        let error = signing_key(&glued, &rng).expect_err("illegal section start");
+        let debug = format!("{error:?}");
+        assert!(!debug.contains(&body[..16]), "{debug}");
+        assert!(!debug.contains("45, 45, 45"), "{debug}");
     }
 
     #[test]
