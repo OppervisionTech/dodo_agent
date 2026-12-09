@@ -144,7 +144,7 @@ SPEC → THREAT (STRIDE obrigatório) → IMPLEMENT → REVIEW (adversarial) →
 
 ### Regras inegociáveis
 
-- **Toda feature começa com HU no Notion** (formato CQPD: Como/Quero/Para/Deve)
+- **Toda feature começa com uma US no Trello** (board Dodo Monitoring, formato CQPD: Como/Quero/Para/Deve)
 - **Story file obrigatório** antes de escrever código (`docs/templates/story.md`)
 - **Threat assessment (STRIDE) obrigatório** para este repo
 - **PR usa template padrão** (`docs/templates/pr-template.md`)
