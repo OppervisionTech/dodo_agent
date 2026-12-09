@@ -274,18 +274,30 @@ mod tests {
         assert_eq!(config_hash(&config), expected);
     }
     #[test]
-    fn config_hash_ignores_label_insertion_order() {
-        // Same labels, maps built in opposite order: HashMap iteration order
-        // must not leak into the hash (it is sent on every heartbeat).
+    fn config_hash_ignores_hashmap_iteration_order() {
+        // Each HashMap gets its own RandomState, so two maps holding the same
+        // 24 labels iterate in different orders (a repeat of one of 24! orders
+        // is not a realistic flake). That order must not leak into the hash,
+        // which is sent on every heartbeat.
+        let labels: Vec<(String, String)> = (0..24)
+            .map(|i| (format!("label-{i:02}"), i.to_string()))
+            .collect();
         let mut a = LocalAgentConfig::default();
         let mut b = LocalAgentConfig::default();
-        for (k, v) in [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5")] {
-            a.labels.insert(k.into(), v.into());
-        }
-        for (k, v) in [("e", "5"), ("d", "4"), ("c", "3"), ("b", "2"), ("a", "1")] {
-            b.labels.insert(k.into(), v.into());
-        }
+        a.labels.extend(labels.iter().cloned());
+        b.labels.extend(labels.iter().rev().cloned());
         assert_eq!(config_hash(&a), config_hash(&b));
+    }
+    #[test]
+    fn config_hash_of_the_staging_config_is_pinned() {
+        // Golden value: a change to the hash format shows up here. Keys are
+        // sorted, so it holds with and without serde_json's preserve_order.
+        let config = parse_yaml(include_str!("../tests/fixtures/staging-agent.yaml"))
+            .expect("staging config");
+        assert_eq!(
+            config_hash(&config),
+            "90a2163393eb15248a405c4ef47318f2aeb8f18680b0c54d68daa1cef1d6685e"
+        );
     }
     #[test]
     fn malformed_existing_config_never_falls_back() {
