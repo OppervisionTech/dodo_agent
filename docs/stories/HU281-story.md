@@ -47,14 +47,15 @@
 
 | # | Decisão | Justificativa | Referência |
 |---|---------|---------------|------------|
-| D1 | **Prazo total no `connect()`**: `tokio::time::timeout(CONNECT_DEADLINE, endpoint.connect())` nos dois caminhos do `build_grpc_channel` (TLS e texto puro em loopback). `CONNECT_DEADLINE` = 10 s, o mesmo que o `connect_timeout` pretendia | Cobre TCP, TLS e HTTP/2 de uma vez. Um só ponto para o transporte e o canal de comandos. O `connect_timeout` de 10 s fica (vale para o TCP e dá a mensagem certa quando é o TCP que falha) | `tls.rs` (`build_grpc_channel`) |
-| D2 | **Estouro do prazo vira `TransportError::Connection`** com mensagem fixa: endereço e "timed out after 10s". Não há fallback nem nova tentativa dentro do `build_grpc_channel` | O caminho de erro que já existe faz o resto: o `submit_batch` falha, o lote vai para o buffer em disco e o replay tenta de novo. O canal de comandos entra no backoff que já tem. Nunca cai para texto puro nem afrouxa a verificação | `grpc_client.rs`, `src/main.rs` (`run_transport`), `agent-command/src/channel.rs` |
+| D1 | **Prazo total no `connect()`**: `tokio::time::timeout(CONNECT_DEADLINE, endpoint.connect())` nos dois caminhos do `build_grpc_channel` (TLS e texto puro em loopback). `CONNECT_DEADLINE` = 10 s, o mesmo que o `connect_timeout` pretendia | Cobre TCP, TLS e HTTP/2 de uma vez. Um só ponto para o transporte e o canal de comandos. O `connect_timeout` de 10 s fica como limite redundante do TCP (com os dois em 10 s, a mensagem que aparece costuma ser a do prazo total). **Revisado no review:** o prazo cobre o TCP e o TLS do connect inicial; o tonic não espera o HTTP/2 no connect, e as reconexões internas do canal em cache ficam com o D9 | `tls.rs` (`build_grpc_channel`) |
+| D2 | **Estouro do prazo vira `TransportError::Unresponsive`** (variante nova, revisada no review), com mensagem fixa: endereço e "timed out after 10s". O retry não repete `Unresponsive` | Sem isso, o retry repetia o estouro: com `retry_max: 3` (staging), 4 × 10 s mais backoff = 47 s por lote. O lote vai para o disco e o replay tenta depois. Nunca cai para texto puro nem afrouxa a verificação | `lib.rs`, `retry.rs`, `grpc_client.rs`, `src/main.rs`, `agent-command/src/channel.rs` |
 | D3 | **O lock do canal continua no `ensure_connected`** | Com o connect limitado, a espera no lock também fica limitada (no máximo o prazo). Trocar o desenho do lock não é necessário para o objetivo | `grpc_client.rs:53` |
 | D4 | **Prazo fixo, sem campo novo na config** | 10 s é folgado para TCP, TLS e HTTP/2 mesmo em link ruim, e um estouro não perde dado (vai para o disco). Um campo novo exigiria classificação no hot reload (HU280) e validação. Se o staging mostrar falso positivo, vira config numa HU própria | — |
 | D5 | **Comentários do `tls.rs` corrigidos** para dizer o que cada limite cobre | Item 2 | `tls.rs` |
 | D6 | **Validação no staging**: imagem nova no DaemonSet e conferência de que nada muda no caminho feliz (conexão, lotes, heartbeats). O caminho de falha é provado pelos testes | Simular um Kong mudo no staging afetaria os outros agents e serviços | — |
-| D7 | **Envio do `run_transport` corre contra o cancelamento** (entrou na implementação). O `select!` de fora passa a ser `biased` com o cancelamento primeiro; o lote ao vivo interrompido pelo shutdown vai para o disco; o replay interrompido deixa os registros no disco, sem ack | Sem isso, depois de gravar um lote no disco o laço voltava ao replay, que tentava conectar de novo, e um SIGTERM esperava até 10 s (AC3). Nada se perde: o que não foi enviado fica no disco | `src/main.rs` (`run_transport`) |
-| D8 | **Dreno do shutdown limitado**: cada envio tem 2 s (`SHUTDOWN_SEND_BUDGET`), e depois da primeira falha o resto vai direto para o disco | Com o connect de 10 s, um único envio no dreno consumiria todo o orçamento de 10 s do shutdown do `main` e perderia o que restava em memória | `src/main.rs` |
+| D7 | **Envio do `run_transport` com prioridade e tolerância** (da implementação, revisado no review). O `select!` é `biased` na ordem cancelamento > lote ao vivo > replay. Um envio em andamento, ao vivo ou replay, só é cortado `SHUTDOWN_SEND_BUDGET` (2 s) depois do cancelamento: o lote ao vivo cortado vai para o disco; o replay cortado fica no disco sem ack | Com o replay na frente, um replay mais lento que o intervalo de 5 s ganhava sempre, e os lotes ao vivo não eram lidos com o upstream fora. Cortar na hora duplicava lotes que o servidor já tinha recebido | `src/main.rs` (`run_transport`) |
+| D8 | **Dreno do shutdown limitado**: cada envio tem até 2 s, o dreno inteiro tem 6 s (`SHUTDOWN_DRAIN_BUDGET`), e, quando o upstream não responde (qualquer erro que não seja a rejeição do lote), o resto vai direto para o disco | Os 2 s de tolerância mais os 6 s do dreno cabem nos 10 s do shutdown do `main`; antes, 7 envios lentos mas válidos passavam de 12 s | `src/main.rs` |
+| D9 | **Prazo por tentativa no `GrpcClient`** (do review): cada tentativa (conectar + enviar) tem `CONNECT_DEADLINE + timeout_ms` (30 s quando não há `timeout_ms`). Ao estourar, o canal em cache é descartado e o erro é `Unresponsive` | Achado bloqueante do review: o canal em cache reconecta sozinho quando a conexão cai, e essa reconexão não tinha prazo nenhum (o `timeout_ms` só começa depois que o canal fica pronto). Com o agent já conectado e o Kong reiniciando com o TLS mudo, o envio ficava pendurado para sempre | `grpc_client.rs` |
 
 ---
 
@@ -82,7 +83,7 @@
 **ENTÃO** o connect volta dentro do prazo. Sem TLS, o `connect()` do tonic não espera a resposta HTTP/2 do servidor e devolve o canal logo depois do TCP; a primeira chamada fica limitada pelo `timeout_ms`. O texto original esperava um erro, mas a premissa não vale para texto puro
 
 ### AC3 — O lote cai no disco e o laço segue vivo
-**DADO** o `run_transport` com buffer em disco, apontado para um servidor mudo
+**DADO** o `run_transport` com buffer em disco e a config do staging (`retry_max: 3`), apontado para um servidor TLS mudo
 **QUANDO** chega um lote
 **ENTÃO**:
 - o lote é gravado no buffer em disco em até cerca de 10 s;
@@ -173,4 +174,12 @@
   - Em texto puro, o `connect()` do tonic não espera o servidor, então o AC2 foi revisado: o teste agora garante só que o connect não passa do prazo.
   - O teste do AC3 mostrou que, mesmo com o prazo, o laço podia levar mais 10 s para ver o cancelamento (o replay do disco tenta conectar de novo). Daí o D7 e o D8.
   - O teste do AC4 falha com o código antigo e passa com o novo.
+- **2026-12-09, review adversarial do #82 (2 revisores):**
+  - Bloqueador (D9): o canal em cache reconecta sozinho e essa reconexão não tinha prazo. Reproduzido com um servidor TLS que atende a 1ª conexão e fica mudo depois; corrigido com prazo por tentativa e descarte do canal.
+  - O retry multiplicava o prazo (47 s por lote com `retry_max: 3`); corrigido com `Unresponsive` não repetido (D2).
+  - O `biased` com o replay na frente deixava os lotes ao vivo sem vez; corrigido com a ordem cancelamento > lote ao vivo > replay (D7).
+  - Cortar o envio na hora duplicava lotes já recebidos pelo servidor, e nada no pipeline deduplica (o agent manda `sequence_id` 0; logs em MergeTree; métricas por `CopyFrom`). Agora há a tolerância de 2 s (D7). A entrega continua "pelo menos uma vez": um envio cortado depois da tolerância, ou no limite do dreno, ainda pode duplicar.
+  - O dreno passou a ter orçamento total (D8), e só o upstream sem resposta liga o modo offline.
+  - Teste do AC2 reescrito (o anterior passava mesmo sem o prazo); testes novos para o lado ao vivo do D7 e para o D8.
+  - Para outra HU: um modo offline (circuit breaker) que mande os lotes ao vivo direto para o disco enquanto o upstream estiver fora; e um prazo até o primeiro cabeçalho no stream de comandos, que hoje só o keepalive do HTTP/2 limita.
 
