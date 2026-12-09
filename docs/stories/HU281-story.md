@@ -25,7 +25,7 @@
 
 ### Não faz parte desta HU
 - Timeouts do enrollment e do refresh de token (`reqwest`, com timeouts próprios).
-- Tornar cancelável um envio que já passou do connect: o `timeout_ms` por chamada continua valendo como hoje.
+- ~~Tornar cancelável um envio que já passou do connect~~: entrou na implementação como D7 (ver Story History).
 
 ---
 
@@ -53,6 +53,8 @@
 | D4 | **Prazo fixo, sem campo novo na config** | 10 s é folgado para TCP, TLS e HTTP/2 mesmo em link ruim, e um estouro não perde dado (vai para o disco). Um campo novo exigiria classificação no hot reload (HU280) e validação. Se o staging mostrar falso positivo, vira config numa HU própria | — |
 | D5 | **Comentários do `tls.rs` corrigidos** para dizer o que cada limite cobre | Item 2 | `tls.rs` |
 | D6 | **Validação no staging**: imagem nova no DaemonSet e conferência de que nada muda no caminho feliz (conexão, lotes, heartbeats). O caminho de falha é provado pelos testes | Simular um Kong mudo no staging afetaria os outros agents e serviços | — |
+| D7 | **Envio do `run_transport` corre contra o cancelamento** (entrou na implementação). O `select!` de fora passa a ser `biased` com o cancelamento primeiro; o lote ao vivo interrompido pelo shutdown vai para o disco; o replay interrompido deixa os registros no disco, sem ack | Sem isso, depois de gravar um lote no disco o laço voltava ao replay, que tentava conectar de novo, e um SIGTERM esperava até 10 s (AC3). Nada se perde: o que não foi enviado fica no disco | `src/main.rs` (`run_transport`) |
+| D8 | **Dreno do shutdown limitado**: cada envio tem 2 s (`SHUTDOWN_SEND_BUDGET`), e depois da primeira falha o resto vai direto para o disco | Com o connect de 10 s, um único envio no dreno consumiria todo o orçamento de 10 s do shutdown do `main` e perderia o que restava em memória | `src/main.rs` |
 
 ---
 
@@ -74,10 +76,10 @@
 **QUANDO** o `build_grpc_channel` tenta conectar com TLS
 **ENTÃO** volta `TransportError::Connection` em até 10 s (com folga de execução), com a causa "timed out"
 
-### AC2 — HTTP/2 mudo em texto puro
-**DADO** um servidor em loopback que aceita TCP e nunca completa o handshake HTTP/2
+### AC2 — HTTP/2 mudo em texto puro (revisado na implementação)
+**DADO** um servidor em loopback que aceita TCP e nunca responde
 **QUANDO** o `build_grpc_channel` conecta sem TLS
-**ENTÃO** volta `TransportError::Connection` em até 10 s
+**ENTÃO** o connect volta dentro do prazo. Sem TLS, o `connect()` do tonic não espera a resposta HTTP/2 do servidor e devolve o canal logo depois do TCP; a primeira chamada fica limitada pelo `timeout_ms`. O texto original esperava um erro, mas a premissa não vale para texto puro
 
 ### AC3 — O lote cai no disco e o laço segue vivo
 **DADO** o `run_transport` com buffer em disco, apontado para um servidor mudo
@@ -166,3 +168,9 @@
 
 - **2026-12-09, HU279:** o review adversarial do #78 achou e reproduziu o connect pendurado (achado 4), anterior ao PR. Virou o card Q6Rjivgr.
 - **2026-12-09, HU280:** o `Supervisor` novo para os coletores com tolerância de 2 s, mas não toca no transporte; este problema continua igual.
+- **2026-12-09, implementação (Gate 2 aprovado com o D4):**
+  - O RED confirmou o connect TLS pendurado: contra um servidor mudo, o `build_grpc_channel` não devolvia nada nem em 15 s. Com o prazo, devolve "timed out after 10s" em cerca de 10 s.
+  - Em texto puro, o `connect()` do tonic não espera o servidor, então o AC2 foi revisado: o teste agora garante só que o connect não passa do prazo.
+  - O teste do AC3 mostrou que, mesmo com o prazo, o laço podia levar mais 10 s para ver o cancelamento (o replay do disco tenta conectar de novo). Daí o D7 e o D8.
+  - O teste do AC4 falha com o código antigo e passa com o novo.
+
