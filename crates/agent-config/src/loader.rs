@@ -2,10 +2,15 @@ use crate::{ConfigError, ConfigResult, LocalAgentConfig};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+/// Parse a configuration from YAML text, without validation.
+pub fn parse_yaml(contents: &str) -> ConfigResult<LocalAgentConfig> {
+    Ok(serde_yaml::from_str(contents)?)
+}
+
 /// Load configuration from a YAML file.
 pub fn load_from_file(path: &str) -> ConfigResult<LocalAgentConfig> {
     let contents = std::fs::read_to_string(path)?;
-    let config: LocalAgentConfig = serde_yaml::from_str(&contents)?;
+    let config = parse_yaml(&contents)?;
     validate(&config)?;
     info!(path = path, "configuration loaded from file");
     Ok(config)
