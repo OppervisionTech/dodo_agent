@@ -222,4 +222,9 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
   - Testes que faltavam (mutações que passavam): ponta a ponta com o binário (o arquivo muda, o coletor novo reporta sem restart, o log diz "config reload applied") e o `apply` aplicando o `logging.level` pelo handle.
   - Achado anterior à HU, exposto pelo teste novo: sem `/etc/machine-id`, dois agents que sobem juntos no mesmo host disputam o arquivo de identidade do host (`agent-platform`, `read_or_generate_persisted`), e o perdedor pode lê-lo ainda vazio e abortar. O teste novo usa `DODO_HOST_ID` próprio; a correção fica para outra HU.
   - Limitação registrada: as chaves dos coletores são por posição entre entradas com o mesmo nome (`logs#0`, `logs#1`). Com entradas repetidas, remover uma do meio desloca as chaves; com o D10 isso não abre leitura nova (vira "precisa de restart"), e as configs reais não repetem coletor.
+- **2026-12-09, validação no staging (AC7 ok):**
+  - Imagem `sha-cb4f337` no DaemonSet (dodo_gitops#57). O rollout passou nos 3 nós; em cerca de 75 minutos, cerca de 906 lotes por pod, 0 erros e nenhum reload espúrio.
+  - dodo_gitops#58 desligou o `self_metrics`. Em cerca de 1,5 min, os 3 pods registraram "config reload applied" com `stopped: [self_metrics#0]` e os outros 6 coletores mantidos (o `logs#0` não releu os arquivos). O hash efetivo foi de `f65105c2…` para `d6010777…` nos 3, com `restartCount` 0.
+  - dodo_gitops#59 religou o coletor, com o ConfigMap igual ao de antes. Os 3 pods aplicaram `started: [self_metrics#0]`, e o hash voltou exatamente a `f65105c2…`, sem restart, erro ou warn.
+  - No meio da validação, a API do k3s parou de responder porque o IP de saída do admin mudou. O IP foi liberado no firewall do cluster pelo dodo_terraform#39 (apply com `-target`).
 
