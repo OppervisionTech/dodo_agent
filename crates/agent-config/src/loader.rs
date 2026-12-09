@@ -171,12 +171,17 @@ pub fn validate(config: &LocalAgentConfig) -> ConfigResult<()> {
 
 /// Compute SHA256 hash of the config (for change detection; sent on heartbeats).
 ///
-/// Hashes canonical JSON: `serde_json::Value` keeps object keys sorted, so
-/// `HashMap` iteration order (labels, collector parameters) cannot change the
-/// hash between processes, and the hash does not depend on the YAML library.
+/// Hashes canonical JSON (object keys sorted), so `HashMap` iteration order
+/// (labels, collector parameters) cannot change the hash between processes,
+/// and the hash does not depend on the YAML library. The keys are sorted
+/// explicitly: the agent binary builds serde_json with `preserve_order`
+/// (through mongodb -> bson), where `Value` keeps insertion order.
 pub fn config_hash(config: &LocalAgentConfig) -> String {
     let serialized = serde_json::to_value(config)
-        .map(|value| value.to_string())
+        .map(|mut value| {
+            value.sort_all_objects();
+            value.to_string()
+        })
         .unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(serialized.as_bytes());
@@ -245,7 +250,10 @@ mod tests {
         let mut config = LocalAgentConfig::default();
         config.labels.insert("zeta".into(), "1".into());
         config.labels.insert("alpha".into(), "2".into());
-        let canonical = serde_json::to_value(&config).expect("json").to_string();
+        let mut canonical = serde_json::to_value(&config).expect("json");
+        canonical.sort_all_objects();
+        let canonical = canonical.to_string();
+        assert!(canonical.find("\"alpha\"") < canonical.find("\"zeta\""));
         let expected = format!("{:x}", Sha256::digest(canonical.as_bytes()));
         assert_eq!(config_hash(&config), expected);
     }

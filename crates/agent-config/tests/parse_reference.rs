@@ -3,7 +3,8 @@
 //! The JSON fixtures were recorded with the parser in use before the switch
 //! (`serde_yaml` 0.9.34). Any parser must turn the same YAML into exactly the
 //! same configuration. The comparison goes through `serde_json::Value`, whose
-//! maps are ordered, so `HashMap` iteration order does not matter.
+//! equality ignores object key order, so `HashMap` iteration order does not
+//! matter (with or without serde_json's `preserve_order`).
 //!
 //! Re-record (only when a config file changes on purpose):
 //! `UPDATE_FIXTURES=1 cargo test -p agent-config --test parse_reference`
@@ -17,7 +18,8 @@ fn manifest_dir() -> PathBuf {
 fn check(yaml: PathBuf, fixture: &str) {
     let contents = std::fs::read_to_string(&yaml).expect("read yaml");
     let config = agent_config::loader::parse_yaml(&contents).expect("parse yaml");
-    let actual = serde_json::to_value(&config).expect("config to json");
+    let mut actual = serde_json::to_value(&config).expect("config to json");
+    actual.sort_all_objects();
     let fixture_path = manifest_dir().join("tests/fixtures").join(fixture);
 
     if std::env::var("UPDATE_FIXTURES").as_deref() == Ok("1") {
@@ -29,7 +31,12 @@ fn check(yaml: PathBuf, fixture: &str) {
     let expected: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&fixture_path).expect("read fixture"))
             .expect("fixture json");
-    assert_eq!(actual, expected, "{} differs from {fixture}", yaml.display());
+    assert_eq!(
+        actual,
+        expected,
+        "{} differs from {fixture}",
+        yaml.display()
+    );
 }
 
 #[test]
@@ -39,7 +46,10 @@ fn production_config_parses_like_the_reference() {
 
 #[test]
 fn dev_config_parses_like_the_reference() {
-    check(manifest_dir().join("../../config/agent-dev.yaml"), "agent-dev.json");
+    check(
+        manifest_dir().join("../../config/agent-dev.yaml"),
+        "agent-dev.json",
+    );
 }
 
 #[test]

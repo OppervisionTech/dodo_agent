@@ -19,4 +19,7 @@ tracing = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# The agent binary gets serde_json/preserve_order through mongodb -> bson, so
+# config_hash must be tested with order-preserving maps (HU279).
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["test-util"] }
