@@ -18,7 +18,7 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 rcgen = { workspace = true }
 x509-parser = { workspace = true }
-rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
 http = "1"
 ring = "0.17"
 base64 = "0.22"

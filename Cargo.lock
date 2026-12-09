@@ -168,7 +168,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",

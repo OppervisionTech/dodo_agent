@@ -2,6 +2,8 @@ use anyhow::{bail, Context, Result};
 use rcgen::{
     Certificate, CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256,
 };
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
@@ -14,8 +16,8 @@ pub fn cert_needs_renewal(path: &str) -> bool {
     let Ok(pem_bytes) = std::fs::read(path) else {
         return true;
     };
-    let mut cursor = std::io::Cursor::new(&pem_bytes[..]);
-    let cert_der = rustls_pemfile::certs(&mut cursor)
+    // First certificate that parses; corrupt sections are skipped.
+    let cert_der = CertificateDer::pem_slice_iter(&pem_bytes)
         .find_map(|r| r.ok())
         .map(|c| c.to_vec());
 
@@ -330,8 +332,8 @@ fn signing_key(
     key_pem: &str,
     rng: &dyn ring::rand::SecureRandom,
 ) -> Result<ring::signature::EcdsaKeyPair> {
-    let mut cursor = std::io::Cursor::new(key_pem.as_bytes());
-    let der = rustls_pemfile::private_key(&mut cursor)?.context("missing PKCS8 private key")?;
+    let der =
+        PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("reading PKCS8 private key")?;
     ring::signature::EcdsaKeyPair::from_pkcs8(
         &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
         der.secret_der(),
