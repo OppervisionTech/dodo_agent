@@ -31,6 +31,29 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
+    async fn a_mute_server_fails_the_connect_so_the_channel_can_back_off() {
+        // HU281 AC4: a server that accepts TCP and never answers the TLS
+        // handshake used to hold connect_and_run forever, so the reconnect
+        // loop never reached its backoff. It now fails within the deadline.
+        let server = crate::test_network::mute().await;
+        let config = TransportConfig {
+            endpoint_address: server.address.clone(),
+            timeout_ms: 0,
+            ..Default::default()
+        };
+        let channel = CommandChannel::new("agent".into(), config);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let result =
+            tokio::time::timeout(Duration::from_secs(15), channel.connect_and_run(&cancel))
+                .await
+                .expect("connect_and_run must give up within the connect deadline");
+        let Err(CommandError::Transport(message)) = result else {
+            panic!("expected a transport error: {result:?}");
+        };
+        assert!(message.contains("timed out"), "{message}");
+    }
+
+    #[tokio::test]
     async fn shutdown_interrupts_initial_connect_and_reconnect_backoff() {
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();

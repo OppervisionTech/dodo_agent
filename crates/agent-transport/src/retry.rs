@@ -104,6 +104,9 @@ where
                 attempt += 1;
             }
             Err(e @ TransportError::NotRetryable(_)) => return Err(e),
+            // An upstream that does not answer within the deadline is not
+            // retried: 4 x 10 s per batch would back the agent up (HU281).
+            Err(e @ TransportError::Unresponsive(_)) => return Err(e),
             Err(e) => {
                 if attempt >= config.max_retries {
                     last_error = e.to_string();
