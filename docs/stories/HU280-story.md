@@ -29,6 +29,7 @@
 - Config remota (`AgentConfigService`): não existe servidor em nenhum repo.
 - Offset do coletor de logs entre restarts do processo. Hoje o agent relê os arquivos de log a cada boot. É outro problema, com card próprio se o time quiser.
 - O campo `labels` da config: não é usado por nenhum código de produção (só testes). Fica como está.
+- O `interval_seconds` dos coletores: também não é usado (item 9). Honrar o intervalo muda a cadência do staging em regime normal e ficou para o card https://trello.com/c/PDYcGLqz (decisão do dev em 2026-12-09, já na implementação).
 
 ---
 
@@ -43,6 +44,8 @@
 7. **Recriar o coletor de logs relê tudo.** O coletor guarda em memória o offset de cada arquivo e começa do zero. No staging, cada boot gera de 14 a 20 WARN "log rate limit reached" por pod (validação da HU279). Recriar todos os coletores a cada reload duplicaria logs.
 8. **Antes da HU279, o reload espúrio acontecia a cada poll.** O hash do `serde_yaml` dependia da ordem do `HashMap`, e o staging registrava cerca de 5 "config change detected" a cada 10 minutos. A HU279 corrigiu o hash, e no staging esse número caiu para 0.
 
+9. **O `interval_seconds` da config é ignorado.** O `run_collector` usa `collector.interval()`, fixo no código de cada coletor. Os instaladores usam os mesmos valores do código, mas o staging pede outros (por exemplo, `cpu` a 15 s, que roda a 5 s).
+
 Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash`. O `dodo_health_monitor` registra `agent_config_outdated_total`, mas não incrementa.
 
 ---
@@ -52,14 +55,14 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 | # | Decisão | Justificativa | Referência |
 |---|---------|---------------|------------|
 | D1 | **Reconciliação por coletor no scheduler.** Cada coletor roda com um token filho. Na config nova, para só os coletores removidos ou com `CollectorLocalConfig` diferente, sobe os novos ou alterados, e deixa os inalterados rodando | Recriar todos os coletores a cada reload releria os logs (item 7) e zeraria o estado dos outros coletores. Alternativa descartada: recriar o registry inteiro | `crates/agent-core/src/scheduler.rs`, `src/main.rs` (`register_collectors`) |
-| D2 | **O que vale sem restart**: `collectors` (enabled, intervalo, parâmetros), `logging.level` e `redaction_patterns`. **O que exige restart**: `endpoint.*`, `tls.*`, `enrollment_endpoint`, `buffer.*`, `config_pull_interval_seconds`, `health.*` e `agent_id_path` | Os campos de restart mexem em conexão, identidade, certificados ou estado em disco. Trocá-los em tempo de execução é risco de segurança e de perda de dado. Ficam com WARN listando **só os nomes** dos campos | `crates/agent-config/src/watcher.rs` |
+| D2 | **O que vale sem restart**: `collectors` (entrar ou sair da lista, `enabled` e `parameters`; o `interval_seconds` não é usado, item 9), `logging.level` e `redaction_patterns`. **O que exige restart**: `endpoint.*`, `tls.*`, `enrollment_endpoint`, `buffer.*`, `config_pull_interval_seconds`, `health.*` e `agent_id_path` | Os campos de restart mexem em conexão, identidade, certificados ou estado em disco. Trocá-los em tempo de execução é risco de segurança e de perda de dado. Ficam com WARN listando **só os nomes** dos campos | `crates/agent-config/src/watcher.rs` |
 | D3 | **Config efetiva e hash.** O agent guarda a config efetiva: a antiga, com os campos da D2 que valem sem restart trocados pelos novos. O heartbeat reporta o hash da efetiva. Com campo de restart pendente, a efetiva difere do arquivo, e um backend que compare hashes vai ver a divergência | É o que o `heartbeat.proto` define: "hash of the currently active configuration" | `crates/agent-core/src/lib.rs` (`AgentState.config_hash`) |
 | D4 | **Mesma base para o hash.** Extrair `apply_env_overrides()` do `load_or_default()`. O watcher carrega o arquivo e aplica os mesmos overrides antes de comparar | Corrige o item 3 sem mudar o que os overrides fazem | `crates/agent-config/src/loader.rs` |
 | D5 | **`config_hash()` devolve `Result`.** Erro de serialização vira WARN no watcher, e a config atual continua | Corrige o item 5 | `loader.rs` |
 | D6 | **Arquivo presente sem nenhuma chave é erro de config.** No boot, o agent não sobe e diz por quê. No reload, mantém a config atual. Arquivo ausente continua usando os defaults mais os overrides, como hoje | Os defaults apontam para o staging: subir assim mandaria dado de cliente para o ambiente errado. Os instaladores (`get.sh`, `install.sh`, Helm) sempre escrevem a config completa. **Alternativa para o Gate 2:** manter o comportamento atual e só logar WARN | `loader.rs` (`load_or_default`) |
 | D7 | **Logging com `tracing_subscriber::reload`** em volta do `EnvFilter`. `RUST_LOG`, quando definido, continua com precedência, e o reload não muda o nível | Sem o handle de reload não dá para trocar o nível. O staging define `RUST_LOG=info`, então lá o `logging.level` do arquivo não vale nem no boot | `src/main.rs` (`init_tracing`) |
 | D8 | **Redaction.** Com `redaction_patterns` diferente, o agent monta um `RedactionEngine` novo e recria só os coletores que o recebem (hoje, o de processos). Os padrões embutidos continuam sempre ativos | O engine é passado por `Arc` na criação do coletor. Recriar o coletor de processos não perde estado relevante | `crates/agent-collectors/src/process.rs`, `crates/agent-core/src/redaction.rs` |
-| D9 | **Validação no staging**: PR no dodo_gitops com a tag nova; depois, mudar no ConfigMap o intervalo de um coletor (não o `logging.level`, por causa do `RUST_LOG`) e conferir que o pod não reinicia, que o agent loga o hash efetivo novo e que a cadência do coletor muda no ingestor | Prova o hot reload de ponta a ponta. A volta é reverter o ConfigMap e a tag | — |
+| D9 | **Validação no staging**: PR no dodo_gitops com a tag nova; depois, desligar e religar um coletor no ConfigMap (não o `logging.level`, por causa do `RUST_LOG`; nem o intervalo, item 9) e conferir que o pod não reinicia, que o agent loga o hash efetivo novo e que os envelopes do coletor param e voltam | Prova o hot reload de ponta a ponta. A volta é reverter o ConfigMap e a tag | — |
 
 ---
 
@@ -81,7 +84,7 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 
 ### AC1 — Coletor muda sem restart
 **DADO** o agent rodando com os coletores `cpu` e `logs` ligados
-**QUANDO** o arquivo muda o intervalo do `cpu`, ou liga ou desliga um coletor
+**QUANDO** o arquivo muda um parâmetro de um coletor, ou liga ou desliga um coletor
 **ENTÃO** no poll seguinte a mudança vale sem reiniciar o processo, e o coletor `logs`, que não mudou, continua a mesma task (não relê arquivos)
 
 ### AC2 — Nível de log sem restart
@@ -111,8 +114,8 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 
 ### AC7 — Staging
 **DADO** a imagem nova no DaemonSet do staging
-**QUANDO** o ConfigMap muda o intervalo de um coletor
-**ENTÃO** em até 2 polls (120 s) o agent registra o reload aplicado com o hash efetivo novo, a cadência do coletor muda nos envelopes que o ingestor recebe e o `restartCount` dos pods não muda. O health monitor não guarda o `config_hash`, então o hash no heartbeat é provado pelo teste do AC3, não pelo staging
+**QUANDO** o ConfigMap desliga um coletor (por exemplo, `self_metrics`) e depois o liga de novo
+**ENTÃO** em até 2 polls (120 s) o agent registra o reload aplicado com o hash efetivo novo, os envelopes do coletor param e voltam no ingestor e o `restartCount` dos pods não muda. O health monitor não guarda o `config_hash`, então o hash no heartbeat é provado pelo teste do AC3, não pelo staging
 
 ### AC8 — CI verde
 **DADO** o PR
@@ -153,7 +156,7 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 4. **main.rs** (D3, D7, D8): consumir o canal do watcher, aplicar a reconciliação, o reload do nível de log e a redaction nova, e atualizar `agent_state.config_hash`. → AC1, AC2, AC3, SAC4
 5. **Testes de integração** dos ACs e SACs, com o arquivo de config num diretório temporário.
 6. **Review adversarial** (2 revisores, checklist de segurança), CI e merge na `develop`, com aprovação. → AC8
-7. **Staging** (D9): tag nova no DaemonSet, mudança de intervalo no ConfigMap, conferência do `restartCount`, do log de reload e da cadência no ingestor. → AC7
+7. **Staging** (D9): tag nova no DaemonSet, coletor desligado e religado no ConfigMap, conferência do `restartCount`, do log de reload e dos envelopes no ingestor. → AC7
 8. **Fechar**: card no Trello e resultado do staging na story.
 
 ---
@@ -169,7 +172,7 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 
 **dodo_gitops** (validação)
 - `clusters/staging/apps/aegis-agent/daemonset.yaml` (tag da imagem)
-- `clusters/staging/apps/aegis-agent/configmap.yaml` (mudança de intervalo para o AC7, revertida depois)
+- `clusters/staging/apps/aegis-agent/configmap.yaml` (coletor desligado e religado para o AC7)
 
 ---
 
@@ -196,3 +199,4 @@ Nada disso alerta errado hoje: nenhum serviço do backend compara o `config_hash
 - **2026-12-09, HU279:**
   - O review adversarial do #77 achou os itens 2, 3, 5 e 6 da situação atual. Ao conferir o código, apareceram o item 1 (canal descartado) e o 4 (checagem de restart comparando a config com ela mesma).
   - A HU279 corrigiu o hash instável (`sort_all_objects()`), e a validação no staging confirmou o fim do reload espúrio. Ela também mostrou a releitura dos logs no boot (item 7).
+- **2026-12-09, Gate 2 aprovado** (com o D6). Já na implementação, apareceu o item 9: o `interval_seconds` nunca foi usado. O dev decidiu deixar o intervalo fora desta HU (card https://trello.com/c/PDYcGLqz). O AC1, o AC7, o D2 e o D9 passaram a usar ligar e desligar coletor e mudança de parâmetro.
