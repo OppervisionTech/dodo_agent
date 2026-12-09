@@ -24,7 +24,9 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 # gRPC / Protobuf
-tonic = { version = "0.12", features = ["tls", "tls-roots"] }
+# Client only (no server/router, so no axum 0.8); ring as the TLS provider and
+# the OS root store for Kong's public certificate (HU279).
+tonic = { version = "0.13.1", default-features = false, features = ["channel", "codegen", "prost", "tls-ring", "tls-native-roots"] }
 prost = "0.13"
 prost-types = "0.13"
 
