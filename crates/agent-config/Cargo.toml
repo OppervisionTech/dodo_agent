@@ -12,11 +12,15 @@ prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
-serde_yaml = { workspace = true }
+serde-saphyr = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+serde-saphyr = { workspace = true, features = ["serialize"] }
+# The agent binary gets serde_json/preserve_order through mongodb -> bson, so
+# config_hash must be tested with order-preserving maps (HU279).
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["test-util"] }

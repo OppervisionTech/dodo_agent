@@ -1,0 +1,161 @@
+{
+  "agent_id_path": "/tmp/aegis-agent-id",
+  "buffer": {
+    "flush_interval_ms": 5000,
+    "max_batch_size": 100,
+    "max_size_bytes": 52428800,
+    "path": "/tmp/aegis-buffer"
+  },
+  "collectors": [
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "cpu",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "memory",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 30,
+      "name": "disk",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "network",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 15,
+      "name": "process",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 30,
+      "name": "heartbeat",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 30,
+      "name": "self_metrics",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 3600,
+      "name": "inventory",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "docker",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 1,
+      "name": "otel",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "kubernetes",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "security",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 3600,
+      "name": "certs",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 1,
+      "name": "logs",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "postgres",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "mongodb",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 10,
+      "name": "redis",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "nginx",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "mysql",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 30,
+      "name": "kafka",
+      "parameters": {}
+    }
+  ],
+  "config_pull_interval_seconds": 0,
+  "endpoint": {
+    "address": "grpc.example.test:443",
+    "retry_backoff_ms": 1000,
+    "retry_max": 3,
+    "timeout_ms": 15000
+  },
+  "enrollment_endpoint": "https://api.stg.dodo.oppervision.com.br/v1/enroll",
+  "env": null,
+  "health": {
+    "enabled": true,
+    "listen": "0.0.0.0:9090"
+  },
+  "labels": {
+    "environment": "dev"
+  },
+  "logging": {
+    "file_path": "",
+    "level": "info",
+    "output": "stdout"
+  },
+  "redaction_patterns": [],
+  "tls": {
+    "ca_cert_path": "",
+    "client_cert_path": "",
+    "client_key_path": "",
+    "enabled": false,
+    "verify_server": false
+  },
+  "version": null
+}

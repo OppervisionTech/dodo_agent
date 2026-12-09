@@ -2,10 +2,31 @@ use crate::{ConfigError, ConfigResult, LocalAgentConfig};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+/// Parse a configuration from YAML text, without validation.
+///
+/// The options keep the behaviour of the parser used before HU279
+/// (`serde_yaml` 0.9), so a config that loaded before still loads: an empty
+/// or null value is `""` in a string field and an empty section falls back to
+/// its defaults, the last duplicate key wins, `<<` is an ordinary (ignored)
+/// key and only `true`/`false` are booleans. Errors give line and column but
+/// no snippet of the file, which may hold secrets next to the bad line.
+pub fn parse_yaml(contents: &str) -> ConfigResult<LocalAgentConfig> {
+    use serde_saphyr::options::{DuplicateKeyPolicy, MergeKeyPolicy};
+    let options = serde_saphyr::options! {
+        null_as_string: true,
+        duplicate_keys: DuplicateKeyPolicy::PassThrough,
+        merge_keys: MergeKeyPolicy::AsOrdinary,
+        strict_booleans: true,
+        allow_numeric_underscores: false,
+        with_snippet: false,
+    };
+    Ok(serde_saphyr::from_str_with_options(contents, options)?)
+}
+
 /// Load configuration from a YAML file.
 pub fn load_from_file(path: &str) -> ConfigResult<LocalAgentConfig> {
     let contents = std::fs::read_to_string(path)?;
-    let config: LocalAgentConfig = serde_yaml::from_str(&contents)?;
+    let config = parse_yaml(&contents)?;
     validate(&config)?;
     info!(path = path, "configuration loaded from file");
     Ok(config)
@@ -164,9 +185,20 @@ pub fn validate(config: &LocalAgentConfig) -> ConfigResult<()> {
     Ok(())
 }
 
-/// Compute SHA256 hash of serialized config (for change detection).
+/// Compute SHA256 hash of the config (for change detection; sent on heartbeats).
+///
+/// Hashes canonical JSON (object keys sorted), so `HashMap` iteration order
+/// (labels, collector parameters) cannot change the hash between processes,
+/// and the hash does not depend on the YAML library. The keys are sorted
+/// explicitly: the agent binary builds serde_json with `preserve_order`
+/// (through mongodb -> bson), where `Value` keeps insertion order.
 pub fn config_hash(config: &LocalAgentConfig) -> String {
-    let serialized = serde_yaml::to_string(config).unwrap_or_default();
+    let serialized = serde_json::to_value(config)
+        .map(|mut value| {
+            value.sort_all_objects();
+            value.to_string()
+        })
+        .unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(serialized.as_bytes());
     format!("{:x}", hasher.finalize())
@@ -227,6 +259,45 @@ mod tests {
         assert_eq!(config_hash(&config), before);
         config.logging.level = "debug".into();
         assert_ne!(config_hash(&config), before);
+    }
+    #[test]
+    fn config_hash_is_sha256_of_canonical_json() {
+        // HU279 (D5): the hash no longer depends on the YAML library.
+        let mut config = LocalAgentConfig::default();
+        config.labels.insert("zeta".into(), "1".into());
+        config.labels.insert("alpha".into(), "2".into());
+        let mut canonical = serde_json::to_value(&config).expect("json");
+        canonical.sort_all_objects();
+        let canonical = canonical.to_string();
+        assert!(canonical.find("\"alpha\"") < canonical.find("\"zeta\""));
+        let expected = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        assert_eq!(config_hash(&config), expected);
+    }
+    #[test]
+    fn config_hash_ignores_hashmap_iteration_order() {
+        // Each HashMap gets its own RandomState, so two maps holding the same
+        // 24 labels iterate in different orders (a repeat of one of 24! orders
+        // is not a realistic flake). That order must not leak into the hash,
+        // which is sent on every heartbeat.
+        let labels: Vec<(String, String)> = (0..24)
+            .map(|i| (format!("label-{i:02}"), i.to_string()))
+            .collect();
+        let mut a = LocalAgentConfig::default();
+        let mut b = LocalAgentConfig::default();
+        a.labels.extend(labels.iter().cloned());
+        b.labels.extend(labels.iter().rev().cloned());
+        assert_eq!(config_hash(&a), config_hash(&b));
+    }
+    #[test]
+    fn config_hash_of_the_staging_config_is_pinned() {
+        // Golden value: a change to the hash format shows up here. Keys are
+        // sorted, so it holds with and without serde_json's preserve_order.
+        let config = parse_yaml(include_str!("../tests/fixtures/staging-agent.yaml"))
+            .expect("staging config");
+        assert_eq!(
+            config_hash(&config),
+            "90a2163393eb15248a405c4ef47318f2aeb8f18680b0c54d68daa1cef1d6685e"
+        );
     }
     #[test]
     fn malformed_existing_config_never_falls_back() {

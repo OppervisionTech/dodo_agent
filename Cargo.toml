@@ -31,7 +31,8 @@ prost-types = "0.13"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+# Rust puro, sem unsafe (HU279). Produção só desserializa; o serializer é dev-only.
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 # Error handling
 thiserror = "2"

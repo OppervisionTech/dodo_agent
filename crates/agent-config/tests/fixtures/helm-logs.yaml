@@ -1,0 +1,80 @@
+endpoint:
+  address: "aegis-ingestor:50051"
+  timeout_ms: 5000
+  retry_max: 3
+  retry_backoff_ms: 1000
+
+# Three-way TLS config:
+#   tls.secretName set      -> static/pre-provisioned cert, mounted at /etc/aegis/tls
+#   tls.secretName empty
+#     and apiKey.secretName -> self-enrollment, cert written to /var/lib/aegis-agent/certs
+#   neither set              -> TLS disabled
+tls:
+  enabled: false
+  ca_cert_path: ""
+  client_cert_path: ""
+  client_key_path: ""
+  verify_server: false
+
+# HTTPS endpoint for mTLS certificate auto-enrollment on first start.
+# Empty disables it (static tls.secretName above, or TLS disabled).
+enrollment_endpoint: ""
+
+buffer:
+  path: "/var/lib/aegis-agent/buffer"
+  max_size_bytes: 536870912
+  flush_interval_ms: 5000
+  max_batch_size: 500
+
+logging:
+  level: "info"
+  output: "stdout"
+
+config_pull_interval_seconds: 0
+agent_id_path: "/var/lib/aegis-agent/agent-id"
+
+labels:
+  environment: "prod"
+
+redaction_patterns: []
+
+collectors:
+  - name: cpu
+    enabled: true
+    interval_seconds: 5
+  - name: memory
+    enabled: true
+    interval_seconds: 5
+  - name: disk
+    enabled: true
+    interval_seconds: 10
+  - name: network
+    enabled: true
+    interval_seconds: 5
+  - name: process
+    enabled: true
+    interval_seconds: 10
+  - name: kubernetes
+    enabled: true
+    interval_seconds: 15
+  - name: logs
+    enabled: true
+    interval_seconds: 1
+    parameters:
+      paths: "/host/var/log/containers/*.log"
+      max_lines_per_sec: "5000"
+  - name: heartbeat
+    enabled: true
+    interval_seconds: 30
+  - name: self_metrics
+    enabled: true
+    interval_seconds: 30
+  - name: inventory
+    enabled: true
+    interval_seconds: 3600
+  - name: security
+    enabled: false
+    interval_seconds: 15
+  - name: docker
+    enabled: false
+    interval_seconds: 10
