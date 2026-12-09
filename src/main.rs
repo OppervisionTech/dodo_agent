@@ -187,7 +187,7 @@ async fn main() -> Result<()> {
 
     // Set initial config hash
     {
-        let hash = agent_config::loader::config_hash(&config);
+        let hash = agent_config::loader::config_hash(&config)?;
         let mut ch = agent_state.config_hash.write().unwrap_or_else(|e| {
             tracing::error!("config_hash lock poisoned, recovering: {}", e);
             e.into_inner()
@@ -340,16 +340,13 @@ async fn main() -> Result<()> {
 
     // Spawn config watcher
     let config_watcher_token = cancel_token.clone();
-    let (config_tx, _config_rx) = tokio::sync::watch::channel(config.clone());
-    let initial_hash = agent_config::loader::config_hash(&config);
-    let watcher_config_path = config_path.clone();
-    let watcher_poll_interval = config.config_pull_interval_seconds;
+    let mut watcher = agent_config::watcher::ConfigWatcher::new(
+        config_path.clone(),
+        config.config_pull_interval_seconds,
+        config.clone(),
+    )?;
+    let (config_tx, _config_rx) = tokio::sync::watch::channel(watcher.effective().clone());
     let config_watcher_handle = tokio::spawn(async move {
-        let mut watcher = agent_config::watcher::ConfigWatcher::new(
-            watcher_config_path,
-            watcher_poll_interval,
-            initial_hash,
-        );
         watcher.run(config_tx, config_watcher_token).await;
     });
 

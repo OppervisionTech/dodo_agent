@@ -264,7 +264,7 @@ impl Default for LoggingLocalConfig {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CollectorLocalConfig {
     pub name: String,
     #[serde(default = "bool_true")]

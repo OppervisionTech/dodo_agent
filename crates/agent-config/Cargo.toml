@@ -24,3 +24,5 @@ serde-saphyr = { workspace = true, features = ["serialize"] }
 # config_hash must be tested with order-preserving maps (HU279).
 serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["test-util"] }
+# Captures watcher logs in tests (HU280 SAC2).
+tracing-subscriber = { workspace = true }
