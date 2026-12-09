@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
     let config = agent_config::loader::load_or_default(&config_path)?;
 
     // Initialize logging
-    init_tracing(&config.logging);
+    let log_level = init_tracing(&config.logging);
     info!(
         version = AGENT_VERSION,
         variant = variant,
@@ -117,12 +117,6 @@ async fn main() -> Result<()> {
 
     agent_collectors::helpers::set_agent_tags(config.env.clone(), config.version.clone());
 
-    // Initialize redaction engine
-    let redaction_engine = Arc::new(
-        agent_core::RedactionEngine::new(&config.redaction_patterns)
-            .expect("failed to compile redaction patterns"),
-    );
-
     // Platform capabilities
     let capabilities = platform.capabilities().unwrap_or_else(|e| {
         warn!(error = %e, "failed to detect platform capabilities");
@@ -152,48 +146,12 @@ async fn main() -> Result<()> {
         ));
     }
 
-    // Build collector registry
     let platform_arc: Arc<dyn agent_platform::Platform> = Arc::from(platform);
-    let mut registry = agent_core::CollectorRegistry::new();
-
-    // Register collectors based on config
-    register_collectors(
-        &mut registry,
-        &config,
-        platform_arc.clone(),
-        agent_state.clone(),
-        redaction_engine.clone(),
-    );
-
-    let active_names: Vec<String> = registry
-        .collectors()
-        .iter()
-        .map(|c| c.name().to_string())
-        .collect();
-    info!(
-        collectors = ?active_names,
-        count = active_names.len(),
-        "collectors registered"
-    );
-
-    // Update agent state with active collectors
-    {
-        let mut ac = agent_state.active_collectors.write().unwrap_or_else(|e| {
-            tracing::error!("active_collectors lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
-        *ac = active_names;
-    }
-
-    // Set initial config hash
-    {
-        let hash = agent_config::loader::config_hash(&config)?;
-        let mut ch = agent_state.config_hash.write().unwrap_or_else(|e| {
-            tracing::error!("config_hash lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
-        *ch = hash;
-    }
+    let collector_context = CollectorContext {
+        platform: platform_arc,
+        agent_state: agent_state.clone(),
+        agent_id_path: config.agent_id_path.clone(),
+    };
 
     // Create channels
     let (envelope_tx, envelope_rx) = tokio::sync::mpsc::channel(10_000);
@@ -205,16 +163,62 @@ async fn main() -> Result<()> {
         max_batch_size: config.buffer.max_batch_size,
     };
 
-    // Spawn scheduler (takes AgentState by value, not Arc)
+    // Config watcher: the boot config is the first effective config (HU280).
+    let mut watcher = agent_config::watcher::ConfigWatcher::new(
+        config_path.clone(),
+        config.config_pull_interval_seconds,
+        config.clone(),
+    )?;
+    let (config_tx, mut config_rx) = tokio::sync::watch::channel(watcher.effective().clone());
+
+    // Collectors: started from the boot config, then kept in line with every
+    // config the watcher publishes, without a restart (HU280).
+    let mut runtime = CollectorRuntime::start(
+        watcher.effective(),
+        collector_context,
+        envelope_tx,
+        cancel_token.clone(),
+        log_level,
+    )
+    .await?;
+    let active_names = agent_state
+        .active_collectors
+        .read()
+        .map(|active| active.clone())
+        .unwrap_or_default();
+    info!(
+        collectors = ?active_names,
+        count = active_names.len(),
+        "collectors registered"
+    );
     let scheduler_token = cancel_token.clone();
-    let scheduler_state = (*agent_state).clone();
     let scheduler_handle = tokio::spawn(async move {
-        if let Err(e) =
-            agent_core::scheduler::run(registry, envelope_tx, scheduler_token, scheduler_state)
-                .await
-        {
-            tracing::error!(error = %e, "scheduler exited with error");
+        loop {
+            tokio::select! {
+                _ = scheduler_token.cancelled() => break,
+                changed = config_rx.changed() => {
+                    if changed.is_err() {
+                        scheduler_token.cancelled().await;
+                        break;
+                    }
+                    let update = config_rx.borrow_and_update().clone();
+                    match runtime.apply(&update).await {
+                        Ok(report) => info!(
+                            hash = %update.hash,
+                            started = ?report.started,
+                            stopped = ?report.stopped,
+                            kept = ?report.kept,
+                            "config reload applied"
+                        ),
+                        Err(e) => warn!(
+                            error = %e,
+                            "config reload not applied; keeping the running collectors"
+                        ),
+                    }
+                }
+            }
         }
+        runtime.shutdown().await;
     });
 
     // Spawn batcher
@@ -340,12 +344,6 @@ async fn main() -> Result<()> {
 
     // Spawn config watcher
     let config_watcher_token = cancel_token.clone();
-    let mut watcher = agent_config::watcher::ConfigWatcher::new(
-        config_path.clone(),
-        config.config_pull_interval_seconds,
-        config.clone(),
-    )?;
-    let (config_tx, _config_rx) = tokio::sync::watch::channel(watcher.effective().clone());
     let config_watcher_handle = tokio::spawn(async move {
         watcher.run(config_tx, config_watcher_token).await;
     });
@@ -439,16 +437,49 @@ fn agent_variant() -> &'static str {
     return "unknown";
 }
 
-fn init_tracing(logging_config: &agent_config::LoggingLocalConfig) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&logging_config.level));
+/// Changes the log level at runtime (HU280 D7).
+type LogLevelHandle =
+    tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .with_thread_ids(true)
-        .json()
-        .init();
+/// JSON logs at `logging.level`. With `RUST_LOG` set, it decides the level and
+/// no reload handle is returned: a config change cannot override it.
+fn init_tracing(logging_config: &agent_config::LoggingLocalConfig) -> Option<LogLevelHandle> {
+    use tracing_subscriber::prelude::*;
+    match tracing_subscriber::EnvFilter::try_from_default_env() {
+        Ok(filter) => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_thread_ids(true)
+                        .json(),
+                )
+                .init();
+            None
+        }
+        Err(_) => {
+            let (filter, handle) = tracing_subscriber::reload::Layer::new(
+                tracing_subscriber::EnvFilter::new(&logging_config.level),
+            );
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_thread_ids(true)
+                        .json(),
+                )
+                .init();
+            Some(handle)
+        }
+    }
+}
+
+fn set_log_level(handle: &LogLevelHandle, level: &str) -> Result<(), String> {
+    let filter = tracing_subscriber::EnvFilter::try_new(level)
+        .map_err(|e| format!("invalid logging.level: {e}"))?;
+    handle.reload(filter).map_err(|e| e.to_string())
 }
 
 fn load_or_create_agent_id(path: &str) -> Result<String> {
@@ -474,6 +505,197 @@ fn load_or_create_agent_id(path: &str) -> Result<String> {
     Ok(id)
 }
 
+/// Build the collector for one config entry; `None` for an unknown name.
+fn build_collector(
+    cc: &agent_config::CollectorLocalConfig,
+    ctx: &CollectorContext,
+    redaction_engine: &Arc<agent_core::RedactionEngine>,
+) -> Option<Box<dyn agent_core::Collector>> {
+    let platform = &ctx.platform;
+    let agent_state = &ctx.agent_state;
+    match cc.name.as_str() {
+        "cpu" => {
+            return Some(Box::new(agent_collectors::CpuCollector::new(
+                platform.clone(),
+            )));
+        }
+        "memory" => {
+            return Some(Box::new(agent_collectors::MemoryCollector::new(
+                platform.clone(),
+            )));
+        }
+        "disk" => {
+            return Some(Box::new(agent_collectors::DiskCollector::new(
+                platform.clone(),
+            )));
+        }
+        "network" => {
+            return Some(Box::new(agent_collectors::NetworkCollector::new(
+                platform.clone(),
+            )));
+        }
+        "process" => {
+            return Some(Box::new(agent_collectors::ProcessCollector::new(
+                platform.clone(),
+                redaction_engine.clone(),
+                Some(10),
+            )));
+        }
+        "security" => {
+            let monitored_files = cc
+                .parameters
+                .get("monitored_files")
+                .map(|s| s.split(',').map(|s| s.trim().to_string()).collect());
+            // Port alert noise: seen ports persist next to agent_id, a
+            // learning baseline (default 24h) and allowlisted ports or
+            // (process, port) pairs stay quiet.
+            let list = |k: &str, d: &str| -> Vec<String> {
+                cc.parameters
+                    .get(k)
+                    .map(String::as_str)
+                    .unwrap_or(d)
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            let state_path = cc
+                .parameters
+                .get("seen_ports_path")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&ctx.agent_id_path).with_file_name("seen_ports.json")
+                });
+            let learning_hours: u64 = cc
+                .parameters
+                .get("port_learning_hours")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(24);
+            let policy = agent_collectors::PortPolicy {
+                state_path: Some(state_path),
+                learning: std::time::Duration::from_secs(learning_hours * 3600),
+                allow_ports: list("port_allowlist", "22,80,443")
+                    .iter()
+                    .filter_map(|s| s.parse().ok())
+                    .collect(),
+                // "name:port" pairs; empty by default (a name alone is spoofable).
+                allow_process_ports: list("process_port_allowlist", "")
+                    .iter()
+                    .filter_map(|s| {
+                        let (name, port) = s.rsplit_once(':')?;
+                        Some((name.to_string(), port.parse().ok()?))
+                    })
+                    .collect(),
+            };
+            return Some(Box::new(
+                agent_collectors::SecurityCollector::new(platform.clone(), monitored_files)
+                    .with_port_policy(policy),
+            ));
+        }
+        "certs" => {
+            let scan_paths = cc
+                .parameters
+                .get("scan_paths")
+                .map(|s| s.split(',').map(|s| s.trim().to_string()).collect());
+            return Some(Box::new(agent_collectors::CertsCollector::new(
+                platform.clone(),
+                scan_paths,
+            )));
+        }
+        "logs" => {
+            let log_paths: Vec<String> = cc
+                .parameters
+                .get("paths")
+                .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
+                .unwrap_or_default();
+            let max_lines = cc
+                .parameters
+                .get("max_lines_per_sec")
+                .and_then(|s| s.parse().ok());
+            return Some(Box::new(agent_collectors::LogsCollector::new(
+                platform.clone(),
+                log_paths,
+                max_lines,
+            )));
+        }
+        "otel" => {
+            let rate_limit = cc.parameters.get("rate_limit").and_then(|s| s.parse().ok());
+            return Some(Box::new(agent_collectors::OtelCollector::new(rate_limit)));
+        }
+        "kubernetes" => {
+            return Some(Box::new(agent_collectors::KubernetesCollector::new(
+                platform.clone(),
+            )));
+        }
+        "inventory" => {
+            return Some(Box::new(agent_collectors::InventoryCollector::new(
+                platform.clone(),
+            )));
+        }
+        "self_metrics" => {
+            return Some(Box::new(agent_collectors::SelfMetricsCollector::new(
+                platform.clone(),
+                agent_state.clone(),
+                None,
+            )));
+        }
+        "heartbeat" => {
+            return Some(Box::new(agent_collectors::HeartbeatCollector::new(
+                agent_state.clone(),
+            )));
+        }
+        #[cfg(feature = "docker")]
+        "docker" => {
+            return Some(Box::new(agent_collectors::DockerCollector::new(
+                agent_state.host_id.clone(),
+            )));
+        }
+        #[cfg(feature = "postgres")]
+        "postgres" => {
+            return Some(Box::new(agent_collectors::PostgresCollector::new(
+                agent_state.host_id.clone(),
+            )));
+        }
+        #[cfg(feature = "mongodb")]
+        "mongodb" => {
+            return Some(Box::new(agent_collectors::MongodbCollector::new(
+                agent_state.host_id.clone(),
+            )));
+        }
+        #[cfg(feature = "nginx")]
+        "nginx" => {
+            return Some(Box::new(agent_collectors::NginxCollector::new(
+                agent_state.host_id.clone(),
+                agent_state.hostname.clone(),
+            )));
+        }
+        #[cfg(feature = "mysql-collector")]
+        "mysql" => {
+            return Some(Box::new(agent_collectors::MysqlCollector::new(
+                agent_state.host_id.clone(),
+                agent_state.hostname.clone(),
+            )));
+        }
+        #[cfg(feature = "kafka-collector")]
+        "kafka" => {
+            return Some(Box::new(agent_collectors::KafkaCollector::new(
+                agent_state.host_id.clone(),
+            )));
+        }
+        #[cfg(feature = "redis-collector")]
+        "redis" => {
+            return Some(Box::new(agent_collectors::RedisCollector::new(
+                agent_state.host_id.clone(),
+            )));
+        }
+        unknown => {
+            warn!(collector = unknown, "unknown collector name, skipping");
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn register_collectors(
     registry: &mut agent_core::CollectorRegistry,
     config: &agent_config::LocalAgentConfig,
@@ -481,192 +703,181 @@ fn register_collectors(
     agent_state: Arc<agent_core::AgentState>,
     redaction_engine: Arc<agent_core::RedactionEngine>,
 ) {
+    let ctx = CollectorContext {
+        platform,
+        agent_state,
+        agent_id_path: config.agent_id_path.clone(),
+    };
+    for cc in config.collectors.iter().filter(|cc| cc.enabled) {
+        if let Some(collector) = build_collector(cc, &ctx, &redaction_engine) {
+            registry.register(collector);
+        }
+    }
+}
+
+/// What collectors are built from besides their own config entry.
+#[derive(Clone)]
+struct CollectorContext {
+    platform: Arc<dyn agent_platform::Platform>,
+    agent_state: Arc<agent_core::AgentState>,
+    /// The security collector keeps its state next to the agent_id (a
+    /// restart-only setting).
+    agent_id_path: String,
+}
+
+/// Enabled collectors in config order, one key per entry ("cpu#0", "cpu#1")
+/// and a fingerprint of the entry's settings. The process collector also
+/// depends on the redaction patterns (HU280 D1, D8).
+fn desired_collectors(
+    config: &agent_config::LocalAgentConfig,
+) -> Result<
+    Vec<(
+        agent_core::scheduler::DesiredCollector,
+        agent_config::CollectorLocalConfig,
+    )>,
+    agent_config::ConfigError,
+> {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut desired = Vec::new();
     for cc in &config.collectors {
+        let index = seen.entry(cc.name.as_str()).or_default();
+        let key = format!("{}#{}", cc.name, index);
+        *index += 1;
         if !cc.enabled {
             continue;
         }
+        let fingerprint = if cc.name == "process" {
+            agent_config::loader::hash_value(&(cc, &config.redaction_patterns))?
+        } else {
+            agent_config::loader::hash_value(cc)?
+        };
+        desired.push((
+            agent_core::scheduler::DesiredCollector { key, fingerprint },
+            cc.clone(),
+        ));
+    }
+    Ok(desired)
+}
 
-        match cc.name.as_str() {
-            "cpu" => {
-                registry.register(Box::new(agent_collectors::CpuCollector::new(
-                    platform.clone(),
-                )));
-            }
-            "memory" => {
-                registry.register(Box::new(agent_collectors::MemoryCollector::new(
-                    platform.clone(),
-                )));
-            }
-            "disk" => {
-                registry.register(Box::new(agent_collectors::DiskCollector::new(
-                    platform.clone(),
-                )));
-            }
-            "network" => {
-                registry.register(Box::new(agent_collectors::NetworkCollector::new(
-                    platform.clone(),
-                )));
-            }
-            "process" => {
-                registry.register(Box::new(agent_collectors::ProcessCollector::new(
-                    platform.clone(),
-                    redaction_engine.clone(),
-                    Some(10),
-                )));
-            }
-            "security" => {
-                let monitored_files = cc
-                    .parameters
-                    .get("monitored_files")
-                    .map(|s| s.split(',').map(|s| s.trim().to_string()).collect());
-                // Port alert noise: seen ports persist next to agent_id, a
-                // learning baseline (default 24h) and allowlisted ports or
-                // (process, port) pairs stay quiet.
-                let list = |k: &str, d: &str| -> Vec<String> {
-                    cc.parameters
-                        .get(k)
-                        .map(String::as_str)
-                        .unwrap_or(d)
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                };
-                let state_path = cc
-                    .parameters
-                    .get("seen_ports_path")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        std::path::Path::new(&config.agent_id_path)
-                            .with_file_name("seen_ports.json")
-                    });
-                let learning_hours: u64 = cc
-                    .parameters
-                    .get("port_learning_hours")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(24);
-                let policy = agent_collectors::PortPolicy {
-                    state_path: Some(state_path),
-                    learning: std::time::Duration::from_secs(learning_hours * 3600),
-                    allow_ports: list("port_allowlist", "22,80,443")
-                        .iter()
-                        .filter_map(|s| s.parse().ok())
-                        .collect(),
-                    // "name:port" pairs; empty by default (a name alone is spoofable).
-                    allow_process_ports: list("process_port_allowlist", "")
-                        .iter()
-                        .filter_map(|s| {
-                            let (name, port) = s.rsplit_once(':')?;
-                            Some((name.to_string(), port.parse().ok()?))
-                        })
-                        .collect(),
-                };
-                registry.register(Box::new(
-                    agent_collectors::SecurityCollector::new(platform.clone(), monitored_files)
-                        .with_port_policy(policy),
-                ));
-            }
-            "certs" => {
-                let scan_paths = cc
-                    .parameters
-                    .get("scan_paths")
-                    .map(|s| s.split(',').map(|s| s.trim().to_string()).collect());
-                registry.register(Box::new(agent_collectors::CertsCollector::new(
-                    platform.clone(),
-                    scan_paths,
-                )));
-            }
-            "logs" => {
-                let log_paths: Vec<String> = cc
-                    .parameters
-                    .get("paths")
-                    .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
-                    .unwrap_or_default();
-                let max_lines = cc
-                    .parameters
-                    .get("max_lines_per_sec")
-                    .and_then(|s| s.parse().ok());
-                registry.register(Box::new(agent_collectors::LogsCollector::new(
-                    platform.clone(),
-                    log_paths,
-                    max_lines,
-                )));
-            }
-            "otel" => {
-                let rate_limit = cc.parameters.get("rate_limit").and_then(|s| s.parse().ok());
-                registry.register(Box::new(agent_collectors::OtelCollector::new(rate_limit)));
-            }
-            "kubernetes" => {
-                registry.register(Box::new(agent_collectors::KubernetesCollector::new(
-                    platform.clone(),
-                )));
-            }
-            "inventory" => {
-                registry.register(Box::new(agent_collectors::InventoryCollector::new(
-                    platform.clone(),
-                )));
-            }
-            "self_metrics" => {
-                registry.register(Box::new(agent_collectors::SelfMetricsCollector::new(
-                    platform.clone(),
-                    agent_state.clone(),
-                    None,
-                )));
-            }
-            "heartbeat" => {
-                registry.register(Box::new(agent_collectors::HeartbeatCollector::new(
-                    agent_state.clone(),
-                )));
-            }
-            #[cfg(feature = "docker")]
-            "docker" => {
-                registry.register(Box::new(agent_collectors::DockerCollector::new(
-                    agent_state.host_id.clone(),
-                )));
-            }
-            #[cfg(feature = "postgres")]
-            "postgres" => {
-                registry.register(Box::new(agent_collectors::PostgresCollector::new(
-                    agent_state.host_id.clone(),
-                )));
-            }
-            #[cfg(feature = "mongodb")]
-            "mongodb" => {
-                registry.register(Box::new(agent_collectors::MongodbCollector::new(
-                    agent_state.host_id.clone(),
-                )));
-            }
-            #[cfg(feature = "nginx")]
-            "nginx" => {
-                registry.register(Box::new(agent_collectors::NginxCollector::new(
-                    agent_state.host_id.clone(),
-                    agent_state.hostname.clone(),
-                )));
-            }
-            #[cfg(feature = "mysql-collector")]
-            "mysql" => {
-                registry.register(Box::new(agent_collectors::MysqlCollector::new(
-                    agent_state.host_id.clone(),
-                    agent_state.hostname.clone(),
-                )));
-            }
-            #[cfg(feature = "kafka-collector")]
-            "kafka" => {
-                registry.register(Box::new(agent_collectors::KafkaCollector::new(
-                    agent_state.host_id.clone(),
-                )));
-            }
-            #[cfg(feature = "redis-collector")]
-            "redis" => {
-                registry.register(Box::new(agent_collectors::RedisCollector::new(
-                    agent_state.host_id.clone(),
-                )));
-            }
-            unknown => {
-                warn!(collector = unknown, "unknown collector name, skipping");
+/// The running collectors, redaction and log level, kept in line with the
+/// effective config the watcher publishes (HU280).
+struct CollectorRuntime {
+    supervisor: agent_core::scheduler::Supervisor,
+    context: CollectorContext,
+    redaction: Arc<agent_core::RedactionEngine>,
+    current: agent_config::LocalAgentConfig,
+    log_level: Option<LogLevelHandle>,
+}
+
+impl CollectorRuntime {
+    async fn start(
+        effective: &agent_config::watcher::EffectiveConfig,
+        context: CollectorContext,
+        envelope_tx: tokio::sync::mpsc::Sender<agent_core::Envelope>,
+        cancel_token: CancellationToken,
+        log_level: Option<LogLevelHandle>,
+    ) -> Result<Self> {
+        let redaction = compile_redaction(&effective.config.redaction_patterns)?;
+        let supervisor = agent_core::scheduler::Supervisor::new(
+            envelope_tx,
+            cancel_token,
+            (*context.agent_state).clone(),
+        );
+        let mut runtime = Self {
+            supervisor,
+            context,
+            redaction: redaction.clone(),
+            current: effective.config.clone(),
+            log_level,
+        };
+        runtime.reconcile(&effective.config, redaction).await?;
+        runtime.publish_hash(&effective.hash);
+        Ok(runtime)
+    }
+
+    /// Apply a new effective config. On error nothing changed: collectors,
+    /// redaction, log level and the reported hash stay as they were.
+    async fn apply(
+        &mut self,
+        update: &agent_config::watcher::EffectiveConfig,
+    ) -> Result<agent_core::scheduler::Reconciled> {
+        let redaction = if update.config.redaction_patterns == self.current.redaction_patterns {
+            self.redaction.clone()
+        } else {
+            compile_redaction(&update.config.redaction_patterns)?
+        };
+        let report = self.reconcile(&update.config, redaction.clone()).await?;
+        self.redaction = redaction;
+        if update.config.logging.level != self.current.logging.level {
+            match &self.log_level {
+                Some(handle) => {
+                    if let Err(e) = set_log_level(handle, &update.config.logging.level) {
+                        warn!(error = %e, "logging.level not applied");
+                    }
+                }
+                None => info!("logging.level changed, but RUST_LOG sets the level; not applied"),
             }
         }
+        self.current = update.config.clone();
+        self.publish_hash(&update.hash);
+        Ok(report)
     }
+
+    async fn reconcile(
+        &mut self,
+        config: &agent_config::LocalAgentConfig,
+        redaction: Arc<agent_core::RedactionEngine>,
+    ) -> Result<agent_core::scheduler::Reconciled> {
+        let desired = desired_collectors(config)?;
+        let entries: std::collections::HashMap<String, agent_config::CollectorLocalConfig> =
+            desired
+                .iter()
+                .map(|(want, cc)| (want.key.clone(), cc.clone()))
+                .collect();
+        let context = &self.context;
+        let report = self
+            .supervisor
+            .reconcile(
+                desired.into_iter().map(|(want, _)| want).collect(),
+                |key| -> Result<_> {
+                    let cc = entries
+                        .get(key)
+                        .ok_or_else(|| anyhow::anyhow!("no config entry for collector {key}"))?;
+                    Ok(build_collector(cc, context, &redaction))
+                },
+            )
+            .await?;
+        Ok(report)
+    }
+
+    fn publish_hash(&self, hash: &str) {
+        let mut current = self
+            .context
+            .agent_state
+            .config_hash
+            .write()
+            .unwrap_or_else(|e| {
+                tracing::error!("config_hash lock poisoned, recovering: {}", e);
+                e.into_inner()
+            });
+        *current = hash.to_string();
+    }
+
+    #[cfg(test)]
+    fn redaction(&self) -> &agent_core::RedactionEngine {
+        &self.redaction
+    }
+
+    async fn shutdown(self) {
+        self.supervisor.shutdown().await;
+    }
+}
+
+/// The redaction engine for `patterns`. The error never quotes the patterns.
+fn compile_redaction(patterns: &[String]) -> Result<Arc<agent_core::RedactionEngine>> {
+    agent_core::RedactionEngine::new(patterns)
+        .map(Arc::new)
+        .map_err(|_| anyhow::anyhow!("redaction_patterns do not compile"))
 }
 
 /// Retries mTLS enrollment a few times with exponential backoff before
@@ -1115,6 +1326,226 @@ mod tests {
                 .collect::<Vec<_>>(),
             names
         );
+    }
+
+    fn entry(name: &str, enabled: bool) -> agent_config::CollectorLocalConfig {
+        agent_config::CollectorLocalConfig {
+            name: name.into(),
+            enabled,
+            interval_seconds: 1,
+            parameters: Default::default(),
+        }
+    }
+
+    fn context(agent_state: &Arc<agent_core::AgentState>) -> CollectorContext {
+        CollectorContext {
+            platform: Arc::new(agent_platform::common::MockPlatform::new()),
+            agent_state: agent_state.clone(),
+            agent_id_path: "/tmp/dodo-test/agent_id".into(),
+        }
+    }
+
+    fn effective(
+        config: &agent_config::LocalAgentConfig,
+    ) -> agent_config::watcher::EffectiveConfig {
+        agent_config::watcher::EffectiveConfig {
+            config: config.clone(),
+            hash: agent_config::loader::config_hash(config).expect("hash"),
+        }
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn desired_collectors_have_stable_keys_and_config_fingerprints() {
+        // HU280 D1/D8: one key per config entry (repeats numbered), only
+        // enabled entries, and a fingerprint that changes with the entry's
+        // settings (and, for process, with the redaction patterns).
+        let mut config = agent_config::LocalAgentConfig {
+            collectors: vec![
+                entry("cpu", true),
+                entry("cpu", true),
+                entry("memory", false),
+                entry("process", true),
+            ],
+            ..Default::default()
+        };
+        let keys = |config: &agent_config::LocalAgentConfig| -> Vec<(String, String)> {
+            desired_collectors(config)
+                .expect("desired")
+                .into_iter()
+                .map(|(d, _)| (d.key, d.fingerprint))
+                .collect()
+        };
+        let before = keys(&config);
+        assert_eq!(
+            before.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["cpu#0", "cpu#1", "process#0"]
+        );
+        config.redaction_patterns = vec!["token=\\S+".into()];
+        let redacted = keys(&config);
+        assert_eq!(redacted[0], before[0]);
+        assert_eq!(redacted[1], before[1]);
+        assert_ne!(redacted[2], before[2], "process depends on redaction");
+        config.collectors[0]
+            .parameters
+            .insert("extra".into(), "1".into());
+        let changed = keys(&config);
+        assert_ne!(changed[0], redacted[0]);
+        assert_eq!(changed[1], redacted[1]);
+    }
+
+    #[tokio::test]
+    async fn runtime_applies_only_what_changed_and_reports_the_effective_hash() {
+        // HU280 AC1, AC3, D8.
+        let agent_state = state();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+        let config = agent_config::LocalAgentConfig {
+            collectors: vec![entry("cpu", true), entry("memory", true)],
+            ..Default::default()
+        };
+        let mut runtime = CollectorRuntime::start(
+            &effective(&config),
+            context(&agent_state),
+            tx,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("start");
+        let active = || agent_state.active_collectors.read().unwrap().clone();
+        assert_eq!(active(), strings(&["cpu", "memory"]));
+        assert_eq!(
+            *agent_state.config_hash.read().unwrap(),
+            effective(&config).hash
+        );
+
+        let mut next = config.clone();
+        next.collectors[1].enabled = false;
+        next.collectors.push(entry("process", true));
+        let report = runtime.apply(&effective(&next)).await.expect("apply");
+        assert_eq!(report.kept, strings(&["cpu#0"]));
+        assert_eq!(report.started, strings(&["process#0"]));
+        assert_eq!(report.stopped, strings(&["memory#0"]));
+        assert_eq!(active(), strings(&["cpu", "process"]));
+        assert_eq!(
+            *agent_state.config_hash.read().unwrap(),
+            effective(&next).hash
+        );
+
+        // New redaction patterns recreate only the collector that uses them.
+        let mut redacted = next.clone();
+        redacted.redaction_patterns = vec!["customer-\\d+".into()];
+        let report = runtime.apply(&effective(&redacted)).await.expect("apply");
+        assert_eq!(report.kept, strings(&["cpu#0"]));
+        assert_eq!(report.started, strings(&["process#0"]));
+        assert_eq!(report.stopped, strings(&["process#0"]));
+        assert!(!runtime
+            .redaction()
+            .redact("id customer-42")
+            .contains("customer-42"));
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_cannot_be_applied_changes_nothing() {
+        // HU280 SAC3: patterns that do not compile leave the collectors, the
+        // redaction and the reported hash as they were.
+        let agent_state = state();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+        let config = agent_config::LocalAgentConfig {
+            collectors: vec![entry("cpu", true), entry("process", true)],
+            ..Default::default()
+        };
+        let mut runtime = CollectorRuntime::start(
+            &effective(&config),
+            context(&agent_state),
+            tx,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("start");
+        let mut broken = config.clone();
+        broken.redaction_patterns = vec!["[".into()];
+        broken.collectors[0].enabled = false;
+        assert!(runtime.apply(&effective(&broken)).await.is_err());
+        assert_eq!(
+            agent_state.active_collectors.read().unwrap().clone(),
+            strings(&["cpu", "process"])
+        );
+        assert_eq!(
+            *agent_state.config_hash.read().unwrap(),
+            effective(&config).hash
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn builtin_redaction_survives_a_reload_without_patterns() {
+        // HU280 SAC4.
+        let agent_state = state();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+        let mut config = agent_config::LocalAgentConfig {
+            collectors: vec![entry("process", true)],
+            redaction_patterns: vec!["customer-\\d+".into()],
+            ..Default::default()
+        };
+        let mut runtime = CollectorRuntime::start(
+            &effective(&config),
+            context(&agent_state),
+            tx,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("start");
+        config.redaction_patterns.clear();
+        runtime.apply(&effective(&config)).await.expect("apply");
+        let redacted = runtime
+            .redaction()
+            .redact("password=hunter2 id customer-42");
+        assert!(!redacted.contains("hunter2"), "{redacted}");
+        assert!(
+            redacted.contains("customer-42"),
+            "the custom pattern is gone: {redacted}"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[test]
+    fn log_level_reloads_through_the_handle() {
+        // HU280 AC2.
+        use tracing_subscriber::prelude::*;
+        #[derive(Clone, Default)]
+        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let (filter, handle) =
+            tracing_subscriber::reload::Layer::new(tracing_subscriber::EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry().with(filter).with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || writer.clone()),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::debug!("hidden-before-reload");
+        set_log_level(&handle, "debug").expect("reload");
+        tracing::debug!("visible-after-reload");
+        let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(!text.contains("hidden-before-reload"), "{text}");
+        assert!(text.contains("visible-after-reload"), "{text}");
     }
 
     #[tokio::test]

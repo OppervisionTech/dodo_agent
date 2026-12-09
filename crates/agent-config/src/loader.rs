@@ -262,7 +262,7 @@ pub fn config_hash(config: &LocalAgentConfig) -> ConfigResult<String> {
 
 /// SHA-256 of the canonical JSON of `value`. A value that does not serialize
 /// is an error, never hashed as if it were empty (HU280 D5).
-pub(crate) fn hash_value<T: serde::Serialize>(value: &T) -> ConfigResult<String> {
+pub fn hash_value<T: serde::Serialize>(value: &T) -> ConfigResult<String> {
     let mut json = serde_json::to_value(value)
         .map_err(|e| ConfigError::Validation(format!("config does not serialize: {e}")))?;
     json.sort_all_objects();
