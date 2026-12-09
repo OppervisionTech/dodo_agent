@@ -24,9 +24,11 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 # gRPC / Protobuf
-# Client only (no server/router, so no axum 0.8); ring as the TLS provider and
-# the OS root store for Kong's public certificate (HU279).
-tonic = { version = "0.13.1", default-features = false, features = ["channel", "codegen", "prost", "tls-ring", "tls-native-roots"] }
+# No router (it would bring axum 0.8, unused); ring as the TLS provider and the
+# OS root store for Kong's public certificate. "server" stays: tonic 0.13 only
+# maps HTTP/2 resets to gRPC codes with it (REFUSED_STREAM -> Unavailable is
+# what the retry policy repeats). HU279.
+tonic = { version = "0.13.1", default-features = false, features = ["channel", "server", "codegen", "prost", "tls-ring", "tls-native-roots"] }
 prost = "0.13"
 prost-types = "0.13"
 

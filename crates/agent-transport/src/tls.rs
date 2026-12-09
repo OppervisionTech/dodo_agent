@@ -6,9 +6,131 @@ fn load_pem_bytes(path: &str, label: &str) -> TransportResult<Vec<u8>> {
         .map_err(|e| TransportError::Tls(format!("cannot read {label} from {path}: {e}")))
 }
 
+/// tonic 0.13 silently skips CA certificates it cannot parse (0.12 refused
+/// them). Keep failing closed: every CERTIFICATE section of the CA file must
+/// decode and parse as X.509. A file without sections is accepted, as before;
+/// the native roots still apply.
+fn check_ca_pem(pem: &[u8]) -> TransportResult<()> {
+    use rustls_pki_types::pem::PemObject as _;
+    for section in rustls_pki_types::CertificateDer::pem_slice_iter(pem) {
+        let der = section.map_err(|_| TransportError::Tls("CA cert: malformed PEM".into()))?;
+        x509_parser::parse_x509_certificate(&der)
+            .map_err(|_| TransportError::Tls("CA cert: not a valid X.509 certificate".into()))?;
+    }
+    Ok(())
+}
+
+/// An error and its causes ("transport error: invalid peer certificate:
+/// UnknownIssuer"); tonic's own message is only "transport error".
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HU279: an HTTP/2 stream reset keeps its gRPC code, as with tonic 0.12.
+    /// The retry policy repeats Unavailable (REFUSED_STREAM while Kong or the
+    /// ingestor roll out) and must not get Unknown instead; tonic 0.13 only
+    /// maps h2 errors with its `server` feature.
+    #[tokio::test]
+    async fn http2_resets_keep_their_grpc_codes() {
+        for (reason, expected) in [
+            (h2::Reason::REFUSED_STREAM, tonic::Code::Unavailable),
+            (
+                h2::Reason::ENHANCE_YOUR_CALM,
+                tonic::Code::ResourceExhausted,
+            ),
+            (h2::Reason::CANCEL, tonic::Code::Cancelled),
+            (h2::Reason::INTERNAL_ERROR, tonic::Code::Internal),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address").to_string();
+            let server = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let Ok(mut connection) = h2::server::handshake(socket).await else {
+                            return;
+                        };
+                        while let Some(Ok((_, mut respond))) = connection.accept().await {
+                            respond.send_reset(reason);
+                        }
+                    });
+                }
+            });
+            let config = TransportConfig {
+                endpoint_address: address,
+                tls_enabled: false,
+                timeout_ms: 0,
+                ..Default::default()
+            };
+            let channel = build_grpc_channel(&config).await.expect("channel");
+            let status = crate::proto::IngestorServiceClient::new(channel)
+                .submit_batch(crate::proto::SubmitBatchRequest::default())
+                .await
+                .expect_err("stream reset");
+            assert_eq!(status.code(), expected, "{reason:?}: {status:?}");
+            server.abort();
+        }
+    }
+
+    /// HU279: tonic 0.13 silently skips CA certificates it cannot parse (0.12
+    /// refused them). A broken ca.pem must still fail when the channel is
+    /// built, not later as an opaque connection error.
+    #[tokio::test]
+    async fn unparsable_ca_certificates_fail_closed() {
+        let directory = crate::test_network::Directory::new();
+        let path = directory.0.join("ca.pem");
+        let good = rcgen::Certificate::from_params(rcgen::CertificateParams::default())
+            .expect("CA")
+            .serialize_pem()
+            .expect("CA pem");
+        let broken = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let config = TransportConfig {
+            endpoint_address: "127.0.0.1:1".into(),
+            timeout_ms: 0,
+            ca_cert_path: path.to_str().expect("path").into(),
+            ..Default::default()
+        };
+        for (label, contents) in [
+            ("DER that is not a certificate", broken.to_string()),
+            (
+                "empty section",
+                "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n".to_string(),
+            ),
+            (
+                "good CA followed by a broken one",
+                format!("{good}{broken}"),
+            ),
+            (
+                "corrupt base64",
+                "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n".to_string(),
+            ),
+        ] {
+            std::fs::write(&path, contents).expect("write CA");
+            let result = build_grpc_channel(&config).await;
+            assert!(
+                matches!(result, Err(TransportError::Tls(_))),
+                "{label}: {result:?}"
+            );
+        }
+        std::fs::write(&path, good).expect("write CA");
+        let result = build_grpc_channel(&config).await;
+        assert!(
+            matches!(result, Err(TransportError::Connection(_))),
+            "a good CA reaches the connect: {result:?}"
+        );
+    }
 
     /// SAC1 (HU279): a server whose certificate chains to a CA that is neither
     /// `ca_cert_path` nor a system root is refused, with no plaintext fallback.
@@ -86,10 +208,10 @@ mod tests {
             ..Default::default()
         };
         let refused = build_grpc_channel(&config).await;
-        assert!(
-            matches!(refused, Err(TransportError::Connection(_))),
-            "{refused:?}"
-        );
+        let Err(TransportError::Connection(message)) = refused else {
+            panic!("expected a refused connection: {refused:?}");
+        };
+        assert!(message.contains("UnknownIssuer"), "{message}");
         assert_eq!(
             handshakes.load(Ordering::SeqCst),
             0,
@@ -184,8 +306,9 @@ pub async fn build_grpc_channel(
 
         let channel = endpoint.connect().await.map_err(|e| {
             TransportError::Connection(format!(
-                "failed to connect to {}: {e}",
-                config.endpoint_address
+                "failed to connect to {}: {}",
+                config.endpoint_address,
+                error_chain(&e)
             ))
         })?;
 
@@ -211,6 +334,7 @@ pub async fn build_grpc_channel(
     // NOT a substitute for the native roots above.
     if !config.ca_cert_path.is_empty() {
         let ca_pem = load_pem_bytes(&config.ca_cert_path, "CA cert")?;
+        check_ca_pem(&ca_pem)?;
         let ca_cert = tonic::transport::Certificate::from_pem(ca_pem);
         tls = tls.ca_certificate(ca_cert);
     }
@@ -237,8 +361,9 @@ pub async fn build_grpc_channel(
 
     let channel = endpoint.connect().await.map_err(|e| {
         TransportError::Connection(format!(
-            "failed to connect to {}: {e}",
-            config.endpoint_address
+            "failed to connect to {}: {}",
+            config.endpoint_address,
+            error_chain(&e)
         ))
     })?;
 
