@@ -31,13 +31,16 @@ pub struct RedactionEngine {
 /// A single redaction rule: compiled regex + a human-readable label.
 struct RedactionPattern {
     regex: Regex,
-    label: &'static str,
+    label: std::borrow::Cow<'static, str>,
 }
 
 /// Internal helper — build a `RedactionPattern` from a raw regex string.
 fn compile_builtin(pattern: &str, label: &'static str) -> Result<RedactionPattern, RedactionError> {
     let regex = Regex::new(pattern).map_err(|e| RedactionError::InvalidPattern(e.to_string()))?;
-    Ok(RedactionPattern { regex, label })
+    Ok(RedactionPattern {
+        regex,
+        label: std::borrow::Cow::Borrowed(label),
+    })
 }
 
 impl RedactionEngine {
@@ -76,11 +79,12 @@ impl RedactionEngine {
         // -----------------------------------------------------------------
         for (i, pat) in custom_patterns.iter().enumerate() {
             let regex = Regex::new(pat)?;
-            // We leak a label string here — there will only be a small
-            // fixed number of custom patterns, so this is acceptable.
-            let label_str = format!("custom_{i}");
-            let label: &'static str = Box::leak(label_str.into_boxed_str());
-            patterns.push(RedactionPattern { regex, label });
+            // Owned label: engines are rebuilt on every hot reload of the
+            // patterns (HU280), so a leaked label would grow without bound.
+            patterns.push(RedactionPattern {
+                regex,
+                label: std::borrow::Cow::Owned(format!("custom_{i}")),
+            });
         }
 
         tracing::info!(
@@ -127,7 +131,7 @@ impl RedactionEngine {
                     .fetch_add(match_count, Ordering::Relaxed);
 
                 tracing::trace!(
-                    pattern = pattern.label,
+                    pattern = %pattern.label,
                     matches = match_count,
                     "redaction applied"
                 );

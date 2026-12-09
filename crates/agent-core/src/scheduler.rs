@@ -86,6 +86,180 @@ pub async fn run(
     Ok(())
 }
 
+/// A collector the agent should be running. `key` is unique per config
+/// entry; `fingerprint` identifies its settings. Same key and fingerprint as
+/// a running collector means the running task is kept untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredCollector {
+    pub key: String,
+    pub fingerprint: String,
+}
+
+/// What one reconcile pass did, by collector key (sorted).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reconciled {
+    pub started: Vec<String>,
+    pub stopped: Vec<String>,
+    pub kept: Vec<String>,
+}
+
+struct RunningCollector {
+    fingerprint: String,
+    name: String,
+    token: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Runs each collector in its own task and reconciles them with a new
+/// desired set without touching the unchanged ones (HU280 D1): recreating
+/// the logs collector would re-read every file.
+pub struct Supervisor {
+    envelope_tx: mpsc::Sender<Envelope>,
+    cancel_token: CancellationToken,
+    agent_state: AgentState,
+    running: std::collections::BTreeMap<String, RunningCollector>,
+}
+
+impl Supervisor {
+    pub fn new(
+        envelope_tx: mpsc::Sender<Envelope>,
+        cancel_token: CancellationToken,
+        agent_state: AgentState,
+    ) -> Self {
+        Self {
+            envelope_tx,
+            cancel_token,
+            agent_state,
+            running: Default::default(),
+        }
+    }
+
+    /// Bring the running collectors in line with `desired`. `build` is called
+    /// only for new or changed keys, and all of them are built before anything
+    /// stops: a build error returns and leaves every collector as it was
+    /// (HU280 SAC3). `Ok(None)` from `build` means "nothing to run" for that key.
+    pub async fn reconcile<E>(
+        &mut self,
+        desired: Vec<DesiredCollector>,
+        mut build: impl FnMut(&str) -> Result<Option<Box<dyn Collector>>, E>,
+    ) -> Result<Reconciled, E> {
+        let mut report = Reconciled::default();
+
+        // A key names one task: a repeated key would orphan the first one.
+        let mut seen = std::collections::HashSet::new();
+        let desired: Vec<DesiredCollector> = desired
+            .into_iter()
+            .filter(|want| seen.insert(want.key.clone()))
+            .collect();
+
+        // 1. Build every new, changed or dead collector before stopping anything.
+        let mut built = Vec::new();
+        for want in &desired {
+            match self.running.get(&want.key) {
+                Some(running)
+                    if running.fingerprint == want.fingerprint && !running.handle.is_finished() =>
+                {
+                    report.kept.push(want.key.clone());
+                }
+                _ => built.push((want.clone(), build(&want.key)?)),
+            }
+        }
+
+        // 2. Stop the removed and the changed ones.
+        let wanted: std::collections::HashMap<&str, &str> = desired
+            .iter()
+            .map(|d| (d.key.as_str(), d.fingerprint.as_str()))
+            .collect();
+        let stale: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(key, running)| {
+                wanted.get(key.as_str()) != Some(&running.fingerprint.as_str())
+                    || running.handle.is_finished()
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            if let Some(running) = self.running.remove(&key) {
+                stop(running, STOP_GRACE).await;
+                report.stopped.push(key);
+            }
+        }
+
+        // 3. Start what was built.
+        for (want, collector) in built {
+            if let Some(collector) = collector {
+                report.started.push(want.key.clone());
+                self.start(want, collector);
+            }
+        }
+
+        report.started.sort();
+        report.stopped.sort();
+        report.kept.sort();
+        self.publish_active();
+        Ok(report)
+    }
+
+    fn start(&mut self, want: DesiredCollector, collector: Box<dyn Collector>) {
+        let token = self.cancel_token.child_token();
+        let name = collector.name().to_owned();
+        let handle = tokio::spawn(run_collector(
+            Arc::from(collector),
+            self.envelope_tx.clone(),
+            token.clone(),
+            self.agent_state.clone(),
+        ));
+        self.running.insert(
+            want.key,
+            RunningCollector {
+                fingerprint: want.fingerprint,
+                name,
+                token,
+                handle,
+            },
+        );
+    }
+
+    fn publish_active(&self) {
+        let names: Vec<String> = self.running.values().map(|r| r.name.clone()).collect();
+        if let Ok(mut active) = self.agent_state.active_collectors.write() {
+            *active = names;
+        }
+    }
+
+    /// Keys of the running collectors.
+    pub fn running(&self) -> Vec<String> {
+        self.running.keys().cloned().collect()
+    }
+
+    /// Stop every collector.
+    pub async fn shutdown(mut self) {
+        for (_, running) in std::mem::take(&mut self.running) {
+            stop(running, std::time::Duration::ZERO).await;
+        }
+        self.publish_active();
+    }
+}
+
+/// How long a collector replaced or removed by a reload may take to finish
+/// the pass it is in (for example, envelopes waiting on a full channel).
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Cancel a collector task, give it `grace` to finish its current pass, then
+/// abort it: a pass can take up to twice the interval (hours for inventory)
+/// before it would see the cancellation. Shutdown uses no grace.
+async fn stop(running: RunningCollector, grace: std::time::Duration) {
+    let RunningCollector {
+        token, mut handle, ..
+    } = running;
+    token.cancel();
+    if tokio::time::timeout(grace, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
 /// Run a single collector in a loop until the cancellation token fires.
 async fn run_collector(
     collector: Arc<dyn Collector>,
@@ -222,6 +396,373 @@ mod tests {
             "hid".into(),
             "linux".into(),
         )
+    }
+
+    /// A collector that counts its passes, named after its key.
+    struct Ticker {
+        name: String,
+        passes: Arc<AtomicU64>,
+    }
+
+    impl Collector for Ticker {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            let passes = self.passes.clone();
+            Box::pin(async move {
+                passes.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// Builds Tickers and records how often each key was built and how many
+    /// passes each instance made.
+    #[derive(Default)]
+    struct Factory {
+        builds: std::collections::HashMap<String, u32>,
+        passes: std::collections::HashMap<String, Arc<AtomicU64>>,
+    }
+
+    impl Factory {
+        fn build(&mut self, key: &str) -> Result<Option<Box<dyn Collector>>, String> {
+            if key.starts_with("broken") {
+                return Err(format!("cannot build {key}"));
+            }
+            *self.builds.entry(key.to_string()).or_default() += 1;
+            let passes = Arc::new(AtomicU64::new(0));
+            self.passes.insert(key.to_string(), passes.clone());
+            Ok(Some(Box::new(Ticker {
+                name: key.split('#').next().unwrap_or(key).to_string(),
+                passes,
+            })))
+        }
+        fn passes(&self, key: &str) -> u64 {
+            self.passes[key].load(Ordering::Relaxed)
+        }
+    }
+
+    fn desired(entries: &[(&str, &str)]) -> Vec<DesiredCollector> {
+        entries
+            .iter()
+            .map(|(key, fingerprint)| DesiredCollector {
+                key: key.to_string(),
+                fingerprint: fingerprint.to_string(),
+            })
+            .collect()
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_unchanged_collectors_and_restarts_changed_ones() {
+        let (tx, _rx) = mpsc::channel(1000);
+        let state = test_state();
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), state.clone());
+        let mut factory = Factory::default();
+
+        let first = supervisor
+            .reconcile(desired(&[("cpu#0", "a"), ("logs#0", "a")]), |k| {
+                factory.build(k)
+            })
+            .await
+            .expect("first");
+        assert_eq!(first.started, keys(&["cpu#0", "logs#0"]));
+        settle().await;
+        let logs_before = factory.passes("logs#0");
+        assert!(logs_before > 0);
+
+        // Only the cpu settings change: logs keeps its task and its state.
+        let second = supervisor
+            .reconcile(desired(&[("cpu#0", "b"), ("logs#0", "a")]), |k| {
+                factory.build(k)
+            })
+            .await
+            .expect("second");
+        assert_eq!(second.started, keys(&["cpu#0"]));
+        assert_eq!(second.stopped, keys(&["cpu#0"]));
+        assert_eq!(second.kept, keys(&["logs#0"]));
+        assert_eq!(factory.builds["logs#0"], 1, "logs must not be rebuilt");
+        assert_eq!(factory.builds["cpu#0"], 2);
+        settle().await;
+        assert!(factory.passes("logs#0") > logs_before, "logs keeps running");
+        assert!(factory.passes("cpu#0") > 0, "the new cpu runs");
+
+        let active = state.active_collectors.read().expect("active").clone();
+        assert_eq!(active, keys(&["cpu", "logs"]));
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn removed_collectors_stop_and_new_ones_start() {
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut factory = Factory::default();
+        supervisor
+            .reconcile(desired(&[("cpu#0", "a"), ("memory#0", "a")]), |k| {
+                factory.build(k)
+            })
+            .await
+            .expect("first");
+        settle().await;
+        let report = supervisor
+            .reconcile(desired(&[("cpu#0", "a"), ("disk#0", "a")]), |k| {
+                factory.build(k)
+            })
+            .await
+            .expect("second");
+        assert_eq!(report.stopped, keys(&["memory#0"]));
+        assert_eq!(report.started, keys(&["disk#0"]));
+        assert_eq!(supervisor.running(), keys(&["cpu#0", "disk#0"]));
+        let memory_after_stop = factory.passes("memory#0");
+        settle().await;
+        assert_eq!(
+            factory.passes("memory#0"),
+            memory_after_stop,
+            "memory stopped"
+        );
+        assert!(factory.passes("disk#0") > 0, "disk started");
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_leaves_every_collector_running() {
+        // HU280 SAC3: nothing stops unless everything new was built.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut factory = Factory::default();
+        supervisor
+            .reconcile(desired(&[("cpu#0", "a"), ("logs#0", "a")]), |k| {
+                factory.build(k)
+            })
+            .await
+            .expect("first");
+        // The running instances' counters: a failed pass may build (and drop)
+        // a new cpu instance, which replaces the factory's entry.
+        let running_cpu = factory.passes["cpu#0"].clone();
+        let running_logs = factory.passes["logs#0"].clone();
+        let result = supervisor
+            .reconcile(desired(&[("cpu#0", "b"), ("broken#0", "a")]), |k| {
+                factory.build(k)
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(supervisor.running(), keys(&["cpu#0", "logs#0"]));
+        settle().await;
+        let (cpu, logs) = (
+            running_cpu.load(Ordering::Relaxed),
+            running_logs.load(Ordering::Relaxed),
+        );
+        settle().await;
+        assert!(
+            running_cpu.load(Ordering::Relaxed) > cpu,
+            "cpu keeps running"
+        );
+        assert!(
+            running_logs.load(Ordering::Relaxed) > logs,
+            "logs keeps running"
+        );
+        supervisor.shutdown().await;
+    }
+
+    /// Panics on its first pass.
+    struct Panicker;
+    impl Collector for Panicker {
+        fn name(&self) -> &str {
+            "boom"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            Box::pin(async { panic!("collector bug") })
+        }
+    }
+
+    /// Produces `count` envelopes on its first pass and nothing after.
+    struct Burst {
+        count: usize,
+        done: Arc<AtomicU64>,
+    }
+    impl Collector for Burst {
+        fn name(&self) -> &str {
+            "burst"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            let first = self.done.fetch_add(1, Ordering::Relaxed) == 0;
+            let count = if first { self.count } else { 0 };
+            Box::pin(async move {
+                Ok((0..count)
+                    .map(|_| Envelope {
+                        signal_type: SignalType::Metric,
+                        payload: vec![1],
+                        timestamp_unix_ns: 1,
+                        buffered: false,
+                        retry_count: 0,
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_collector_task_is_rebuilt_on_the_next_reconcile() {
+        // HU280 review: a task that died (panic) stayed "active" forever.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let builds = Arc::new(AtomicU64::new(0));
+        let counter = builds.clone();
+        let mut build = move |_: &str| -> Result<Option<Box<dyn Collector>>, String> {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(if n == 0 {
+                Box::new(Panicker) as Box<dyn Collector>
+            } else {
+                Box::new(Ticker {
+                    name: "boom".into(),
+                    passes: Arc::new(AtomicU64::new(0)),
+                })
+            }))
+        };
+        supervisor
+            .reconcile(desired(&[("boom#0", "a")]), &mut build)
+            .await
+            .expect("first");
+        settle().await;
+        let report = supervisor
+            .reconcile(desired(&[("boom#0", "a")]), &mut build)
+            .await
+            .expect("second");
+        assert_eq!(report.started, keys(&["boom#0"]), "{report:?}");
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_repeated_key_never_leaves_an_orphan_task() {
+        // HU280 review: inserting the same key twice dropped the first task's
+        // handle, and it kept collecting after shutdown.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let instances: Arc<std::sync::Mutex<Vec<Arc<AtomicU64>>>> = Default::default();
+        let all = instances.clone();
+        let build = move |_: &str| -> Result<Option<Box<dyn Collector>>, String> {
+            let passes = Arc::new(AtomicU64::new(0));
+            all.lock().expect("instances").push(passes.clone());
+            Ok(Some(Box::new(Ticker {
+                name: "cpu".into(),
+                passes,
+            })))
+        };
+        supervisor
+            .reconcile(desired(&[("cpu#0", "a"), ("cpu#0", "b")]), build)
+            .await
+            .expect("reconcile");
+        assert_eq!(supervisor.running(), keys(&["cpu#0"]));
+        settle().await;
+        supervisor.shutdown().await;
+        let total = || -> u64 {
+            instances
+                .lock()
+                .expect("instances")
+                .iter()
+                .map(|p| p.load(Ordering::Relaxed))
+                .sum()
+        };
+        let after = total();
+        settle().await;
+        assert_eq!(total(), after, "a task kept running after shutdown");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_collector_lets_its_last_pass_reach_the_channel() {
+        // HU280 review: stop() aborted at once, dropping envelopes of a pass
+        // that was blocked on a full channel.
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let done = Arc::new(AtomicU64::new(0));
+        let counter = done.clone();
+        supervisor
+            .reconcile(desired(&[("burst#0", "a")]), move |_| {
+                Ok::<_, String>(Some(Box::new(Burst {
+                    count: 5,
+                    done: counter.clone(),
+                }) as Box<dyn Collector>))
+            })
+            .await
+            .expect("start");
+        // The pass has run and is blocked on the full channel.
+        settle().await;
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                received += 1;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            received
+        });
+        supervisor
+            .reconcile(desired(&[]), |_| Ok::<_, String>(None))
+            .await
+            .expect("stop");
+        supervisor.shutdown().await;
+        assert_eq!(consumer.await.expect("consumer"), 5);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_every_collector() {
+        let (tx, _rx) = mpsc::channel(1000);
+        let cancel = CancellationToken::new();
+        let mut supervisor = Supervisor::new(tx, cancel.clone(), test_state());
+        let mut factory = Factory::default();
+        supervisor
+            .reconcile(desired(&[("cpu#0", "a")]), |k| factory.build(k))
+            .await
+            .expect("first");
+        settle().await;
+        supervisor.shutdown().await;
+        let after = factory.passes("cpu#0");
+        settle().await;
+        assert_eq!(factory.passes("cpu#0"), after);
+        assert!(
+            !cancel.is_cancelled(),
+            "only the collectors stop, not the agent"
+        );
     }
 
     #[tokio::test]
