@@ -1031,6 +1031,9 @@ async fn buffer_write(
     Ok(written)
 }
 
+/// Budget for each send while draining at shutdown (HU281).
+const SHUTDOWN_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn run_transport(
     batch_rx: &mut tokio::sync::mpsc::Receiver<Vec<agent_core::Envelope>>,
     transport_config: agent_transport::TransportConfig,
@@ -1058,6 +1061,10 @@ async fn run_transport(
 
     loop {
         tokio::select! {
+            // Cancellation first: once it fires, queued batches go through the
+            // shutdown drain below (which still tries to send them), never the
+            // live arm, whose send is raced against cancellation (HU281).
+            biased;
             _ = cancel_token.cancelled() => {
                 info!("transport shutting down, draining remaining batches");
                 // Cancellation is shared with the batcher. An empty queue does
@@ -1066,14 +1073,35 @@ async fn run_transport(
                 // shutdown. main() bounds the entire shutdown to ten seconds.
                 let mut drained = 0u64;
                 let mut failed = 0u64;
+                // Each send gets a short budget, and after the first failure the
+                // rest goes straight to disk: a connect that runs out of time
+                // (HU281) would otherwise eat main()'s whole shutdown budget.
+                let mut offline = false;
                 while let Some(batch) = batch_rx.recv().await {
                     let batch_size = batch.len();
-                    match grpc_client.submit_batch(batch.clone(), &agent_state).await {
+                    let sent = if offline {
+                        Err(agent_transport::TransportError::Connection(
+                            "skipped: upstream unreachable during shutdown".into(),
+                        ))
+                    } else {
+                        tokio::time::timeout(
+                            SHUTDOWN_SEND_BUDGET,
+                            grpc_client.submit_batch(batch.clone(), &agent_state),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(agent_transport::TransportError::Connection(
+                                "send timed out during shutdown".into(),
+                            ))
+                        })
+                    };
+                    match sent {
                         Ok(result) => {
                             drained += result.accepted as u64;
                             record_delivery(&agent_state, &result);
                         }
                         Err(e) => {
+                            offline = true;
                             warn!(error = %e, batch_size = batch_size, "shutdown batch send failed, buffering to disk");
                             failed += batch_size as u64;
                             agent_state.envelopes_failed.fetch_add(batch_size as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1098,7 +1126,14 @@ async fn run_transport(
                         .unwrap_or_else(|e| Err(agent_transport::TransportError::Buffer(format!("buffer task failed: {e}"))));
                     match peeked {
                         Ok(pending) if !pending.envelopes.is_empty() => {
-                            match grpc_client.submit_batch(pending.envelopes.clone(), &agent_state).await {
+                            // On cancellation the records simply stay on disk
+                            // (not acknowledged) and the loop shuts down.
+                            let sent = tokio::select! {
+                                biased;
+                                _ = cancel_token.cancelled() => continue,
+                                sent = grpc_client.submit_batch(pending.envelopes.clone(), &agent_state) => sent,
+                            };
+                            match sent {
                                 Ok(result) => {
                                     record_delivery(&agent_state, &result);
                                     let acker = Arc::clone(buffer);
@@ -1118,7 +1153,16 @@ async fn run_transport(
             }
             Some(batch) = batch_rx.recv() => {
                 let batch_size = batch.len();
-                match grpc_client.submit_batch(batch.clone(), &agent_state).await {
+                // Cancellation during the send counts as a failed send: the
+                // batch goes to disk below and the loop shuts down (HU281).
+                let sent = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => Err(agent_transport::TransportError::Connection(
+                        "send interrupted by shutdown".into(),
+                    )),
+                    sent = grpc_client.submit_batch(batch.clone(), &agent_state) => sent,
+                };
+                match sent {
                     Ok(result) => {
                         record_delivery(&agent_state, &result);
                     }
@@ -1639,6 +1683,62 @@ mod tests {
         let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
         assert!(!text.contains("hidden-before-reload"), "{text}");
         assert!(text.contains("visible-after-reload"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_mute_server_sends_the_batch_to_disk_and_cancel_still_stops() {
+        // HU281 AC3: a server that accepts TCP and never answers the TLS
+        // handshake must not freeze the transport loop.
+        let directory = test_network::Directory::new();
+        let config = buffer(&directory);
+        let mute = test_network::mute().await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let cancel = CancellationToken::new();
+        let agent_state = state();
+        let task_state = agent_state.clone();
+        let task_cancel = cancel.clone();
+        let task_config = config.clone();
+        let transport_config = TransportConfig {
+            endpoint_address: mute.address.clone(),
+            tls_enabled: true,
+            retry_max: 0,
+            timeout_ms: 2000,
+            ..Default::default()
+        };
+        let task = tokio::spawn(async move {
+            run_transport(
+                &mut rx,
+                transport_config,
+                task_config,
+                task_cancel,
+                task_state,
+            )
+            .await
+        });
+        tx.send(vec![envelope()]).await.unwrap();
+        let written = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while agent_state.buffer_used_bytes.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        drop(tx);
+        cancel.cancel();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+        assert!(written.is_ok(), "the batch never reached the disk buffer");
+        assert!(
+            stopped.is_ok(),
+            "the transport loop ignored the cancellation"
+        );
+        assert_eq!(
+            DiskBuffer::new(&config)
+                .unwrap()
+                .peek(10)
+                .unwrap()
+                .envelopes
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
