@@ -68,7 +68,7 @@
 | D6 | **PEM pelo `rustls-pki-types`** (`PemObject`; na 1.16 não existe feature `pem`: o módulo vem com `alloc`, e a `std` é declarada para o erro implementar `std::error::Error`): `CertificateDer::pem_slice_iter` em `cert_needs_renewal()` e `PrivateKeyDer::from_pem_slice` em `refresh_proof()` | É o substituto indicado pelo próprio projeto rustls, e o crate já está no lock (1.16.0). Mesma semântica: o primeiro certificado válido e a primeira chave privada do arquivo | `enrollment.rs`: `cert_needs_renewal()` e `signing_key()` |
 | D7 | **`tonic` 0.13.1** com `tls-ring` e `tls-native-roots` (equivalentes ao `tls` e ao `tls-roots` da 0.12), **sem as features padrão**: `channel`, `server`, `codegen` e `prost`. Fica fora o `router`, que traria o `axum` 0.8 sem uso. O `server` fica porque a 0.13 só converte erro HTTP/2 em código gRPC com ele (sem ele, um REFUSED_STREAM vira `Unknown` e o retry desiste; achado do review do PR 2). Nos clientes de `proto/mod.rs`, `tonic::body::BoxBody` vira `tonic::body::Body` | Menor salto que tira o `rustls-pemfile`. Mantém o `ring` como provedor e o `prost` 0.13 | `Cargo.toml`, `proto/mod.rs:96`, `proto/mod.rs:253` |
 | D8 | **Atualizar as yanked** (`cargo update -p serde -p pin-project-lite`) no PR 1 | Versões retiradas do registry, troca de patch dentro do semver | — |
-| D9 | **Validação no staging em duas etapas**: (a) PR no dodo_gitops fixando a imagem nova no DaemonSet, com rollout nos 3 nós; (b) num nó só, mover o diretório de certificados para o lado e reiniciar o pod, para provar o enrollment do zero | A etapa (a) prova o mTLS com os certificados que já existem e a leitura de config. A (b) prova o enrollment com o código novo de PEM. A volta é recolocar o diretório e a tag anterior |
+| D9 | **Validação no staging em duas etapas**: (a) PR no dodo_gitops fixando a imagem nova no DaemonSet, com rollout nos 3 nós; (b) num nó só, mover o diretório de certificados para o lado e reiniciar o pod, para provar o enrollment do zero | A etapa (a) prova o mTLS com os certificados que já existem e a leitura de config. A (b) prova o enrollment com o código novo de PEM. A volta é recolocar o diretório e a tag anterior. **Revisado em 2026-12-09:** a etapa (b) não é possível num agent já registrado, porque o ingestor fixa a chave pública por `agent_id` e responde 409 a uma chave nova (ver AC5) |
 | D10 | **`parse_yaml` com opções de compatibilidade do `serde-saphyr`**: `null_as_string`, chave duplicada `PassThrough` (vale a última), `<<` como chave comum, só `true`/`false` como bool, sem `_` em número e sem snippet no erro | Achado do review adversarial do PR 1: com as opções padrão, valor vazio ou null em campo string, seção vazia ou com os filhos comentados e chave duplicada viravam erro de parse (o agent não subiria depois do upgrade, T4); o `<<` mudava a config sem erro; e o erro copiava as linhas vizinhas do arquivo, que podem ter segredo. Com as opções, 91 de 92 casos de borda ficam iguais ao `serde_yaml`; a única diferença aceita é `!!int "5000"`, que o novo aceita. Os limites de budget do saphyr (profundidade 64, 250 mil nós, aliases) ficam ligados: nenhuma config real chega perto | `loader.rs`, `tests/parse_compat.rs` |
 | D11 | **CA inválida continua falhando fechado** (`check_ca_pem()` em `tls.rs`) e **erro de conexão com a cadeia de causas** | O tonic 0.13 descarta em silêncio o certificado de CA que não parseia (a 0.12 recusava). A confiança não se amplia, mas um `ca.pem` corrompido deixaria de aparecer na montagem do canal. A mensagem de erro do tonic é só "transport error"; com a cadeia aparece o motivo (por exemplo `UnknownIssuer`), o que também prova no SAC1 que a recusa é de TLS | `tls.rs` |
 
@@ -109,10 +109,14 @@
 **QUANDO** o rollout termina
 **ENTÃO** os 3 agents conectam por mTLS ao `grpc.stg.dodo.oppervision.com.br`, os heartbeats chegam e o ingestor recebe envelopes dos 3 hosts em até 10 minutos, sem erro de TLS no log
 
-### AC5 — Staging: enrollment do zero
-**DADO** um nó com o diretório de certificados movido para o lado
-**QUANDO** o pod reinicia
-**ENTÃO** o agent se registra com o `DODO_API_KEY`, grava certificado e chave novos, conecta por mTLS e volta a mandar dados
+### AC5 — Staging: PEM novo no enrollment e no refresh (revisado em 2026-12-09)
+**DADO** o agent novo num nó do staging
+**QUANDO** o pod reinicia com os certificados existentes
+**ENTÃO** `cert_needs_renewal()` lê o `agent.pem` real sem pedir enrollment, e o refresh do JWT, assinado com a chave lida por `signing_key()`, é aceito pelo servidor
+**E QUANDO** o diretório de certificados não existe
+**ENTÃO** o agent pede o enrollment, e o servidor recusa trocar a chave de um `agent_id` já registrado (409 "agent identity conflict"), sem afetar o agent depois que o diretório volta
+
+> Texto original: "um nó com o diretório de certificados movido para o lado; o agent se registra com o `DODO_API_KEY`, grava certificado e chave novos". A premissa estava errada: o ingestor fixa a chave pública de cada `agent_id` (`RegisterAgent`, `ErrAgentIdentityConflict`), então o enrollment do zero só existe para identidade nova. A emissão do certificado do zero fica coberta pelo teste `real_http_enrollment_then_warm_restart_refresh_preserves_identity` (servidor HTTP local). Decisão do dev em 2026-12-09.
 
 ### AC6 — CI verde
 **DADO** cada PR
@@ -201,3 +205,15 @@
 - **2026-12-09:** o #76 corrigiu os advisories do `serde_json` (RUSTSEC-2026-0650 e outros). O mesmo `cargo audit` mostrou os dois crates sem manutenção, que viraram esta HU.
 - **2026-12-09, review adversarial do PR 1 (#77):** dois revisores acharam a regressão de parse das opções padrão do saphyr (D10), o snippet com linhas vizinhas no erro, dois crates com `unsafe` faltando na tabela do SAC4 e um teste do hash que pegava o bug só por probabilidade. Tudo corrigido no PR. Também acharam que o hash do `serde_yaml` já variava entre processos (bug anterior, corrigido pelo D5 e pelo `sort_all_objects()`). Ficaram fora do escopo: o `config_hash` do heartbeat não é atualizado depois de um hot reload e o hash inicial inclui os overrides `DODO_*`, que o watcher não inclui.
 - **2026-12-09, review adversarial do PR 2 (#78):** dois revisores confirmaram paridade exata do PEM (fuzz de 3 milhões de entradas, 0 diferenças) e mTLS real funcionando no tonic 0.13. Corrigido no PR: feature `server` de volta (D7), CA inválida falhando fechado e cadeia de causas no erro (D11), erro da chave sem a chave (o `{:?}` levava a chave em bytes; já acontecia antes), e testes que pegam quatro mutações do T1 que passavam. Fora do escopo, anterior à HU: o `connect_timeout` do tonic só limita o TCP, e um servidor que não responde ao handshake TLS trava o transporte; e, com arquivos de chave fora do padrão (label desconhecido antes, BOM), o CSR e a prova podem sair de chaves diferentes.
+- **2026-12-09, validação no staging** (imagem `sha-5166c09`, dodo_gitops#56):
+  - AC4 ok:
+    - rollout nos 3 nós sem restart nem erro;
+    - mTLS funcionando: em 10 min, os agents enviaram 138, 126 e 127 lotes, e o ingestor processou 138, 127 e 127;
+    - health monitor recebendo heartbeats (12/min, 6 agents);
+    - o "config change detected" foi de cerca de 5 a cada 10 min para 0, o que confirma o D5 em produção;
+    - ConfigMap do staging idêntico à fixture.
+  - AC5, no nó `bvn`:
+    - sem os certificados, o agent pediu enrollment e recebeu 409 (key pinning);
+    - o diretório original foi restaurado (mesmo SHA-256), e a chave órfã gerada no teste foi removida do disco;
+    - o JWT refresh de cada boot validou o `signing_key()` de ponta a ponta;
+    - o AC5 foi revisado (acima).
