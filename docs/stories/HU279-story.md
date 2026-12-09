@@ -69,6 +69,7 @@
 | D7 | **`tonic` 0.13.1** com `tls-ring` e `tls-native-roots` (equivalentes ao `tls` e ao `tls-roots` da 0.12). Nos clientes de `proto/mod.rs`, `tonic::body::BoxBody` vira `tonic::body::Body` | Menor salto que tira o `rustls-pemfile`. Mantém o `ring` como provedor e o `prost` 0.13 | `Cargo.toml`, `proto/mod.rs:96`, `proto/mod.rs:253` |
 | D8 | **Atualizar as yanked** (`cargo update -p serde -p pin-project-lite`) no PR 1 | Versões retiradas do registry, troca de patch dentro do semver | — |
 | D9 | **Validação no staging em duas etapas**: (a) PR no dodo_gitops fixando a imagem nova no DaemonSet, com rollout nos 3 nós; (b) num nó só, mover o diretório de certificados para o lado e reiniciar o pod, para provar o enrollment do zero | A etapa (a) prova o mTLS com os certificados que já existem e a leitura de config. A (b) prova o enrollment com o código novo de PEM. A volta é recolocar o diretório e a tag anterior |
+| D10 | **`parse_yaml` com opções de compatibilidade do `serde-saphyr`**: `null_as_string`, chave duplicada `PassThrough` (vale a última), `<<` como chave comum, só `true`/`false` como bool, sem `_` em número e sem snippet no erro | Achado do review adversarial do PR 1: com as opções padrão, valor vazio ou null em campo string, seção vazia ou com os filhos comentados e chave duplicada viravam erro de parse (o agent não subiria depois do upgrade, T4); o `<<` mudava a config sem erro; e o erro copiava as linhas vizinhas do arquivo, que podem ter segredo. Com as opções, 91 de 92 casos de borda ficam iguais ao `serde_yaml`; a única diferença aceita é `!!int "5000"`, que o novo aceita. Os limites de budget do saphyr (profundidade 64, 250 mil nós, aliases) ficam ligados: nenhuma config real chega perto | `loader.rs`, `tests/parse_compat.rs` |
 
 ---
 
@@ -180,6 +181,12 @@
 - Sem `unwrap()` em código de produção (CLAUDE.md do repo): `?` ou `expect()` com mensagem.
 - Commits `fix(...)`/`test(...)`/`chore(deps)` com `Refs: HU279`.
 
+### Cadeia de suprimentos do `serde-saphyr` (review do PR 1)
+- O `serde-saphyr` e o `granit-parser` têm um único dono no crates.io. A 3.0.0 saiu em 2026-12-06, o `granit-parser` 3.0.0 foi yanked e trocado pela 3.0.1 no mesmo dia, e foram três majors entre setembro e dezembro de 2026. O `Cargo.lock` fixa versão e checksum; atualizar só com revisão do diff.
+- Entram no binário, via `encoding_rs`, dois crates com `unsafe` (SIMD): `simdutf8` e `core_detect` (este só em x86). O `arraydeque` (buffer do parser) também tem `unsafe` e está sem release desde 2023.
+- Próximo passo sugerido, fora desta HU: `cargo deny` ou `cargo vet` no CI.
+- Gravador dos casos de compatibilidade: fica fora do repo, porque precisa do `serde_yaml` (que não pode voltar ao `Cargo.lock`). Para gravar casos novos, um projeto descartável com `serde_yaml = "=0.9.34"` e o `agent-config` por path.
+
 ### NÃO fazer (anti-patterns)
 - Manter o `serde_yaml` como dev-dependency para comparar parsers: o aviso continua no `Cargo.lock`.
 - Usar `serde_yaml_ng` ou `serde_yml`: o primeiro ainda usa o `unsafe-libyaml`, e o segundo tem histórico de problemas.
@@ -191,3 +198,4 @@
 ## Story History
 
 - **2026-12-09:** o #76 corrigiu os advisories do `serde_json` (RUSTSEC-2026-0650 e outros). O mesmo `cargo audit` mostrou os dois crates sem manutenção, que viraram esta HU.
+- **2026-12-09, review adversarial do PR 1 (#77):** dois revisores acharam a regressão de parse das opções padrão do saphyr (D10), o snippet com linhas vizinhas no erro, dois crates com `unsafe` faltando na tabela do SAC4 e um teste do hash que pegava o bug só por probabilidade. Tudo corrigido no PR. Também acharam que o hash do `serde_yaml` já variava entre processos (bug anterior, corrigido pelo D5 e pelo `sort_all_objects()`). Ficaram fora do escopo: o `config_hash` do heartbeat não é atualizado depois de um hot reload e o hash inicial inclui os overrides `DODO_*`, que o watcher não inclui.
