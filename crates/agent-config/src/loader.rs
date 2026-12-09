@@ -169,9 +169,15 @@ pub fn validate(config: &LocalAgentConfig) -> ConfigResult<()> {
     Ok(())
 }
 
-/// Compute SHA256 hash of serialized config (for change detection).
+/// Compute SHA256 hash of the config (for change detection; sent on heartbeats).
+///
+/// Hashes canonical JSON: `serde_json::Value` keeps object keys sorted, so
+/// `HashMap` iteration order (labels, collector parameters) cannot change the
+/// hash between processes, and the hash does not depend on the YAML library.
 pub fn config_hash(config: &LocalAgentConfig) -> String {
-    let serialized = serde_yaml::to_string(config).unwrap_or_default();
+    let serialized = serde_json::to_value(config)
+        .map(|value| value.to_string())
+        .unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(serialized.as_bytes());
     format!("{:x}", hasher.finalize())
@@ -232,6 +238,30 @@ mod tests {
         assert_eq!(config_hash(&config), before);
         config.logging.level = "debug".into();
         assert_ne!(config_hash(&config), before);
+    }
+    #[test]
+    fn config_hash_is_sha256_of_canonical_json() {
+        // HU279 (D5): the hash no longer depends on the YAML library.
+        let mut config = LocalAgentConfig::default();
+        config.labels.insert("zeta".into(), "1".into());
+        config.labels.insert("alpha".into(), "2".into());
+        let canonical = serde_json::to_value(&config).expect("json").to_string();
+        let expected = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        assert_eq!(config_hash(&config), expected);
+    }
+    #[test]
+    fn config_hash_ignores_label_insertion_order() {
+        // Same labels, maps built in opposite order: HashMap iteration order
+        // must not leak into the hash (it is sent on every heartbeat).
+        let mut a = LocalAgentConfig::default();
+        let mut b = LocalAgentConfig::default();
+        for (k, v) in [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5")] {
+            a.labels.insert(k.into(), v.into());
+        }
+        for (k, v) in [("e", "5"), ("d", "4"), ("c", "3"), ("b", "2"), ("a", "1")] {
+            b.labels.insert(k.into(), v.into());
+        }
+        assert_eq!(config_hash(&a), config_hash(&b));
     }
     #[test]
     fn malformed_existing_config_never_falls_back() {
