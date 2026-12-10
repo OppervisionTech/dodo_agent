@@ -222,7 +222,7 @@ pub async fn enroll_if_needed(
             Err(e) if e.to_string().contains("403") => {
                 warn!(error = %e, "token refresh refused — enrolling again");
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
 
@@ -287,6 +287,19 @@ pub async fn enroll_if_needed(
     }
 
     Ok(())
+}
+
+/// Why a token refresh produced no JWT (HU285 D6).
+#[derive(Debug, thiserror::Error)]
+pub enum RefreshError {
+    /// HTTP 403: the server no longer accepts this agent. Carries the start
+    /// of the response body, sanitized for the log.
+    #[error("token refresh refused (403 Forbidden): {0}")]
+    Refused(String),
+    /// Anything else: network, timeout, 401, 429, 5xx, a malformed response
+    /// or a local error building the proof.
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
 }
 
 /// Derives the `/v1/token/refresh` URL from the `/v1/enroll` URL, since both
@@ -356,7 +369,7 @@ pub async fn refresh_token(
     agent_id: &str,
     certs_dir: &str,
     token: &crate::SharedToken,
-) -> Result<Duration> {
+) -> std::result::Result<Duration, RefreshError> {
     let client = http_client(configured_ca_file().as_deref())?;
 
     #[derive(serde::Serialize)]
@@ -383,7 +396,9 @@ pub async fn refresh_token(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        bail!("token refresh endpoint returned {status}");
+        return Err(RefreshError::Failed(anyhow::anyhow!(
+            "token refresh endpoint returned {status}"
+        )));
     }
 
     let refreshed: RefreshResponse = resp.json().await.context("decoding refresh response")?;
@@ -490,6 +505,96 @@ mod tests {
             ["/v1/enroll", "/v1/token/refresh", "/v1/enroll"]
         );
         assert_eq!(token.read().unwrap().as_deref(), Some("enrolled-token"));
+    }
+
+    #[tokio::test]
+    async fn refresh_refusal_is_typed_by_the_status_and_its_body_is_bounded() {
+        // HU285 D6 and SAC3: a 403 is a refusal whatever its body says, and
+        // the body reaches the log as one bounded line. Other statuses fail.
+        let hostile = format!(
+            "agent is not active\n level=ERROR forged\r\x1b[2J{}",
+            "x".repeat(10 * 1024)
+        );
+        let directory = crate::test_network::Directory::new();
+        let certs = directory.0.to_str().unwrap();
+        let (key, _) = generate_csr("agent", None).unwrap();
+        write_private_file(
+            directory.0.join("agent-key.pem").to_str().unwrap(),
+            key.as_bytes(),
+        )
+        .unwrap();
+        for status in [403u16, 401, 429, 500, 503] {
+            let body = hostile.clone();
+            let server =
+                crate::test_network::http(move |_| (status, body.as_bytes().to_vec())).await;
+            let endpoint = format!("http://{}/v1/enroll", server.address);
+            let token = crate::SharedToken::default();
+            match (
+                status,
+                refresh_token(&endpoint, "synthetic-key", "agent", certs, &token).await,
+            ) {
+                (403, Err(RefreshError::Refused(reason))) => {
+                    assert!(!reason.chars().any(char::is_control), "{reason:?}");
+                    assert!(reason.chars().count() <= crate::MAX_SERVER_TEXT_CHARS);
+                    assert!(reason.starts_with("agent is not active"), "{reason:?}");
+                }
+                (403, other) => panic!("a 403 is a refusal, got {other:?}"),
+                (_, Err(RefreshError::Failed(_))) => {}
+                (status, other) => panic!("{status} is not a refusal, got {other:?}"),
+            }
+            assert!(token.read().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_boot_refresh_enrolls_again() {
+        // HU285 AC11: 401 and 500 on the boot refresh return the error
+        // without enrolling again (the 403 case is
+        // refused_refresh_enrolls_again_with_the_same_key).
+        for status in [401u16, 500] {
+            let directory = crate::test_network::Directory::new();
+            let cert = Certificate::from_params(CertificateParams::default())
+                .unwrap()
+                .serialize_pem()
+                .unwrap();
+            let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = paths.clone();
+            let server = crate::test_network::http(move |request| {
+                let path = request.uri().path().to_string();
+                captured.lock().unwrap().push(path.clone());
+                if path == "/v1/enroll" {
+                    let body = serde_json::json!({"ca_cert_pem":cert,
+                        "agent_cert_pem":cert, "expires_at":"future",
+                        "agent_jwt":"enrolled-token"});
+                    (200, serde_json::to_vec(&body).unwrap())
+                } else {
+                    (status, b"{}".to_vec())
+                }
+            })
+            .await;
+            let endpoint = format!("http://{}/v1/enroll", server.address);
+            let path = directory.0.join("certs/agent.pem");
+            let certs = directory.0.join("certs");
+            let token = crate::SharedToken::default();
+            let boot = || {
+                enroll_if_needed(
+                    &endpoint,
+                    "synthetic-key",
+                    "agent",
+                    "host",
+                    path.to_str().unwrap(),
+                    certs.to_str().unwrap(),
+                    &token,
+                )
+            };
+            boot().await.unwrap();
+            assert!(boot().await.is_err(), "{status}");
+            assert_eq!(
+                *paths.lock().unwrap(),
+                ["/v1/enroll", "/v1/token/refresh"],
+                "{status}"
+            );
+        }
     }
 
     #[tokio::test]

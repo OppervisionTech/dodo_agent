@@ -985,18 +985,42 @@ async fn run_token_refresh(
         return;
     }
 
+    refresh_loop(
+        || {
+            agent_transport::enrollment::refresh_token(
+                &enrollment_endpoint,
+                &api_key,
+                &agent_id,
+                &certs_dir,
+                &token,
+            )
+        },
+        &agent_id,
+        cancel,
+        agent_transport::retry::REFUSAL_CURVE,
+        agent_transport::retry::FAILURE_CURVE,
+    )
+    .await
+}
+
+/// The refresh schedule, apart from the HTTP call so tests can drive it.
+async fn refresh_loop<F, Fut>(
+    mut attempt: F,
+    seed: &str,
+    cancel: tokio_util::sync::CancellationToken,
+    refusal_curve: agent_transport::retry::BackoffCurve,
+    failure_curve: agent_transport::retry::BackoffCurve,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = Result<std::time::Duration, agent_transport::enrollment::RefreshError>,
+    >,
+{
+    let _ = (seed, refusal_curve, failure_curve);
     const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
     loop {
-        let sleep_for = match agent_transport::enrollment::refresh_token(
-            &enrollment_endpoint,
-            &api_key,
-            &agent_id,
-            &certs_dir,
-            &token,
-        )
-        .await
-        {
+        let sleep_for = match attempt().await {
             Ok(interval) => interval,
             Err(e) => {
                 warn!(error = %e, "agent JWT refresh failed — retrying shortly");
@@ -2444,6 +2468,160 @@ mod tests {
             cancel,
         )
         .await;
+    }
+
+    /// Runs refresh_loop over scripted outcomes with paused time and returns
+    /// the gaps between attempts.
+    async fn refresh_gaps(
+        outcomes: Vec<Result<std::time::Duration, agent_transport::enrollment::RefreshError>>,
+    ) -> Vec<std::time::Duration> {
+        let cancel = CancellationToken::new();
+        let script = std::sync::Mutex::new(std::collections::VecDeque::from(outcomes));
+        let attempts = std::sync::Mutex::new(Vec::new());
+        refresh_loop(
+            || {
+                attempts.lock().unwrap().push(tokio::time::Instant::now());
+                let next = script.lock().unwrap().pop_front();
+                if next.is_none() {
+                    cancel.cancel();
+                }
+                let outcome = next.unwrap_or(Ok(std::time::Duration::from_secs(1)));
+                async move { outcome }
+            },
+            "agent",
+            cancel.clone(),
+            agent_transport::retry::REFUSAL_CURVE,
+            agent_transport::retry::FAILURE_CURVE,
+        )
+        .await;
+        let attempts = attempts.into_inner().unwrap();
+        attempts.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    /// Whether `gap` is `base` seconds +-20%.
+    fn around(gap: std::time::Duration, base: u64) -> bool {
+        let base = std::time::Duration::from_secs(base);
+        gap >= base.mul_f64(0.8) && gap <= base.mul_f64(1.2) + std::time::Duration::from_millis(1)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_refresh_backs_off_to_fifteen_minutes_and_starts_over_after_acceptance() {
+        // HU285 AC9.
+        use agent_transport::enrollment::RefreshError;
+        let (logs, _guard) = capture_logs();
+        let refused = || Err(RefreshError::Refused("agent is not active".into()));
+        let mut outcomes: Vec<_> = (0..8).map(|_| refused()).collect();
+        outcomes.push(Ok(std::time::Duration::from_secs(45 * 60)));
+        outcomes.push(refused());
+        let gaps = refresh_gaps(outcomes).await;
+        for (i, base) in [30, 60, 120, 240, 480, 900, 900, 900]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                around(gaps[i], base),
+                "attempt {} after {:?}, expected {base}s",
+                i + 1,
+                gaps[i]
+            );
+        }
+        assert_eq!(gaps[8], std::time::Duration::from_secs(45 * 60));
+        assert!(around(gaps[9], 30), "a new refusal waited {:?}", gaps[9]);
+        let errors = logs.at("ERROR");
+        assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
+        assert!(errors[0].contains("agent is not active"), "{errors:?}");
+        assert_eq!(logs.at("WARN").len(), 7, "{:?}", logs.at("WARN"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_refresh_backs_off_to_two_minutes() {
+        // HU285 AC10.
+        let (logs, _guard) = capture_logs();
+        let outcomes = (0..5)
+            .map(|_| {
+                Err(agent_transport::enrollment::RefreshError::Failed(
+                    anyhow::anyhow!("token refresh endpoint returned 401 Unauthorized"),
+                ))
+            })
+            .collect();
+        let gaps = refresh_gaps(outcomes).await;
+        for (i, base) in [30, 60, 120, 120, 120].into_iter().enumerate() {
+            assert!(
+                around(gaps[i], base),
+                "attempt {} after {:?}, expected {base}s",
+                i + 1,
+                gaps[i]
+            );
+        }
+        assert!(logs.at("ERROR").is_empty(), "{:?}", logs.at("ERROR"));
+        assert_eq!(logs.at("WARN").len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_agent_never_enrolls_again_while_running() {
+        // HU285 SAC2 (T3): an hour of refused refreshes sends nothing to
+        // /v1/enroll after the boot, and the refresh loop keeps running.
+        let directory = test_network::Directory::new();
+        let certificate = rcgen::Certificate::from_params(rcgen::CertificateParams::default())
+            .unwrap()
+            .serialize_pem()
+            .unwrap();
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        let server = test_network::http(move |request| {
+            let path = request.uri().path().to_string();
+            seen.lock().unwrap().push(path.clone());
+            if path == "/v1/enroll" {
+                let response = serde_json::json!({"ca_cert_pem":certificate,
+                    "agent_cert_pem":certificate, "expires_at":"future",
+                    "agent_jwt":"enrolled-token"});
+                (200, serde_json::to_vec(&response).unwrap())
+            } else {
+                (403, br#"{"error":"agent is not active"}"#.to_vec())
+            }
+        })
+        .await;
+        let endpoint = format!("http://{}/v1/enroll", server.address);
+        let token = agent_transport::SharedToken::default();
+        enroll_with_retry(
+            &endpoint,
+            "synthetic-key",
+            "agent",
+            "host",
+            directory.0.join("agent.pem").to_str().unwrap(),
+            directory.0.to_str().unwrap(),
+            &token,
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_token_refresh(
+            endpoint,
+            directory.0.to_str().unwrap().into(),
+            "synthetic-key".into(),
+            "agent".into(),
+            token.clone(),
+            cancel.clone(),
+        ));
+        tokio::time::sleep(std::time::Duration::from_secs(65 * 60)).await;
+        assert!(!task.is_finished(), "the refresh loop stopped");
+        let paths = paths.lock().unwrap().clone();
+        assert_eq!(
+            paths.iter().filter(|path| *path == "/v1/enroll").count(),
+            1,
+            "enrolled again while running: {paths:?}"
+        );
+        // At 0, 30 s, 1.5, 3.5, 7.5, 15.5, 30.5, 45.5 and 60.5 min (+-20%).
+        let refreshes = paths
+            .iter()
+            .filter(|path| *path == "/v1/token/refresh")
+            .count();
+        assert!(
+            (7..=11).contains(&refreshes),
+            "{refreshes} refresh attempts in 65 min"
+        );
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]
