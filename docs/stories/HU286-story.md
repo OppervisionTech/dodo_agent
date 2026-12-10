@@ -1,0 +1,326 @@
+# HU286 — `interval_seconds` dos coletores: honrar a config
+
+## Contexto
+
+| Campo | Valor |
+|-------|-------|
+| Card | Trello, board Dodo Monitoring: [US] interval_seconds dos coletores do dodo_agent é ignorado: honrar a config (https://trello.com/c/PDYcGLqz) |
+| Track | **Security-Critical** (obrigatório neste repo). Um valor da config passa a decidir a carga que o agent gera no host, no kube-apiserver, nos serviços monitorados e no backend |
+| Repos | `dodo_agent`; `dodo_gitops` (tag da imagem e ConfigMap, para validar) |
+| Branch | `fix/HU286-collector-intervals`, a partir de `develop` (`c143819`). O repo trabalha na `develop`; desvio do main-first já registrado na HU264 |
+| Referências | HU280 (item 9 da situação atual, D1 e D10); review do #80 (o intervalo saiu da impressão digital do coletor) |
+
+---
+
+## User Story
+
+**Como** time de SRE/plataforma que configura os agents
+**Quero** que o `interval_seconds` de cada coletor na config seja o intervalo de coleta de verdade
+**Para** controlar cadência e volume pela config (e pelo hot reload da HU280) em vez do valor fixo no código
+
+### Deve
+- O scheduler usar o `interval_seconds` da config, com o intervalo do código como padrão quando a config não define
+- Validar o efeito no volume de dados e no rate limit do coletor de logs antes de ir para o staging
+- Ter teste do intervalo aplicado
+- Aplicar no hot reload da HU280: mudar o intervalo de um coletor vale sem restart
+- Limitar o intervalo (mínimo e máximo por coletor), porque é input de config
+
+### Não faz parte desta HU
+- Persistir o offset do coletor de logs entre restarts (também ficou fora da HU280).
+- Parar de descartar as linhas acima do limite do coletor de logs. Hoje o offset pula para o fim do arquivo (item 6). Mudar isso muda a semântica do limite; card próprio se o time quiser.
+- Métricas delta por passada (`network.bytes.*`, I/O de disco, `postgresql.*`, `redis.*`, `mongodb.*`). Cada ponto é o acumulado do intervalo, e o `dodo_query_api` agrega por média no bucket, então outro intervalo muda a escala do gráfico. Nenhuma config conhecida muda o intervalo desses coletores, e no staging eles estão desligados ou sem alvo. Card próprio se quiserem taxa por segundo.
+- Expor os intervalos nos values do Helm. O chart `aegis-agent` fixa no template os mesmos valores do código.
+- O parâmetro `max_line_bytes` que `config/agent.yaml` e o `get.sh` escrevem no coletor de logs: nenhum código o lê (o limite de linha é fixo em 16 KB).
+- Config remota (`AgentConfigService`).
+
+---
+
+## Situação atual (medida em 2026-12-10, `develop` em `c143819`, staging com a imagem `sha-0e9df68`)
+
+1. **O `interval_seconds` não é lido em lugar nenhum.** O `run_collector` (`crates/agent-core/src/scheduler.rs`) usa `collector.interval()`, fixo em cada coletor. O `build_collector` (`src/main.rs`) não recebe o campo, e o `desired_collectors` o deixa fora da impressão digital (review do #80).
+
+2. **Uma entrada ligada sem o campo impede a subida.** O campo é `u32` com `#[serde(default)]`: ausente vira 0, e o `validate()` recusa coletor ligado com 0 (`collectors[0] has interval_seconds=0, must be >= 1`). Conferido com teste descartável em container `rust:1`. Ou seja, hoje não existe "padrão do código quando a config não define": a config precisa repetir o valor. Entrada desligada sem o campo passa (o ConfigMap do staging tem 5).
+
+3. **O hot reload diz que aplicou e não aplica.** Mudar só o intervalo de um coletor (fora o `security`) passa no `classify_collectors` (`crates/agent-config/src/watcher.rs`) como mudança aplicada. A config efetiva e o `config_hash` mudam, o `reconcile` mantém a task (impressão digital igual) e a cadência continua a do código. No `security`, qualquer mudança exige restart (HU280 D10).
+
+4. **Mapa coletor a coletor** (segundos; "—" = coletor fora da config; "desl." = desligado):
+
+   | Coletor | Código | Instaladores e Helm¹ | `get.sh` modo dev | Staging, DaemonSet (`aegis-agent-config`) | Staging, outros 2 agents² |
+   |---|---|---|---|---|---|
+   | cpu | 5 | 5 | **10** | **15** | desl. |
+   | memory | 5 | 5 | **10** | **15** | desl. |
+   | disk | 10 | 10 | **30** | desl. | desl. |
+   | network | 5 | 5 | **10** | desl. | desl. |
+   | process | 10 | 10 | **15** | desl. | desl. |
+   | kubernetes | 15 | 15 | desl. | **30** | — |
+   | logs | 1 | 1 | desl. | **5** | desl. |
+   | otel | 1 | 1 | 1 | desl. | 1 |
+   | heartbeat | 30 | 30 | 30 | 30 | 30 |
+   | self_metrics | 30 | 30 | 30 | 30 | 30 |
+   | inventory | 3600 | 3600 | 3600 | 3600 | — |
+   | security | 15 | 15 | desl. | desl. | desl. |
+   | certs | 3600 | 3600 | desl. | — | — |
+   | docker | 10 | 10 | 10 | — | — |
+   | redis | 10 | 10 | desl. | — | — |
+   | postgres, mongodb, mysql, nginx | 15 | 15 | desl. | — | — |
+   | kafka | 30 | 30 | desl. | — | — |
+
+   ¹ `config/agent.yaml`, `config/agent-dev.yaml`, `get.sh` (servidor), `scripts/install.sh`, template do chart `aegis-agent` (`dodo_helm_charts`) e `default_collectors()` (arquivo ausente). Todos com os valores do código.
+   ² O agent do gateway OTLP e o sidecar do `ai_core` (`dodo_gitops`).
+
+   Honrar a config só muda alguma coisa onde ela difere do código: o DaemonSet do staging (cpu, memory, kubernetes, logs) e o modo dev do `get.sh` (cpu, memory, disk, network e process, mais lentos; só em máquina de dev).
+
+5. **Volume no staging (DaemonSet, 3 pods).** Envelopes por minuto por pod, de 11:48Z a 12:48Z:
+
+   | | Pod A (maior bloco do kubernetes; provável reporter do estado do cluster) | Pod B | Pod C |
+   |---|---|---|---|
+   | **Total medido** (soma do `batch_size`, 720 lotes) | **874** | **894** | **783** |
+   | cpu (17 por passada) | 204 → 68 | 204 → 68 | 204 → 68 |
+   | memory (15 por passada) | 180 → 60 | 180 → 60 | 180 → 60 |
+   | kubernetes, gauge (1 por passada) | 4 → 2 | 4 → 2 | 4 → 2 |
+   | kubernetes, recursos e estado (a cada 4 passadas, item 7) | ~398 | ~288 | ~173 |
+   | logs (linhas por minuto no nó) | 77 | 144 | 143 |
+   | heartbeat e self_metrics | 24 | 24 | 24 |
+   | **Total honrando a config, com o D5** | **~616 (−30%)** | **~636 (−29%)** | **~525 (−33%)** |
+   | Total honrando a config, sem o D5 | ~417 (−52%) | ~492 (−45%) | ~438 (−44%) |
+
+   Em bytes, a queda com o D5 é de cerca de 258 envelopes de métrica por minuto por pod, uns 85 MB por dia por pod e 250 MB por dia nos 3. Os logs não mudam de volume, só de agrupamento.
+
+   **Como foi medido** (só leitura: `kubectl get`, `logs` e `port-forward`):
+   - Total: soma do `batch_size` das linhas "batch submitted successfully" do log de cada agent (`kubectl logs`), 60 min.
+   - Por coletor: envelopes por passada contados no código (nós de 4 vCPUs e pod com limite de cgroup: cpu 17, memory 15) vezes a cadência. O bloco do kubernetes é o lote grande que aparece uma vez por minuto menos a média dos lotes pequenos. Somado às linhas de log medidas no nó, o modelo fica a até 7% do total medido (pod A: 887 contra 874; pod C: 728 contra 783). A previsão de queda não depende dessa diferença: ela tira do total medido só cpu, memory e o gauge do kubernetes, que têm tamanho fixo por passada.
+   - Logs: timestamps das linhas dos pods dos 3 namespaces que o coletor lê (`kubectl logs --timestamps --since=60m`), agrupadas por nó. Inclui 2 pods temporários de outra validação.
+   - Bytes: uma leitura do `/metrics` de uma réplica do ingestor (port-forward), `bytes_routed_total` dividido pelos envelopes: métrica ≈ 230 B, log ≈ 570 B, heartbeat ≈ 270 B. A segunda leitura, para tirar a taxa por `signal_type`, não saiu: a API do cluster parou de responder desta máquina no meio da coleta. A medição pelo ingestor ficou para a task 9.
+
+6. **O limite do coletor de logs é por passada, e o excedente é descartado.**
+   - O laço para quando a passada chega a `max_lines_per_sec`, e o offset do arquivo vai para o fim mesmo assim (`logs.rs`). Os arquivos seguintes da mesma passada também perdem as linhas novas, com um WARN por arquivo.
+   - Teste descartável (2 arquivos, com 3.000 e 10 linhas, limite 500): a passada 1 manda 500, a 2 manda 0 e, depois de mais 200 linhas, a 3 manda só as 200. As outras 2.510 se perderam.
+   - Com passada de 1 s, o limite funciona como linhas por segundo. Com os 5 s que o staging pede e o código atual, vira 500 linhas a cada 5 s, ou seja, 100 por segundo, 5 vezes menos.
+   - Staging (limite 500): os WARN "log rate limit reached" aparecem só no boot (3, 7 e 11 nos 3 pods, todos no primeiro segundo, na releitura dos arquivos; item 7 da HU280). Em mais de 6h30 de regime, nenhum.
+   - Pico em 60 min, por nó: 83 linhas em 1 s, 95 em 5 s e 515 em 60 s. Com limite por passada e passada de 5 s, o pico de 5 s fica 5% abaixo do teto, e uma rajada acima de 500 linhas em 5 s (stack trace em crashloop, rollout) perderia linhas que hoje passam.
+   - A cada passada o coletor lê cada arquivo inteiro (`read_file_string`) e só depois corta no offset. Passar de 1 s para 5 s divide essas leituras por 5. A latência dos logs sobe até 4 s, mais os 5 s do flush do lote.
+
+7. **O bloco de recursos e estado do kubernetes depende dos 15 s.** `RESOURCES_EVERY = 4` (`kubernetes.rs`): requests, limits e uso dos pods do nó, e o estado do cluster (Deployments, HPAs, PVCs, só no reporter), saem a cada 4 passadas, "once a minute" com 15 s. Com os 30 s do staging, passariam a sair a cada 2 min. É o maior bloco de envelopes do pod (item 5).
+
+8. **Entrada inválida hoje** (teste descartável):
+   - `-5`, `1.5`, `"5"`, `~`, vazio e `4294967296` falham no parse com linha e coluna e sem o valor ("invalid u32 at line 3, column 23").
+   - `0` em coletor ligado falha no `validate()`; em coletor desligado passa.
+   - `4294967295` (136 anos) passa no `validate()`. O `tokio::time::interval` aceita, e o timeout de 2× o intervalo usa `saturating_mul`. Na prática o coletor fica desligado, sem aparecer como desligado.
+   - `tokio::time::interval(Duration::ZERO)` entra em pânico. Hoje só o `validate()` impede que o zero chegue lá. Se chegar, a task morre e só é recriada no próximo reload (HU280).
+
+---
+
+## Decisões Técnicas
+
+| # | Decisão | Justificativa | Referência |
+|---|---------|---------------|------------|
+| D1 | **Campo opcional, com o padrão do código.** `interval_seconds: Option<u32>`, que não aparece no JSON quando ausente. Ausente ou `~` usa o `collector.interval()`. `0` continua erro. O `default_collectors()` (arquivo ausente) passa a deixar o campo ausente. Instaladores e Helm continuam escrevendo os valores, iguais aos do código | O card pede o padrão do código quando a config não define, e hoje ausente é erro (item 2). Fica uma fonte só para o padrão. Efeito colateral: o `config_hash` do staging muda uma vez no upgrade (5 entradas desligadas sem o campo deixam de serializar `0`). Nenhum serviço compara o hash (HU280). Regravar `staging-agent.json` e o hash fixado no teste. **Alternativa para o Gate 2:** serializar ausente como `0` para o hash não mudar | `crates/agent-config/src/lib.rs` |
+| D2 | **Limites por coletor no `validate()`** (tabela abaixo). Fora da faixa é erro de validação, pela posição e com a faixa (`collectors[3] interval_seconds out of range [15, 300]`), sem o nome escrito na config e sem o valor. Entrada desligada não é checada. Regra: mínimo de 1 s onde a coleta é local e barata; mínimo igual ao padrão do código onde ela é pesada ou consulta outro sistema; máximo pelo contrato de quem consome | Boot e reload passam pelo mesmo `validate()`: no boot o agent não sobe, e no reload a config atual continua (HU280 AC5, SAC3). Todos os valores das configs conhecidas cabem na tabela (item 4). **Alternativa para o Gate 2:** ajustar ao limite com WARN | `crates/agent-config/src/intervals.rs` (novo), `loader.rs` |
+| D3 | **Mudar o intervalo não recria o coletor.** O `DesiredCollector` ganha `interval: Option<Duration>`. O `Supervisor` guarda a instância e um `watch::Sender<Duration>` por task. O `run_collector` escuta o canal e refaz o `interval`, com a próxima passada em "agora + intervalo novo" (sem passada extra). O intervalo continua fora da impressão digital. O `Reconciled` ganha `retimed` | Recriar releria os arquivos do coletor de logs (duplicação, item 7 da HU280) e zeraria o estado dos outros (amostra anterior do cpu, contador de passadas do kubernetes). O card fala em recriar; a intenção, valer sem restart, se cumpre sem a releitura. **Alternativa para o Gate 2:** recriar, como o card diz | `crates/agent-core/src/scheduler.rs`, `src/main.rs` (`desired_collectors`) |
+| D4 | **Logs: limite por segundo de verdade.** O orçamento da passada é `max_lines_per_sec` × segundos desde a passada anterior (relógio monotônico do tokio), com teto de 120 s (2 × o máximo do logs, para cobrir uma passada pulada). A primeira passada de cada instância tem orçamento de 1 s, como hoje. O descarte acima do orçamento não muda | Mantém o significado do parâmetro com qualquer intervalo, inclusive depois de um reload, sem o coletor precisar saber o intervalo (D3). No staging, até 2.500 linhas por passada de 5 s. A primeira passada com 1 s evita que a releitura do boot cresça 5 vezes. **Alternativa para o Gate 2:** manter o limite por passada (teto de 100 linhas/s no staging, item 6) | `crates/agent-collectors/src/logs.rs` |
+| D5 | **Kubernetes: recursos e estado pelo relógio.** Saem na primeira passada e depois quando já passaram 60 s desde a última (tolerância de 1 s), em vez de a cada 4 passadas. Com intervalo de 60 s ou mais, saem em toda passada | O intervalo é a cadência da passada e não deve mudar, sem ninguém pedir, a cadência de outro bloco. Mantém o bloco por minuto (item 7). **Alternativa para o Gate 2:** deixar por passada (no staging, 2 min, e queda de 44 a 52% por pod em vez de 29 a 33%) | `crates/agent-collectors/src/kubernetes.rs` |
+| D6 | **Piso no scheduler.** O `run_collector` nunca cria `tokio::time::interval` com menos de 1 s, mesmo que o valor chegue sem passar pelo `validate()`. Timeout continua 2 × o intervalo, com `saturating_mul` | Defesa em profundidade contra o pânico do item 8 | `scheduler.rs` |
+| D7 | **Logs operacionais.** INFO quando cada task sobe e quando o intervalo muda, com `collector`, `interval_s` e `source` (`config` ou `default`). O "config reload applied" ganha `retimed`, só com chaves | Sem isso não dá para conferir a cadência efetiva no staging, onde o `RUST_LOG=info` vale. O intervalo é um número validado, não segredo: é uma exceção explícita ao SAC2 da HU280, só para esse campo. O `collector` é o nome do código (`collector.name()`), não o texto da config | `scheduler.rs`, `src/main.rs` |
+| D8 | **`security` continua exigindo restart** para qualquer mudança, inclusive no intervalo (HU280 D10). No boot, o intervalo da config vale | Não reabre a decisão da HU280 | `watcher.rs` (só testes) |
+| D9 | **Validação no staging.** PR no `dodo_gitops` com a tag nova. Depois de 60 min, repetir a medição do item 5, mais duas leituras do `/metrics` do ingestor. Depois, mudar `cpu` de 15 para 30 no ConfigMap, conferir o hot reload e reverter | Prova a cadência, o volume e o hot reload de ponta a ponta. A volta é reverter o ConfigMap e a tag | `clusters/staging/apps/aegis-agent/` |
+
+### Limites do D2 (segundos)
+
+| Coletor | Padrão (código) | Mínimo | Máximo | Por quê |
+|---|---|---|---|---|
+| cpu, memory, network | 5 | 1 | 3600 | leitura local e barata (`/proc`) |
+| disk | 10 | 1 | 3600 | idem |
+| self_metrics | 30 | 1 | 3600 | lê só o próprio processo |
+| logs | 1 | 1 | 60 | máximo: latência, e cada passada relê os arquivos inteiros (item 6) |
+| otel | 1 | 1 | 1 | o intervalo só define a drenagem do buffer de 10.000 envelopes e não muda volume. Com 5 s, a vazão máxima cairia de 10.000 para 2.000 envelopes/s, e os receptores OTLP passariam a recusar |
+| heartbeat | 30 | 10 | 30 | o health monitor expira a chave em 90 s (3 batidas de 30 s); abaixo de 10 s não muda a detecção |
+| process | 10 | 10 | 3600 | varre todos os processos, com redaction |
+| security | 15 | 15 | 300 | portas e integridade de arquivos; mudança só com restart (D8) |
+| kubernetes | 15 | 15 | 300 | listas no kube-apiserver, multiplicadas pelos nós do DaemonSet |
+| certs | 3600 | 3600 | 86400 | varre e parseia diretórios de certificados |
+| inventory | 3600 | 3600 | 86400 | lista os pacotes do sistema |
+| docker, redis | 10 | 10 | 3600 | consulta o serviço monitorado |
+| postgres, mongodb, mysql, nginx | 15 | 15 | 3600 | idem |
+| kafka | 30 | 30 | 3600 | idem |
+| nome desconhecido | — | 1 | 86400 | o coletor nem sobe (HU280); só barra valor absurdo |
+
+---
+
+## Threat Assessment (STRIDE)
+
+Quem edita a config (acesso ao host ou ao ConfigMap) já pode desligar qualquer coletor. O risco novo de honrar o intervalo é de **amplificação**: com intervalos pequenos, o agent vira gerador de carga. Os máximos protegem contratos (TTL do heartbeat, buffer do OTLP) e pegam erro de digitação.
+
+| # | Ameaça | Cenário | Risco | Mitigação |
+|---|--------|---------|-------|-----------|
+| T1 | Denial of Service (host) | Intervalo de 1 s em coletor pesado (`process` varre o `/proc` com redaction, `inventory` lista pacotes, `certs` parseia diretórios) consome CPU do host monitorado | Médio | Mínimo igual ao padrão do código para os pesados (D2). Vale no boot e no reload (SAC1) |
+| T2 | Denial of Service (terceiros) | `kubernetes` a 1 s em cada nó do DaemonSet multiplica as listas no kube-apiserver. Os coletores de integração viram gerador de carga contra Postgres, MySQL, MongoDB, Redis, Kafka, Nginx e Docker | Alto sem limites | Mínimo igual ao padrão do código (D2, SAC1) |
+| T3 | Denial of Service (backend) | `cpu`, `memory`, `disk` e `network` a 1 s em muitos hosts multiplicam por 5 o volume desses coletores | Baixo | Mínimo de 1 s. O ingestor tem token bucket por agent e por org. Quem edita a config já pode ligar todos os coletores. Aceito |
+| T4 | Denial of Service (agent) | Um `0` que chegue ao scheduler sem validação causa pânico no `tokio::time::interval`; a task morre e o coletor some até o próximo reload | Médio | `validate()` recusa 0 (já hoje) e o scheduler tem piso de 1 s (D6, SAC1) |
+| T5 | Tampering (integridade do monitoramento) | Heartbeat acima do TTL de 90 s faz o agent parecer offline e gera alerta falso. Um intervalo enorme desliga um coletor sem que ele apareça como desligado | Médio | Máximo por coletor (D2); heartbeat no máximo 30 s (SAC4) |
+| T6 | Tampering (perda de dado) | Aumentar o intervalo do logs muda, em silêncio, quanto é descartado: com o código atual, a 5 s, tudo acima de 100 linhas/s se perde (item 6), inclusive evidência de incidente | Médio | Orçamento por segundo pelo tempo decorrido (D4, SAC5) |
+| T7 | Tampering | O hot reload do intervalo recria o coletor: o logs relê os arquivos e duplica, e o `security` zera a baseline | Médio | O intervalo muda sem recriar (D3); `security` só com restart (D8) |
+| T8 | Information Disclosure | A mensagem de erro do intervalo ou o log da troca vaza valores da config (parâmetros podem ter DSN ou token) | Baixo | Erro pela posição e com a faixa (SAC2); o log da troca traz só o nome do código, o número e a origem (D7) |
+| T9 | Repudiation | A cadência muda sem rastro | Baixo | "config reload applied" com `retimed`, INFO por task (D7) e hash efetivo no heartbeat (HU280 D3) |
+
+Spoofing e Elevation of Privilege: nada novo. O intervalo não abre conexão nem caminho de arquivo, e caminhos novos continuam exigindo restart (HU280 D10).
+
+---
+
+## Acceptance Criteria
+
+### AC1 — O intervalo da config vale
+**DADO** o coletor `cpu` com `interval_seconds: 15`
+**QUANDO** o agent sobe
+**ENTÃO** ele faz uma passada a cada 15 s (relógio pausado: 4 passadas em 60 s, contra 12 com o padrão), e o INFO da task mostra `interval_s=15` e `source=config`
+
+### AC2 — Sem o campo, vale o padrão do código
+**DADO** uma entrada ligada sem `interval_seconds` (ou com `~`)
+**QUANDO** o agent sobe
+**ENTÃO** ele sobe (hoje não sobe, item 2) e o coletor roda no padrão do código, com `source=default`. Com o arquivo ausente, todos os coletores usam o padrão do código. O padrão de cada coletor está dentro da faixa do D2 (teste com todos os nomes do `build_collector`)
+
+### AC3 — Fora da faixa
+**DADO** uma entrada ligada com `0`, com valor abaixo do mínimo ou acima do máximo do coletor
+**QUANDO** a config é carregada
+**ENTÃO** volta erro de validação com a posição e a faixa. No boot, o agent não sobe; no reload, a config atual continua, com WARN. Negativo, fração, texto e valor acima de `u32` continuam erro de parse com linha e coluna. Entrada desligada não é checada
+
+### AC4 — Hot reload do intervalo
+**DADO** o agent rodando com `cpu` e `logs`
+**QUANDO** o arquivo muda só o intervalo de um deles
+**ENTÃO**
+- no poll seguinte a cadência nova vale, sem restart;
+- o report traz a chave em `retimed`, e os outros coletores em `kept`;
+- a instância é a mesma: o `logs` não relê os arquivos (nenhuma linha duplicada);
+- remover o campo volta ao padrão do código;
+- no `security`, a mudança espera restart, com WARN (D8).
+
+### AC5 — Limite do logs por segundo
+**DADO** `max_lines_per_sec: 500`
+**QUANDO** as passadas são de 5 s
+**ENTÃO** cada passada aceita até 2.500 linhas, a primeira da instância até 500, e acima disso descarta com WARN, como hoje. Com passadas de 1 s, o comportamento é o atual
+
+### AC6 — Bloco do kubernetes por relógio
+**DADO** o coletor `kubernetes` com 15 s e com 30 s
+**QUANDO** roda por 5 min (relógio pausado)
+**ENTÃO** o bloco de recursos e estado sai a cada 60 s nos dois casos
+
+### AC7 — Staging
+**DADO** a imagem nova no DaemonSet do staging
+**QUANDO** passam 60 min
+**ENTÃO**
+- os envelopes por minuto de cada pod caem perto do previsto no item 5 (cerca de 30%), pela mesma medição;
+- o heartbeat continua a cada 30 s e o `restartCount` não muda;
+- nenhum WARN "log rate limit reached" fora do boot;
+- o INFO de cada task mostra o intervalo do ConfigMap.
+
+Depois, com `cpu` de 15 para 30 no ConfigMap, em até 2 polls os 3 pods registram "config reload applied" com `retimed: [cpu#0]`, sem restart, e o ConfigMap volta ao valor de antes
+
+### AC8 — CI verde
+**DADO** o PR
+**QUANDO** o CI roda (`agent-ci-local.yml`)
+**ENTÃO** todos os jobs passam
+
+---
+
+## Security Acceptance Criteria
+
+### SAC1 — Nada roda abaixo do mínimo
+**DADO** um intervalo abaixo do mínimo da tabela, no boot ou no reload
+**QUANDO** a config é processada
+**ENTÃO** nenhum coletor roda com ele. E o `run_collector`, se receber 0 direto, roda com 1 s, sem pânico
+
+### SAC2 — Erro sem valores
+**DADO** um intervalo fora da faixa numa entrada que tem parâmetro com segredo
+**QUANDO** o erro é logado (boot ou reload)
+**ENTÃO** a mensagem cita só a posição e a faixa: nem o nome escrito na config, nem o valor, nem os parâmetros
+
+### SAC3 — Reload inválido não muda nada
+**DADO** um reload com intervalo fora da faixa
+**QUANDO** ele é processado
+**ENTÃO** os coletores, as cadências e o hash reportado continuam os de antes
+
+### SAC4 — Heartbeat dentro do TTL
+**DADO** `heartbeat` com intervalo acima de 30 s
+**QUANDO** a config é carregada, no boot ou no reload
+**ENTÃO** é recusada
+
+### SAC5 — O intervalo não muda o descarte
+**DADO** 400 linhas/s constantes e `max_lines_per_sec: 500`
+**QUANDO** o intervalo do logs é 1, 5 ou 60 s
+**ENTÃO** nenhuma linha é descartada
+
+---
+
+## Tasks
+
+1. **Config** (D1, D2): `Option<u32>`, tabela de limites, `validate()`, regravar `staging-agent.json` e o hash fixado. Testes RED primeiro. → AC2, AC3, SAC2, SAC4
+2. **Scheduler** (D3, D6): intervalo no `DesiredCollector`, instância e `watch` por task, `retimed`, piso de 1 s. Testes com relógio pausado. → AC1, AC4, SAC1, SAC3
+3. **main.rs** (D3, D7): `desired_collectors` passa o intervalo; INFO por task; `retimed` no log do reload; teste de que o padrão de cada coletor cabe na faixa. → AC1, AC2, AC4
+4. **Logs** (D4): orçamento pelo tempo decorrido. → AC5, SAC5
+5. **Kubernetes** (D5): bloco de recursos e estado pelo relógio. → AC6
+6. **Ponta a ponta** em `tests/runtime_lifecycle.rs`: o arquivo muda o intervalo, o log traz `retimed`, sem restart. → AC4
+7. **`config/agent.yaml`**: comentário dizendo que o campo é opcional (ausente = padrão do código) e que há faixa por coletor.
+8. **Review adversarial** (2 revisores, checklist de segurança), CI e merge na `develop`, com aprovação. → AC8
+9. **Staging** (D9): tag nova, medição de 60 min (logs dos agents e duas leituras do `/metrics` do ingestor), hot reload do `cpu`, reverter. → AC7
+10. **Fechar**: card no Trello e resultado do staging na story.
+
+---
+
+## Arquivos Envolvidos
+
+**dodo_agent**
+- `docs/stories/HU286-story.md` (este arquivo)
+- `crates/agent-config/src/lib.rs` (`Option<u32>`, `default_collectors()`)
+- `crates/agent-config/src/intervals.rs` (novo: tabela de limites)
+- `crates/agent-config/src/loader.rs` (`validate()`, testes, hash fixado)
+- `crates/agent-config/src/watcher.rs` (só testes: intervalo aplicado fora do `security`, restart no `security`)
+- `crates/agent-config/tests/fixtures/staging-agent.json` (regravado)
+- `crates/agent-core/src/scheduler.rs`
+- `crates/agent-collectors/src/logs.rs`
+- `crates/agent-collectors/src/kubernetes.rs`
+- `src/main.rs`
+- `tests/runtime_lifecycle.rs`
+- `config/agent.yaml` (só comentário)
+
+**dodo_gitops** (validação)
+- `clusters/staging/apps/aegis-agent/daemonset.yaml` (tag da imagem)
+- `clusters/staging/apps/aegis-agent/configmap.yaml` (`cpu` de 15 para 30 e de volta, AC7)
+
+---
+
+## Dev Notes
+
+### Padrões a seguir
+- TDD: teste RED antes de cada mudança, como nas HU279 e HU280.
+- Cadência com relógio pausado do tokio (`#[tokio::test(start_paused = true)]`, `tokio::time::advance`). O logs e o kubernetes usam `tokio::time::Instant` para o teste controlar o tempo. O `test-util` já está nas dev-dependencies do `agent-core` e do `agent-collectors`.
+- Clippy nas 3 features (`--features linux`, `--no-default-features --features lite`, `--no-default-features --features windows`) com `RUSTFLAGS="-D warnings"`, e o cross Windows, como no CI.
+- Testes e build em container `rust:1` quando a máquina não tem toolchain.
+- **Sem `unwrap()` em código de produção**: `?` ou `expect()` com mensagem. Vale para o piso do intervalo e para o `watch`: erro de envio quer dizer que a task já parou, e é tratado sem pânico.
+- Mensagens de validação pela posição, nunca pelo valor (SAC2 da HU280).
+- Commits `fix(HU286): ...` com `Refs: HU286`.
+
+### NÃO fazer (anti-patterns)
+- Pôr o intervalo na impressão digital do coletor (recria e relê os logs).
+- Passar `Duration::ZERO` para `tokio::time::interval`, ou confiar só no `validate()` para isso.
+- Multiplicar o limite do logs pelo intervalo configurado: depois de um reload, o coletor não sabe o intervalo (D3). Usar o tempo decorrido.
+- Mexer nos instaladores ou no Helm: eles já escrevem os valores do código.
+- Logar parâmetros de coletor ou o nome escrito na config.
+
+---
+
+## Perguntas para o Gate 2
+
+1. **Hot reload do intervalo** (D3): trocar a cadência sem recriar o coletor (recomendado) ou recriar, como o card diz? Recriar faz o `logs` reler os arquivos e duplicar linhas.
+2. **Limite do logs** (D4): por segundo, pelo tempo decorrido (recomendado), ou continuar por passada? Por passada, o teto no staging cai de 500 para 100 linhas/s, com o pico medido de 5 s a 5% dele.
+3. **Fora da faixa** (D2): erro de validação (recomendado: no boot não sobe, no reload mantém a config, como o 0 hoje) ou ajustar ao limite com WARN?
+4. **Mínimos** (D2): igual ao padrão do código para kubernetes, process, certs, inventory e integrações (recomendado), ou 1 s para todos? E o `otel` fixo em 1 s (recomendado)?
+5. **Kubernetes** (D5): bloco de recursos e estado a cada 60 s pelo relógio (recomendado) ou por passada? Por passada, no staging ele passa a sair a cada 2 min.
+6. **Hash** (D1): aceitar que o `config_hash` do staging mude uma vez no upgrade (recomendado) ou serializar o campo ausente como 0?
+
+---
+
+## Story History
+
+- **2026-12-09, HU280:** ao implementar o hot reload, apareceu que o `interval_seconds` nunca foi usado (item 9 da HU280). O dev deixou o intervalo fora da HU280 e abriu este card. No review do #80, o intervalo saiu da impressão digital do coletor, porque mudar só ele recriava o coletor e relia os logs.
+- **2026-12-10, SPEC e THREAT:**
+  - Medição no staging, só leitura (itens 5 e 6), e testes descartáveis em container (itens 2, 6 e 8). Nada disso entrou no repo.
+  - Achados além do card: entrada ligada sem o campo impede a subida (item 2); o hot reload diz que aplicou o intervalo e não aplica (item 3); o limite do logs é por passada e o excedente se perde (item 6); o bloco de recursos e estado do kubernetes conta passadas (item 7); `Duration::ZERO` causa pânico no scheduler (item 8).
