@@ -216,7 +216,7 @@ No experimento, com o código de hoje, 62% das rodadas de 16 threads falharam.
 
 ### Padrões a seguir
 - TDD: os testes do AC1 e do AC2 têm que falhar com o código de hoje antes da mudança.
-- Sem `unwrap()` em código de produção (`?` ou `expect` com mensagem). Sem `unsafe`: tudo sai da std (`hard_link`, `OpenOptionsExt::mode` e `custom_flags(libc::O_NOFOLLOW)`, que é só uma constante). Se alguém propuser `renameat2`, `linkat` ou `flock` via `libc`, o `unsafe` precisa de justificativa aprovada nesta story (D2).
+- Sem `unwrap()` nem `expect()` em código de produção (só `?`). Sem `unsafe`: tudo sai da std (`hard_link`, `OpenOptionsExt::mode` e `custom_flags(libc::O_NOFOLLOW)`, que é só uma constante). Se alguém propuser `renameat2`, `linkat` ou `flock` via `libc`, o `unsafe` precisa de justificativa aprovada nesta story (D2).
 - MSRV 1.75: sem `File::lock` (1.89).
 - O `AlreadyExists` que quer dizer "perdi a corrida" é só o do `hard_link` (e o do `create_new` no fallback). O `AlreadyExists` do `create_dir_all` (caminho ocupado por um arquivo, como no teste de `linux/tests.rs`) continua sendo erro de IO.
 - O temporário fica no mesmo diretório do `host-id` (o link não atravessa sistemas de arquivos) e é removido também quando o link perde ou falha.
@@ -240,6 +240,8 @@ No experimento, com o código de hoje, 62% das rodadas de 16 threads falharam.
 
 ## Perguntas para o Gate 2
 
+**Gate 2 aprovado pelo dev em 2026-12-10, com as recomendações:** Q1 sim, Q2 não, Q3 os dois. Os dois cards sugeridos (estado compartilhado de `agent_id`, enrollment e `seen_ports`; identidade resolvida uma vez por processo) foram criados à parte e ficam fora desta HU.
+
 - **Q1. Identidade persistida fora da regra do D5 passa a impedir o boot?** Um `host-id` editado à mão com espaço ou outro caractere, ou trocado por um symlink, hoje funciona e, com o D5, faz o agent falhar no boot com uma mensagem clara. **Recomendação: sim.** Os ids gerados e os legados são UUID e passam, a regra é a mesma que já vale para o `DODO_HOST_ID`, e quem precisa fixar a identidade tem o `DODO_HOST_ID`.
 - **Q2. Incluir a espera limitada (até 1 s) para quem encontra o arquivo vazio?** Ela só ajuda no fallback do D3 e num início simultâneo com uma versão antiga do agent. **Recomendação: não nesta HU.** Com o link, o arquivo nunca aparece vazio; a espera custaria um bloqueio no coletor de CPU sempre que o arquivo estivesse corrompido (D2). Se o fallback aparecer na prática, a espera mediu 0 erros no experimento e pode entrar depois.
 - **Q3. Teste com dois processos (AC2) ou só threads (AC1)?** **Recomendação: os dois.** O AC1 é o que pega a regressão com folga (62% das rodadas hoje); o AC2 cobre o cenário do card, com dois processos de verdade, e custa cerca de 40 linhas.
@@ -251,3 +253,9 @@ No experimento, com o código de hoje, 62% das rodadas de 16 threads falharam.
 - **2026-11-03, #7:** a escrita da identidade passou a usar `create_new` para que dois inícios não sobrescrevam a identidade vencedora. O teste de concorrência criado ali já aceitava o erro de arquivo vazio.
 - **2026-12-09, HU280 (review de concorrência do #80):** o teste novo de hot reload expôs a corrida no container `rust:1`. Ele passou a usar `DODO_HOST_ID` próprio, e a correção ficou para outra HU (este card).
 - **2026-12-10, SPEC e THREAT:** corrida reproduzida com a função atual (threads e processos) e com dois binários `aegis-agent` no container `rust:1`; protótipos de link, rename e espera comparados num experimento fora do repo (Situação atual, item 6). Verificado que os certificados do enrollment já gravam de forma atômica e que o `agent_id` tem o mesmo problema, mais a sobrescrita (D9).
+- **2026-12-10, Gate 2 aprovado:**
+  - Q1: sim. Um `host-id` fora da regra do D5 (conteúdo fora do padrão ou symlink) impede o boot, com mensagem que diz o caminho e o que fazer.
+  - Q2: sem a espera de até 1 s nesta HU.
+  - Q3: testes com threads (AC1) e com processos (AC2).
+  - Regra do repo reforçada para a implementação: sem `unwrap()` nem `expect()` em código de produção.
+  - Cards criados à parte, fora desta HU: estado compartilhado do agent (`agent_id`, enrollment, `seen_ports`) e identidade resolvida uma vez por processo.
