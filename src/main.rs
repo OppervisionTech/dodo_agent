@@ -1892,12 +1892,104 @@ mod tests {
             .insert("extra".into(), "1".into());
         let changed = keys(&config);
         assert_ne!(changed[0], redacted[0]);
-        // interval_seconds is not used (card PDYcGLqz): changing it must not
-        // recreate the collector (logs would re-read every file).
+        // HU286 D3: the interval is not in the fingerprint (a change must not
+        // recreate the collector: logs would re-read every file); it travels
+        // next to it, and absent means the collector's own default.
+        let intervals =
+            |config: &agent_config::LocalAgentConfig| -> Vec<Option<std::time::Duration>> {
+                desired_collectors(config)
+                    .expect("desired")
+                    .into_iter()
+                    .map(|(d, _)| d.interval)
+                    .collect()
+            };
+        assert_eq!(intervals(&config), [None, None, None]);
         config.collectors[1].interval_seconds = Some(99);
         let interval = keys(&config);
         assert_eq!(interval[1], changed[1]);
         assert_eq!(changed[1], redacted[1]);
+        assert_eq!(
+            intervals(&config),
+            [None, Some(std::time::Duration::from_secs(99)), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_retimes_a_collector_whose_interval_changed() {
+        // HU286 AC4: only the interval changes, so the instance is kept and
+        // retimed; the other collector is kept as it was.
+        let agent_state = state();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+        let config = agent_config::LocalAgentConfig {
+            collectors: vec![entry("cpu", true), entry("memory", true)],
+            ..Default::default()
+        };
+        let mut runtime = CollectorRuntime::start(
+            &effective(&config),
+            context(&agent_state),
+            tx,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("start");
+        let mut next = config.clone();
+        next.collectors[0].interval_seconds = Some(15);
+        let report = runtime.apply(&effective(&next)).await.expect("apply");
+        assert_eq!(report.retimed, strings(&["cpu#0"]), "{report:?}");
+        assert_eq!(report.kept, strings(&["memory#0"]), "{report:?}");
+        assert!(
+            report.started.is_empty() && report.stopped.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(
+            *agent_state.config_hash.read().unwrap(),
+            effective(&next).hash
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn every_collector_default_is_inside_its_range() {
+        // HU286 AC2, D2: an entry without interval_seconds runs at the
+        // collector's own default, which must pass the same range check.
+        let agent_state = state();
+        let ctx = context(&agent_state);
+        let redaction = Arc::new(agent_core::RedactionEngine::new(&[]).unwrap());
+        let names = [
+            "cpu",
+            "memory",
+            "disk",
+            "network",
+            "process",
+            "security",
+            "certs",
+            "logs",
+            "otel",
+            "kubernetes",
+            "inventory",
+            "self_metrics",
+            "heartbeat",
+            "docker",
+            "postgres",
+            "mongodb",
+            "nginx",
+            "mysql",
+            "kafka",
+            "redis",
+        ];
+        for name in names {
+            let collector = build_collector(&entry(name, true), &ctx, &redaction)
+                .unwrap_or_else(|| panic!("{name} is not built"));
+            let seconds = u32::try_from(collector.interval().as_secs()).expect("seconds");
+            let range = agent_config::intervals::interval_range(name);
+            assert!(
+                range.contains(seconds),
+                "{name}: {seconds} s outside {range:?}"
+            );
+            // Dropping the otel collector closes its listeners.
+            drop(collector);
+        }
     }
 
     #[tokio::test]
