@@ -318,6 +318,49 @@ Gate 2 aprovado pelo dev em 2026-12-10, com as recomendações abaixo (coluna De
 
 ---
 
+## Implementação (Gate 3)
+
+### Testes por AC
+| AC | Teste |
+|----|-------|
+| AC1, AC2 | `refused_batches_are_dropped_and_logged_once_until_a_probe_is_accepted` (`src/main.rs`) |
+| AC3 | `refusal_probes_follow_the_curve_and_start_over_after_acceptance` (curva real), `probes_back_off_and_unauthenticated_counts_as_a_refusal_only_during_one` (laço, curva curta) |
+| AC4 | `a_refusal_pauses_the_replay_and_keeps_the_disk_until_a_probe_is_accepted` |
+| AC5, AC6 | `probes_back_off_and_unauthenticated_counts_as_a_refusal_only_during_one` e o teste da curva real (AC6) |
+| AC7 | `permission_denied_is_a_refusal_and_the_code_decides_not_the_text` (`retry.rs`) e os testes de transporte que já existiam |
+| AC8 | `the_shutdown_drain_drops_refused_batches_without_sending_the_rest` |
+| AC9 | `a_refused_refresh_backs_off_to_fifteen_minutes_and_starts_over_after_acceptance` |
+| AC10 | `a_failed_refresh_backs_off_to_two_minutes` |
+| AC11 | `refused_refresh_enrolls_again_with_the_same_key` (já existia) e `only_a_refused_boot_refresh_enrolls_again` |
+| AC12 | `reconnects_follow_the_refusal_curve_only_while_refused`, `a_refusal_before_the_first_command_is_typed_and_later_ones_are_not` (`channel.rs`) |
+| SAC2 | `a_refused_agent_never_enrolls_again_while_running` (uma hora de refresh recusado). O transporte e o canal de comandos não têm caminho para o `/v1/enroll`: o `enroll_if_needed` só é chamado pelo `enroll_with_retry`, no boot |
+| SAC3 | `upstream_text_becomes_one_bounded_line` (`lib.rs`), `refresh_refusal_is_typed_by_the_status_and_its_body_is_bounded` (`enrollment.rs`), `a_refusal_from_the_ingestor_or_a_gateway_is_not_retried` (`grpc_client.rs`) |
+| SAC4 | `permission_denied_is_a_refusal_and_the_code_decides_not_the_text`, `a_refusal_from_the_ingestor_or_a_gateway_is_not_retried`, `a_refusal_before_the_first_command_is_typed_and_later_ones_are_not` |
+
+### Desvios em relação à story
+1. **D2, onde a conversão fica:** o PermissionDenied vira `Refused` no `with_retry` (`classify_rejection`, `retry.rs`), e não no `do_submit`. É onde o `TransportError::Grpc` já vira o erro final, e o efeito é o mesmo: uma chamada só e a mensagem tratada.
+2. **Variante `TransportError::Unauthenticated`**, além de `Refused`. O D5 precisa separar Unauthenticated das outras falhas no `run_transport` sem ler texto. Antes, Unauthenticated virava `NotRetryable`. Fora do modo recusado o comportamento é o de hoje: vai para o disco e, no dreno, não marca o upstream como fora.
+3. **`CommandError::Unauthenticated`**, além de `Refused`, pelo mesmo motivo (D7).
+4. **Helper de backoff:** `Backoff::next_wait()` (na story, `next()`), com `BackoffCurve` e as constantes `REFUSAL_CURVE` (30 s até 15 min) e `FAILURE_CURVE` (30 s até 2 min) em `retry.rs`.
+5. **Testes de tempo:**
+   - O `run_transport` virou invólucro de `run_transport_with(..., curva)`, e o `run_token_refresh` virou invólucro de `refresh_loop(tentativa, ...)`.
+   - Os testes do laço de transporte usam curva curta (centenas de ms) e tempo real. Com o relógio pausado, o tokio avançaria o tempo sozinho enquanto o servidor gRPC de teste, que roda no mesmo runtime, ainda responde.
+   - A curva real (30 s até 15 min) é testada na máquina de estado `TransportRefusal`, com instantes explícitos.
+   - O refresh é testado com tempo pausado e tentativas simuladas. O teste do SAC2 também usa tempo pausado, com o servidor HTTP real.
+6. **Servidor de teste:** além do `grpc-message` e do HTTP 403 planejados, ele manda a mensagem quando há payload, mesmo com status de erro. Isso cobre o caso de um comando entregue seguido de PermissionDenied (AC12).
+7. **Log no teste do canal de comandos:** usa um `Subscriber` mínimo escrito no próprio teste. Assim o `tracing-subscriber` não entra nas dev-dependencies do `agent-command`, cujo `Cargo.toml` não estava na lista de arquivos.
+8. **Build local:**
+   - O target e o registry do cargo ficaram em bind mount no disco do host, e não em volume Docker, porque o disco da VM do Docker encheu.
+   - O clippy cross para Windows (`x86_64-pc-windows-gnu`) não rodou localmente: precisa do target e do mingw, e fica com o runner hospedado do CI. Nenhuma mudança tem código por plataforma.
+
+### Riscos residuais
+- Uma sonda que volta Unauthenticated (JWT expirado) gera dois WARN: o genérico "batch submission failed" do `grpc_client` e o "still refuses" do laço. É um par por sonda, não por lote.
+- O backoff normal do canal de comandos continua sem voltar a 1 s (item 6 da situação atual). O D7 manteve o backoff de hoje.
+- Os testes do laço de transporte usam tempo real, com folga de 300 ms nas esperas. Rodaram 4 vezes seguidas sem falha localmente, mas um runner muito lento pode atrasar uma sonda além da folga.
+- O T1 continua aceito: o que chega durante uma recusa que não é definitiva se perde.
+
+---
+
 ## Story History
 
 - **2026-11-21, `9d61a4b`:** no boot, um 403 no refresh leva a um cadastro novo com a mesma chave, que reativa um agent `replaced`.
@@ -325,3 +368,4 @@ Gate 2 aprovado pelo dev em 2026-12-10, com as recomendações abaixo (coluna De
 - **2026-12-10, HU282 (`dodo_ingestor`):** o `replaced` passou a ser aceito por 10 minutos e recusado depois com mensagem própria; o refresh continua exigindo `active` (D3); o recadastro do boot ficou como caminho de volta (D4); a parte do agent veio para este card (D5). Na validação no staging, o agent substituído mandou cada lote recusado para o disco e tentou o replay sem fim.
 - **2026-12-10, SPEC e THREAT:** esta story. Ao mapear o contrato, apareceram: o 401 do refresh também para portal fora do ar e para chave revogada; o 403 de proxy virando PermissionDenied no tonic; a troca de PermissionDenied por Unauthenticated depois que o JWT expira (item 7, D5); e o crash loop no boot de agent revogado (item 5, Q4).
 - **2026-12-10, Gate 2:** aprovado pelo dev com as recomendações: org suspensa descartada como as outras recusas (Q1), teto de 15 min (Q2), backoff também nas falhas do refresh que não são 403, com teto de 2 min (Q3). O crash loop do boot (Q4) e o 503 do refresh no `dodo_ingestor` (Q5a) viraram cards próprios; sem motivo estruturado (Q5b). A validação no staging (Q6) fica para a sessão principal depois do merge.
+- **2026-12-10, implementação:** TDD por task (RED e GREEN em commits separados), do texto tratado do upstream até o canal de comandos. Os desvios e os riscos residuais estão em "Implementação (Gate 3)". A validação no staging (AC13) fica para depois do merge.
