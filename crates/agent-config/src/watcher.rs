@@ -627,9 +627,13 @@ mod tests {
         let valid = watcher.effective().hash.clone();
         let mut invalid = config.clone();
         invalid.buffer.max_size_bytes = 1;
+        // HU286 SAC3: an interval outside its collector's range, too.
+        let mut out_of_range = config.clone();
+        out_of_range.collectors[1].interval_seconds = Some(86_400);
         for bad in [
             "collectors: {broken: true}".to_string(),
             serde_saphyr::to_string(&invalid).expect("yaml"),
+            serde_saphyr::to_string(&out_of_range).expect("yaml"),
             String::new(),
             "# nothing\n".to_string(),
         ] {
