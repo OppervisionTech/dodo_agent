@@ -1034,7 +1034,6 @@ async fn refresh_loop<F, Fut>(
     >,
 {
     use agent_transport::enrollment::RefreshError;
-    let _ = credentials;
     let mut refusals = agent_transport::retry::Backoff::new(refusal_curve, seed);
     let mut failures = agent_transport::retry::Backoff::new(failure_curve, seed);
     let mut refused = false;
@@ -1045,12 +1044,16 @@ async fn refresh_loop<F, Fut>(
                 if refused {
                     info!("agent JWT refresh accepted again");
                 }
+                // A new token: the transport may probe at once (review I1).
+                credentials.renewed();
                 refused = false;
                 refusals.reset();
                 failures.reset();
                 interval
             }
             Err(RefreshError::Refused(reason)) => {
+                // Unauthenticated now means this refusal (review I4).
+                credentials.mark_refused();
                 let wait = refusals.next_wait();
                 if refused {
                     warn!(
@@ -1128,7 +1131,7 @@ monitoring this host, restart it: it registers again and replaces the other regi
 struct TransportRefusal {
     backoff: agent_transport::retry::Backoff,
     refusal: Option<Refusal>,
-    #[allow(dead_code)]
+    /// What the token refresh learned (review I1, I4).
     credentials: agent_transport::SharedCredentialStatus,
 }
 
@@ -1138,6 +1141,9 @@ struct Refusal {
     next_probe: tokio::time::Instant,
     wait: std::time::Duration,
     dropped: u64,
+    /// Token generation at the last refused attempt: an accepted refresh
+    /// after it releases a probe at once (review I1).
+    generation: u64,
 }
 
 impl TransportRefusal {
@@ -1157,12 +1163,35 @@ impl TransportRefusal {
         self.refusal.is_some()
     }
 
-    /// Whether a live batch goes to the upstream: always outside a refusal,
-    /// and as a probe once the wait is over during one.
+    /// Whether a batch goes to the upstream: always outside a refusal, and
+    /// as a probe during one once the wait is over or a token refresh was
+    /// accepted since the last refused attempt (review I1).
     fn admits(&self, now: tokio::time::Instant) -> bool {
         match &self.refusal {
             None => true,
-            Some(refusal) => now >= refusal.next_probe,
+            Some(refusal) => {
+                now >= refusal.next_probe || self.credentials.generation() != refusal.generation
+            }
+        }
+    }
+
+    /// The refusal behind a failed send, as (code, sanitized reason):
+    /// PermissionDenied always; Unauthenticated during a refusal or after a
+    /// refused token refresh. Otherwise it is usually a JWT a transient
+    /// refresh failure let expire, which the disk keeps until the refresh
+    /// recovers (HU285 D5, review I4).
+    fn classify<'e>(
+        &self,
+        error: &'e agent_transport::TransportError,
+    ) -> Option<(&'static str, &'e str)> {
+        match error {
+            agent_transport::TransportError::Refused(reason) => Some(("PermissionDenied", reason)),
+            agent_transport::TransportError::Unauthenticated(reason)
+                if self.is_refused() || self.credentials.is_refused() =>
+            {
+                Some(("Unauthenticated", reason))
+            }
+            _ => None,
         }
     }
 
@@ -1194,6 +1223,7 @@ impl TransportRefusal {
             .envelopes_refused
             .fetch_add(envelopes as u64, std::sync::atomic::Ordering::Relaxed);
         let wait = self.backoff.next_wait();
+        let generation = self.credentials.generation();
         match self.refusal.as_mut() {
             None => {
                 error!(
@@ -1207,12 +1237,14 @@ impl TransportRefusal {
                     next_probe: now + wait,
                     wait,
                     dropped: envelopes as u64,
+                    generation,
                 });
             }
             Some(refusal) => {
                 refusal.dropped += envelopes as u64;
                 refusal.next_probe = now + wait;
                 refusal.wait = wait;
+                refusal.generation = generation;
                 warn!(
                     code = code,
                     reason = reason,
@@ -1242,20 +1274,6 @@ impl TransportRefusal {
                 "ingestor accepts this agent again; delivery resumed"
             );
         }
-    }
-}
-
-/// The refusal behind a failed send, as (code, sanitized reason):
-/// PermissionDenied always; Unauthenticated only during a refusal, since
-/// outside one it is usually a JWT a transient refresh failure let expire,
-/// which the disk keeps until the refresh recovers (HU285 D5).
-fn refusal_of(error: &agent_transport::TransportError, refused: bool) -> Option<(&str, &str)> {
-    match error {
-        agent_transport::TransportError::Refused(reason) => Some(("PermissionDenied", reason)),
-        agent_transport::TransportError::Unauthenticated(reason) if refused => {
-            Some(("Unauthenticated", reason))
-        }
-        _ => None,
     }
 }
 
@@ -1368,7 +1386,7 @@ async fn run_transport_with(
                             record_delivery(&agent_state, &result);
                         }
                         Err(e) => {
-                            if let Some((code, reason)) = refusal_of(&e, refusal.is_refused()) {
+                            if let Some((code, reason)) = refusal.classify(&e) {
                                 refusal.refused(tokio::time::Instant::now(), code, reason, batch_size, &agent_state);
                                 refused += batch_size as u64;
                                 continue;
@@ -1426,7 +1444,7 @@ async fn run_transport_with(
                     }
                     Err(e) => {
                         // Refused: dropped, never buffered (HU285 D3).
-                        if let Some((code, reason)) = refusal_of(&e, refusal.is_refused()) {
+                        if let Some((code, reason)) = refusal.classify(&e) {
                             refusal.refused(tokio::time::Instant::now(), code, reason, batch_size, &agent_state);
                             continue;
                         }
@@ -1479,7 +1497,7 @@ async fn run_transport_with(
                                     agent_state.buffer_used_bytes.store(buffer.used_bytes(),std::sync::atomic::Ordering::Relaxed);
                                 }
                                 // Refused: the records stay on disk, not acknowledged.
-                                Err(error) => match refusal_of(&error, false) {
+                                Err(error) => match refusal.classify(&error) {
                                     Some((code, reason)) => refusal.refused(tokio::time::Instant::now(), code, reason, 0, &agent_state),
                                     None => warn!(error=%error,"disk replay failed; retaining unacknowledged records"),
                                 },
