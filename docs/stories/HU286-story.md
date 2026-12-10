@@ -116,9 +116,9 @@
 |---|---------|---------------|------------|
 | D1 | **Campo opcional, com o padrão do código.** `interval_seconds: Option<u32>`, que não aparece no JSON quando ausente. Ausente ou `~` usa o `collector.interval()`. `0` continua erro. O `default_collectors()` (arquivo ausente) passa a deixar o campo ausente. Instaladores e Helm continuam escrevendo os valores, iguais aos do código | O card pede o padrão do código quando a config não define, e hoje ausente é erro (item 2). Fica uma fonte só para o padrão. Efeito colateral: o `config_hash` do staging muda uma vez no upgrade (5 entradas desligadas sem o campo deixam de serializar `0`). Nenhum serviço compara o hash (HU280). Regravar `staging-agent.json` e o hash fixado no teste. **Alternativa para o Gate 2:** serializar ausente como `0` para o hash não mudar | `crates/agent-config/src/lib.rs` |
 | D2 | **Limites por coletor no `validate()`** (tabela abaixo). Fora da faixa é erro de validação, pela posição e com a faixa (`collectors[3] interval_seconds out of range [15, 300]`), sem o nome escrito na config e sem o valor. Entrada desligada não é checada. Regra: mínimo de 1 s onde a coleta é local e barata; mínimo igual ao padrão do código onde ela é pesada ou consulta outro sistema; máximo pelo contrato de quem consome | Boot e reload passam pelo mesmo `validate()`: no boot o agent não sobe, e no reload a config atual continua (HU280 AC5, SAC3). Todos os valores das configs conhecidas cabem na tabela (item 4). **Alternativa para o Gate 2:** ajustar ao limite com WARN | `crates/agent-config/src/intervals.rs` (novo), `loader.rs` |
-| D3 | **Mudar o intervalo não recria o coletor.** O `DesiredCollector` ganha `interval: Option<Duration>`. O `Supervisor` guarda a instância e um `watch::Sender<Duration>` por task. O `run_collector` escuta o canal e refaz o `interval`, com a próxima passada em "agora + intervalo novo" (sem passada extra). O intervalo continua fora da impressão digital. O `Reconciled` ganha `retimed` | Recriar releria os arquivos do coletor de logs (duplicação, item 7 da HU280) e zeraria o estado dos outros (amostra anterior do cpu, contador de passadas do kubernetes). O card fala em recriar; a intenção, valer sem restart, se cumpre sem a releitura. **Alternativa para o Gate 2:** recriar, como o card diz | `crates/agent-core/src/scheduler.rs`, `src/main.rs` (`desired_collectors`) |
-| D4 | **Logs: limite por segundo de verdade.** O orçamento da passada é `max_lines_per_sec` × segundos desde a passada anterior (relógio monotônico do tokio), com teto de 120 s (2 × o máximo do logs, para cobrir uma passada pulada). A primeira passada de cada instância tem orçamento de 1 s, como hoje. O descarte acima do orçamento não muda | Mantém o significado do parâmetro com qualquer intervalo, inclusive depois de um reload, sem o coletor precisar saber o intervalo (D3). No staging, até 2.500 linhas por passada de 5 s. A primeira passada com 1 s evita que a releitura do boot cresça 5 vezes. **Alternativa para o Gate 2:** manter o limite por passada (teto de 100 linhas/s no staging, item 6) | `crates/agent-collectors/src/logs.rs` |
-| D5 | **Kubernetes: recursos e estado pelo relógio.** Saem na primeira passada e depois quando já passaram 60 s desde a última (tolerância de 1 s), em vez de a cada 4 passadas. Com intervalo de 60 s ou mais, saem em toda passada | O intervalo é a cadência da passada e não deve mudar, sem ninguém pedir, a cadência de outro bloco. Mantém o bloco por minuto (item 7). **Alternativa para o Gate 2:** deixar por passada (no staging, 2 min, e queda de 44 a 52% por pod em vez de 29 a 33%) | `crates/agent-collectors/src/kubernetes.rs` |
+| D3 | **Mudar o intervalo não recria o coletor.** O `DesiredCollector` ganha `interval: Option<Duration>`. O `Supervisor` guarda a instância e um `watch::Sender<Duration>` por task. O `run_collector` escuta o canal e refaz o `interval`. A próxima passada fica em min(prazo atual, agora + intervalo novo), nunca antes de agora: um intervalo menor traz a passada para perto, um maior não adia a que já estava agendada (review I1), e não há passada extra na troca. A soma usa `checked_add` (review M4). O intervalo continua fora da impressão digital. O `Reconciled` ganha `retimed`. A troca vale quando a passada em andamento termina, e essa passada segue com o timeout antigo (risco aceito R1) | Recriar releria os arquivos do coletor de logs (duplicação, item 7 da HU280) e zeraria o estado dos outros (amostra anterior do cpu, contador de passadas do kubernetes). O card fala em recriar; a intenção, valer sem restart, se cumpre sem a releitura. **Alternativa para o Gate 2:** recriar, como o card diz | `crates/agent-core/src/scheduler.rs`, `src/main.rs` (`desired_collectors`) |
+| D4 | **Logs: limite por segundo de verdade.** O orçamento da passada é `max_lines_per_sec` × segundos desde a passada anterior (relógio monotônico do tokio), com teto de 120 s (2 × o máximo do logs, para cobrir uma passada pulada). A primeira passada de cada instância tem orçamento de 1 s, como hoje. Nenhuma passada passa de 100.000 linhas, qualquer que seja o limite (review I3): uns 25 MB de envelopes (~254 B cada) montados em ~0,2 s, dentro do timeout de 2 s de um intervalo de 1 s; são 10 s do padrão de 10.000 linhas/s. Sem esse teto, depois de uma trava, uma passada juntaria até 1,2 milhão de linhas (mais de 300 MB) e estouraria o timeout. O descarte acima do orçamento não muda, com o mesmo WARN | Mantém o significado do parâmetro com qualquer intervalo, inclusive depois de um reload, sem o coletor precisar saber o intervalo (D3). No staging, até 2.500 linhas por passada de 5 s. A primeira passada com 1 s evita que a releitura do boot cresça 5 vezes. **Alternativa para o Gate 2:** manter o limite por passada (teto de 100 linhas/s no staging, item 6) | `crates/agent-collectors/src/logs.rs` |
+| D5 | **Kubernetes: recursos e estado pelo relógio.** Saem na primeira passada e depois quando já passaram 60 s desde a última (tolerância de 1 s), em vez de a cada 4 passadas. O relógio é lido no início da passada, antes da varredura de workloads, cuja latência varia (review I2). Com intervalo que divide 60 (15, 20, 30 s), saem a cada 60 s; com outro, na primeira passada depois de 60 s (a 45 s, a cada 90 s); com 60 s ou mais, em toda passada | O intervalo é a cadência da passada e não deve mudar, sem ninguém pedir, a cadência de outro bloco. Mantém o bloco por minuto (item 7). **Alternativa para o Gate 2:** deixar por passada (no staging, 2 min, e queda de 44 a 52% por pod em vez de 29 a 33%) | `crates/agent-collectors/src/kubernetes.rs` |
 | D6 | **Piso no scheduler.** O `run_collector` nunca cria `tokio::time::interval` com menos de 1 s, mesmo que o valor chegue sem passar pelo `validate()`. Timeout continua 2 × o intervalo, com `saturating_mul` | Defesa em profundidade contra o pânico do item 8 | `scheduler.rs` |
 | D7 | **Logs operacionais.** INFO quando cada task sobe e quando o intervalo muda, com `collector`, `interval_s` e `source` (`config` ou `default`). O "config reload applied" ganha `retimed`, só com chaves | Sem isso não dá para conferir a cadência efetiva no staging, onde o `RUST_LOG=info` vale. O intervalo é um número validado, não segredo: é uma exceção explícita ao SAC2 da HU280, só para esse campo. O `collector` é o nome do código (`collector.name()`), não o texto da config | `scheduler.rs`, `src/main.rs` |
 | D8 | **`security` continua exigindo restart** para qualquer mudança, inclusive no intervalo (HU280 D10). No boot, o intervalo da config vale | Não reabre a decisão da HU280 | `watcher.rs` (só testes) |
@@ -156,8 +156,8 @@ Quem edita a config (acesso ao host ou ao ConfigMap) já pode desligar qualquer 
 | T2 | Denial of Service (terceiros) | `kubernetes` a 1 s em cada nó do DaemonSet multiplica as listas no kube-apiserver. Os coletores de integração viram gerador de carga contra Postgres, MySQL, MongoDB, Redis, Kafka, Nginx e Docker | Alto sem limites | Mínimo igual ao padrão do código (D2, SAC1) |
 | T3 | Denial of Service (backend) | `cpu`, `memory`, `disk` e `network` a 1 s em muitos hosts multiplicam por 5 o volume desses coletores | Baixo | Mínimo de 1 s. O ingestor tem token bucket por agent e por org. Quem edita a config já pode ligar todos os coletores. Aceito |
 | T4 | Denial of Service (agent) | Um `0` que chegue ao scheduler sem validação causa pânico no `tokio::time::interval`; a task morre e o coletor some até o próximo reload | Médio | `validate()` recusa 0 (já hoje) e o scheduler tem piso de 1 s (D6, SAC1) |
-| T5 | Tampering (integridade do monitoramento) | Heartbeat acima do TTL de 90 s faz o agent parecer offline e gera alerta falso. Um intervalo enorme desliga um coletor sem que ele apareça como desligado | Médio | Máximo por coletor (D2); heartbeat no máximo 30 s (SAC4) |
-| T6 | Tampering (perda de dado) | Aumentar o intervalo do logs muda, em silêncio, quanto é descartado: com o código atual, a 5 s, tudo acima de 100 linhas/s se perde (item 6), inclusive evidência de incidente | Médio | Orçamento por segundo pelo tempo decorrido (D4, SAC5) |
+| T5 | Tampering (integridade do monitoramento) | Heartbeat acima do TTL de 90 s faz o agent parecer offline e gera alerta falso. Um intervalo enorme desliga um coletor sem que ele apareça como desligado | Médio | Máximo por coletor (D2); heartbeat no máximo 30 s (SAC4); um retime nunca adia a passada já agendada, então trocas seguidas não deixam o heartbeat parado (D3, review I1) |
+| T6 | Tampering (perda de dado) | Aumentar o intervalo do logs muda, em silêncio, quanto é descartado: com o código atual, a 5 s, tudo acima de 100 linhas/s se perde (item 6), inclusive evidência de incidente | Médio | Orçamento por segundo pelo tempo decorrido (D4, SAC5), com teto de 100.000 linhas por passada, para uma passada depois de uma trava não estourar memória nem timeout e perder tudo (review I3) |
 | T7 | Tampering | O hot reload do intervalo recria o coletor: o logs relê os arquivos e duplica, e o `security` zera a baseline | Médio | O intervalo muda sem recriar (D3); `security` só com restart (D8) |
 | T8 | Information Disclosure | A mensagem de erro do intervalo ou o log da troca vaza valores da config (parâmetros podem ter DSN ou token) | Baixo | Erro pela posição e com a faixa (SAC2); o log da troca traz só o nome do código, o número e a origem (D7) |
 | T9 | Repudiation | A cadência muda sem rastro | Baixo | "config reload applied" com `retimed`, INFO por task (D7) e hash efetivo no heartbeat (HU280 D3) |
@@ -335,14 +335,14 @@ TDD por task: um commit `test(HU286)` com o teste RED e um `fix(HU286)` com o m�
 
 | Task | Commits | O que entrou |
 |---|---|---|
-| 1. Config | `6eec3c4` (RED), `2a49066` | `Option<u32>`, `intervals.rs` com a tabela do D2, `validate()`, fixture e hash regravados |
-| 2. Scheduler | `480e44d` (RED), `0b645ff` | instância e `watch` por task, `retimed`, retime só depois de todos os builds, piso do zero, INFO "collector interval set" |
-| 3. main.rs | `6e17e5e` (RED), `4554e53` | `desired_collectors` passa o intervalo; `retimed` no "config reload applied" |
-| 4. Logs | `67fa93d` (RED), `60c3f77` | orçamento = `max_lines_per_sec` × tempo desde a passada anterior, entre 1 s e 120 s |
-| 5. Kubernetes | `e5459c5` (refactor), `4fd4750` (RED), `8b5ff0d` | bloco de recursos e estado a cada 60 s pelo relógio, 1 s de folga |
-| 6. Ponta a ponta | `60116c3` | binário com `memory` a 3600 s, troca para 1 s no arquivo, `retimed` sem restart |
-| 7. `config/agent.yaml` | `85eed19` | comentário do campo opcional e das faixas |
-| SAC3 e suíte | `9e475d6`, `4118f4a` | caso de intervalo fora da faixa no teste de reload recusado; diretório único por teste na fixture do watcher |
+| 1. Config | `1e1da05` (RED), `7ec1fd1` | `Option<u32>`, `intervals.rs` com a tabela do D2, `validate()`, fixture e hash regravados |
+| 2. Scheduler | `75b22e1` (RED), `7e66960` | instância e `watch` por task, `retimed`, retime só depois de todos os builds, piso do zero, INFO "collector interval set" |
+| 3. main.rs | `f835065` (RED), `bb4cac4` | `desired_collectors` passa o intervalo; `retimed` no "config reload applied" |
+| 4. Logs | `08f16d9` (RED), `93315e2` | orçamento = `max_lines_per_sec` × tempo desde a passada anterior, entre 1 s e 120 s |
+| 5. Kubernetes | `fc317e4` (refactor), `cc5ce1b` (RED), `609197a` | bloco de recursos e estado a cada 60 s pelo relógio, 1 s de folga |
+| 6. Ponta a ponta | `4430f13` | binário com `memory` a 3600 s, troca para 1 s no arquivo, `retimed` sem restart |
+| 7. `config/agent.yaml` | `1fc679d` | comentário do campo opcional e das faixas |
+| SAC3 e suíte | `18b4fe6`, `13ac12f` | caso de intervalo fora da faixa no teste de reload recusado; diretório único por teste na fixture do watcher |
 
 ### Desvios em relação à story
 
@@ -351,7 +351,7 @@ TDD por task: um commit `test(HU286)` com o teste RED e um `fix(HU286)` com o m�
 3. **Arquivos fora da lista**, todos só de teste:
    - `crates/agent-config/src/merger.rs`: literais de teste, por causa da troca de tipo.
    - `crates/agent-config/tests/parse_compat.rs`: a divergência do item 2.
-   - `crates/agent-config/tests/parse_reference.rs`: teste novo que valida as faixas em `config/agent.yaml`, `config/agent-dev.yaml` e nas fixtures do staging, get.sh, install.sh e Helm.
+   - `crates/agent-config/tests/parse_reference.rs`: teste novo que valida as faixas em `config/agent.yaml`, `config/agent-dev.yaml`, nos heredocs do `get.sh` e do `scripts/install.sh` (lidos dos scripts desde o review M5) e nas fixtures do staging e do Helm.
 4. **Ajustes forçados em testes existentes:**
    - o heartbeat dos YAMLs de `tests/runtime_lifecycle.rs` foi de 1 para 30 s, porque 1 s agora é recusado (SAC4);
    - o helper do `watcher.rs` deixou de fixar 5 s, que o `process` agora recusa.
@@ -359,10 +359,47 @@ TDD por task: um commit `test(HU286)` com o teste RED e um `fix(HU286)` com o m�
    - o piso de 1 s vale para qualquer passada mais próxima que 1 s da anterior, e não só para a primeira; assim, com passadas de 1 s e jitter, o limite fica igual ao de antes;
    - o WARN "log rate limit reached" ganhou o campo `budget`, com a mesma mensagem.
 6. **Ordem do TDD:**
-   - o teste ponta a ponta (task 6) foi escrito depois das tasks 2 e 3, e o RED foi mostrado contra o `src/main.rs` anterior ao `4554e53`;
-   - o commit RED da task 1 (`6eec3c4`) saiu sem `cargo fmt`, corrigido no commit seguinte; o squash merge resolve.
+   - o teste ponta a ponta (task 6) foi escrito depois das tasks 2 e 3, e o RED foi mostrado contra o `src/main.rs` anterior ao `bb4cac4`;
+   - o commit RED da task 1 (`1e1da05`) saiu sem `cargo fmt`, corrigido no commit seguinte; o squash merge resolve.
 7. **Testes de guarda verdes desde o início:** `every_collector_default_is_inside_its_range`, `an_interval_change_applies_except_on_security` (D8), `a_huge_rate_does_not_overflow_the_budget` e o caso do SAC3 no watcher.
-8. **Bug de teste da HU280 corrigido de passagem** (`4118f4a`). Os testes do watcher dividiam o diretório temporário quando subiam no mesmo tick do relógio, que em arm64 anda a 24 MHz. Na develop, deram 5 falhas em 100 execuções num container arm64, inclusive "write: NotFound". Agora o nome leva um contador atômico.
+8. **Bug de teste da HU280 corrigido de passagem** (`13ac12f`). Os testes do watcher dividiam o diretório temporário quando subiam no mesmo tick do relógio, que em arm64 anda a 24 MHz. Na develop, deram 5 falhas em 100 execuções num container arm64, inclusive "write: NotFound". Agora o nome leva um contador atômico.
+
+---
+
+## Review adversarial (2 revisores)
+
+Uma rodada, no PR #87. As provas dos revisores ficaram fora do repo. Cada correção de comportamento tem um commit RED antes do fix. Os testes de guarda foram conferidos contra a mutação que antes sobrevivia.
+
+| # | Achado | Decisão | Commits |
+|---|---|---|---|
+| I1 | O retime jogava a próxima passada para "agora + novo"; trocas seguidas adiavam a coleta sem fim (heartbeat a 29/30 s a cada 20 s: 1 passada em 301 s, acima do TTL de 90 s) | Próxima passada = min(prazo atual, agora + novo), nunca antes de agora (D3). No flapping, 11 passadas em 301 s | `644f53d` (RED), `39b9146` |
+| I2 | O kubernetes lia o relógio depois da varredura de workloads; uma passada lenta fazia o bloco do minuto pular (15 s: 0, 75, 135 s) | Relógio lido no início do `collect()` e passado ao `resources_due(now)`. Teste pelo `collect()` contra uma API falsa em HTTP local, com latência controlada (D5) | `c3f47e1` (RED), `3f45183` |
+| I3 | O teto de 120 s valia para qualquer limite: depois de uma trava, até 1,2 milhão de linhas numa passada, mais de 300 MB, e o timeout estourava com os offsets já no fim | Teto absoluto de 100.000 linhas por passada, com o WARN de rate limit (D4, T6) | `51ff94c` (RED), `0ad9489` |
+| I4 | Uma task que morria entre os passos 1 e 2 do reconcile era parada sem ser reconstruída, e o retime sumia | `stale` sai das decisões do passo 1; o passo 4 não reporta `retimed` de task terminada, e o próximo reconcile a reconstrói | `07f04f5` (RED), `5a258a4` |
+| M1 | Nenhum teste prendia o timeout ao intervalo atual | `the_timeout_follows_the_retime`; a mutação "timeout do período inicial" agora falha | `961f0c9` |
+| M2 | `source=default` e o INFO do boot com `source=config` não eram verificados | O ponta a ponta confere heartbeat#0 30 s `default`, memory#0 3600 s `config` no boot e 1 s `config` no retime; a mutação `log_interval(.., true)` agora falha | `17eb4dc` |
+| M3 | `every_collector_default_is_inside_its_range` entrava em pânico na variante lite | O teste pula só as integrações que a variante não tem, por `cfg!(feature)` | `2d0fa98` |
+| M4 | `Instant::now() + período` podia entrar em pânico | Helper `after()` com `checked_add` e um instante uns 30 anos à frente como fallback | `1617cdf` (RED), `749bf71` |
+| M5 | O teste das faixas lia cópias do get.sh e do install.sh | O teste extrai os heredocs YAML dos scripts reais e confere a contagem; Helm e staging seguem nas fixtures (outros repos) | `b59f812` |
+| M6 | A mutação "orçamento por arquivo" passava nos testes do logs | Caso com 2 arquivos (3.000 e 10 linhas, limite 500): a passada emite 500 | `11d6e18` |
+| M7 | O ponta a ponta lia a passada do boot 500 ms depois do primeiro lote | Espera duas leituras iguais a 300 ms | `17eb4dc` |
+| M8 | Faltava nota de release | Entradas em `[Unreleased]` no `CHANGELOG.md`, com as faixas | `82569a3` |
+| M9 | Story sem o risco do retime atrasado e com o D5 impreciso para intervalos que não dividem 60 | R1 abaixo; D5 ajustado | este commit |
+
+### Desvio da decisão do I1
+
+A orientação era que o I1 não mudasse o `changing_only_the_interval_retimes_the_same_instance`, mas não há como. O teste troca o cpu de 5 para 15 s aos 17 s, com a passada seguinte já agendada para 20 s.
+- **Antes:** a próxima passada ia para 32 s.
+- **Com a regra do I1:** a passada de 20 s fica, porque não pode ser adiada, e as seguintes saem a 35 e 50 s. O teste passou a esperar 7 passadas aos 61 s, em vez de 6.
+- **Na volta ao padrão de 5 s:** a passada sai a 65 s, já agendada na cadência de 15 s, em vez de 66 s. São 9 passadas aos 72 s, em vez de 8.
+
+Continua sem passada extra na troca.
+
+### Riscos aceitos
+
+- **R1 (review M9):** um retime só vale quando a passada em andamento termina, e essa passada segue com o timeout do intervalo antigo (2 × o intervalo). O report `retimed` e o INFO "collector interval set" saem na hora do reload, antes disso.
+  - Num coletor de passada longa, a troca pode demorar a valer. No `inventory` a 86.400 s, por exemplo, a espera pode chegar a 48 h se a passada travar.
+  - Na prática, as passadas duram segundos.
 
 ---
 
@@ -378,3 +415,4 @@ TDD por task: um commit `test(HU286)` com o teste RED e um `fix(HU286)` com o m�
   - Rodados localmente, em container `rust:1` arm64 (rustc 1.100.1), os passos do `agent-ci-local.yml`: fmt, contratos do instalador e do release, clippy nas 3 variantes e no cross Windows com `-D warnings`, `cargo test --features linux --all`, build das 3 variantes, `cargo audit` e tarpaulin. A cobertura deu 81,50%; o CI fixa o rustc 1.99.1, e a contagem muda entre versões.
   - Branch rebaseada sobre a `develop` em `0723c4d` (HU287), sem conflito; testes rodados de novo depois do rebase.
   - Pendentes: review, PR, CI, merge, staging (task 9) e card (task 10).
+- **2026-12-10, review adversarial do PR #87 (2 revisores):** 4 achados importantes e 9 menores, todos corrigidos. Achados, decisões e commits na seção "Review adversarial".
