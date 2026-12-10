@@ -714,6 +714,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
+    async fn the_budget_is_for_the_pass_across_all_files() {
+        // HU286 review M6: 3,000 and 10 new lines in two files under a 500
+        // limit make 500 lines in the pass, not 500 per file.
+        let dir = std::env::temp_dir().join(format!("aegis-budget-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("a.log"), dir.join("b.log")];
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let paths = files.iter().map(|f| f.display().to_string()).collect();
+        let collector = LogsCollector::new(platform, paths, Some(500));
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for (file, count) in files.iter().zip([3_000, 10]) {
+            let lines: String = (0..count).map(|i| format!("line {i}\n")).collect();
+            std::fs::write(file, lines).unwrap();
+        }
+        let got = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, 500);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
     async fn a_pass_never_takes_more_than_the_absolute_line_cap() {
         // HU286 review I3: after a 300 s stall at the default 10,000 lines/s,
         // the 120 s window alone would let 1.2 million lines into one pass
