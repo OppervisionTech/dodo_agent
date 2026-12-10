@@ -174,11 +174,16 @@ impl Supervisor {
         // only once every build succeeded (HU286 SAC3).
         let mut built = Vec::new();
         let mut retimes = Vec::new();
+        // Kept by this pass, alive when it decided. The later steps go by
+        // these decisions only: a task dying meanwhile is not stopped here
+        // (it is still wanted) and is rebuilt by the next reconcile.
+        let mut keep = std::collections::HashSet::new();
         for want in &desired {
             match self.running.get(&want.key) {
                 Some(running)
                     if running.fingerprint == want.fingerprint && !running.handle.is_finished() =>
                 {
+                    keep.insert(want.key.clone());
                     let period = want
                         .interval
                         .unwrap_or_else(|| running.collector.interval());
@@ -192,19 +197,13 @@ impl Supervisor {
             }
         }
 
-        // 2. Stop the removed and the changed ones.
-        let wanted: std::collections::HashMap<&str, &str> = desired
-            .iter()
-            .map(|d| (d.key.as_str(), d.fingerprint.as_str()))
-            .collect();
+        // 2. Stop the removed, the changed and the dead ones (all that step 1
+        // did not keep).
         let stale: Vec<String> = self
             .running
-            .iter()
-            .filter(|(key, running)| {
-                wanted.get(key.as_str()) != Some(&running.fingerprint.as_str())
-                    || running.handle.is_finished()
-            })
-            .map(|(key, _)| key.clone())
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
             .collect();
         for key in stale {
             if let Some(running) = self.running.remove(&key) {
@@ -221,9 +220,15 @@ impl Supervisor {
             }
         }
 
-        // 4. Retime the kept collectors whose interval changed.
+        // 4. Retime the kept collectors whose interval changed. A task that
+        // died since step 1 has nothing to retime: the next reconcile
+        // rebuilds it with the new interval.
         for (key, period, from_config) in retimes {
-            if let Some(running) = self.running.get_mut(&key) {
+            if let Some(running) = self
+                .running
+                .get_mut(&key)
+                .filter(|running| !running.handle.is_finished())
+            {
                 running.period = period;
                 // Never fails: send_replace works without receivers too.
                 running.period_tx.send_replace(period);
