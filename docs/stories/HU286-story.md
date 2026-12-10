@@ -7,7 +7,7 @@
 | Card | Trello, board Dodo Monitoring: [US] interval_seconds dos coletores do dodo_agent é ignorado: honrar a config (https://trello.com/c/PDYcGLqz) |
 | Track | **Security-Critical** (obrigatório neste repo). Um valor da config passa a decidir a carga que o agent gera no host, no kube-apiserver, nos serviços monitorados e no backend |
 | Repos | `dodo_agent`; `dodo_gitops` (tag da imagem e ConfigMap, para validar) |
-| Branch | `fix/HU286-collector-intervals`, a partir de `develop` (`c143819`). O repo trabalha na `develop`; desvio do main-first já registrado na HU264 |
+| Branch | `fix/HU286-collector-intervals`, a partir de `develop` (`c143819`), rebaseada sobre `0723c4d` na implementação. O repo trabalha na `develop`; desvio do main-first já registrado na HU264 |
 | Referências | HU280 (item 9 da situação atual, D1 e D10); review do #80 (o intervalo saiu da impressão digital do coletor) |
 
 ---
@@ -329,6 +329,43 @@ Depois, com `cpu` de 15 para 30 no ConfigMap, em até 2 polls os 3 pods registra
 
 ---
 
+## Notas da implementação (Gate 3)
+
+TDD por task: um commit `test(HU286)` com o teste RED e um `fix(HU286)` com o mínimo para passar. A evidência do RED de cada teste está no relatório do Gate 3.
+
+| Task | Commits | O que entrou |
+|---|---|---|
+| 1. Config | `6eec3c4` (RED), `2a49066` | `Option<u32>`, `intervals.rs` com a tabela do D2, `validate()`, fixture e hash regravados |
+| 2. Scheduler | `480e44d` (RED), `0b645ff` | instância e `watch` por task, `retimed`, retime só depois de todos os builds, piso do zero, INFO "collector interval set" |
+| 3. main.rs | `6e17e5e` (RED), `4554e53` | `desired_collectors` passa o intervalo; `retimed` no "config reload applied" |
+| 4. Logs | `67fa93d` (RED), `60c3f77` | orçamento = `max_lines_per_sec` × tempo desde a passada anterior, entre 1 s e 120 s |
+| 5. Kubernetes | `e5459c5` (refactor), `4fd4750` (RED), `8b5ff0d` | bloco de recursos e estado a cada 60 s pelo relógio, 1 s de folga |
+| 6. Ponta a ponta | `60116c3` | binário com `memory` a 3600 s, troca para 1 s no arquivo, `retimed` sem restart |
+| 7. `config/agent.yaml` | `85eed19` | comentário do campo opcional e das faixas |
+| SAC3 e suíte | `9e475d6`, `4118f4a` | caso de intervalo fora da faixa no teste de reload recusado; diretório único por teste na fixture do watcher |
+
+### Desvios em relação à story
+
+1. **Piso do D6 só para o zero.** O scheduler troca `Duration::ZERO` por 1 s, mas deixa passar intervalos abaixo de 1 s diferentes de zero. Os valores da config são segundos inteiros, então depois do `validate()` o 0 é o único valor abaixo de 1 s que pode chegar, e o padrão de todo coletor fica dentro da faixa (teste `every_collector_default_is_inside_its_range`). Os testes do scheduler usam coletores de milissegundos, que um piso de 1 s para tudo quebraria. O SAC1 vale como escrito.
+2. **`interval_seconds:` vazio ou `~` agora é aceito** como "padrão do coletor". Antes o campo `u32` recusava a config. Registrado como divergência aceita (`interval_null`) em `tests/parse_compat.rs`.
+3. **Arquivos fora da lista**, todos só de teste:
+   - `crates/agent-config/src/merger.rs`: literais de teste, por causa da troca de tipo.
+   - `crates/agent-config/tests/parse_compat.rs`: a divergência do item 2.
+   - `crates/agent-config/tests/parse_reference.rs`: teste novo que valida as faixas em `config/agent.yaml`, `config/agent-dev.yaml` e nas fixtures do staging, get.sh, install.sh e Helm.
+4. **Ajustes forçados em testes existentes:**
+   - o heartbeat dos YAMLs de `tests/runtime_lifecycle.rs` foi de 1 para 30 s, porque 1 s agora é recusado (SAC4);
+   - o helper do `watcher.rs` deixou de fixar 5 s, que o `process` agora recusa.
+5. **Logs, além do D4:**
+   - o piso de 1 s vale para qualquer passada mais próxima que 1 s da anterior, e não só para a primeira; assim, com passadas de 1 s e jitter, o limite fica igual ao de antes;
+   - o WARN "log rate limit reached" ganhou o campo `budget`, com a mesma mensagem.
+6. **Ordem do TDD:**
+   - o teste ponta a ponta (task 6) foi escrito depois das tasks 2 e 3, e o RED foi mostrado contra o `src/main.rs` anterior ao `4554e53`;
+   - o commit RED da task 1 (`6eec3c4`) saiu sem `cargo fmt`, corrigido no commit seguinte; o squash merge resolve.
+7. **Testes de guarda verdes desde o início:** `every_collector_default_is_inside_its_range`, `an_interval_change_applies_except_on_security` (D8), `a_huge_rate_does_not_overflow_the_budget` e o caso do SAC3 no watcher.
+8. **Bug de teste da HU280 corrigido de passagem** (`4118f4a`). Os testes do watcher dividiam o diretório temporário quando subiam no mesmo tick do relógio, que em arm64 anda a 24 MHz. Na develop, deram 5 falhas em 100 execuções num container arm64, inclusive "write: NotFound". Agora o nome leva um contador atômico.
+
+---
+
 ## Story History
 
 - **2026-12-09, HU280:** ao implementar o hot reload, apareceu que o `interval_seconds` nunca foi usado (item 9 da HU280). O dev deixou o intervalo fora da HU280 e abriu este card. No review do #80, o intervalo saiu da impressão digital do coletor, porque mudar só ele recriava o coletor e relia os logs.
@@ -336,3 +373,8 @@ Depois, com `cpu` de 15 para 30 no ConfigMap, em até 2 polls os 3 pods registra
   - Medição no staging, só leitura (itens 5 e 6), e testes descartáveis em container (itens 2, 6 e 8). Nada disso entrou no repo.
   - Achados além do card: entrada ligada sem o campo impede a subida (item 2); o hot reload diz que aplicou o intervalo e não aplica (item 3); o limite do logs é por passada e o excedente se perde (item 6); o bloco de recursos e estado do kubernetes conta passadas (item 7); `Duration::ZERO` causa pânico no scheduler (item 8).
 - **2026-12-10, Gate 2 aprovado** pelo dev, com as 6 recomendações (Q1 a Q6). A medição por `signal_type` no ingestor (task 9) e a validação no staging (AC7) ficam com a sessão principal depois do merge: o acesso ao cluster está bloqueado agora. Regra reforçada para a implementação: sem `unwrap()` nem `expect()` em código de produção.
+- **2026-12-10, implementação (tasks 1 a 7), parada no Gate 3:**
+  - TDD com RED por task. Desvios na seção "Notas da implementação".
+  - Rodados localmente, em container `rust:1` arm64 (rustc 1.100.1), os passos do `agent-ci-local.yml`: fmt, contratos do instalador e do release, clippy nas 3 variantes e no cross Windows com `-D warnings`, `cargo test --features linux --all`, build das 3 variantes, `cargo audit` e tarpaulin. A cobertura deu 81,50%; o CI fixa o rustc 1.99.1, e a contagem muda entre versões.
+  - Branch rebaseada sobre a `develop` em `0723c4d` (HU287), sem conflito; testes rodados de novo depois do rebase.
+  - Pendentes: review, PR, CI, merge, staging (task 9) e card (task 10).
