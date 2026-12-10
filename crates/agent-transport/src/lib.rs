@@ -199,7 +199,11 @@ mod auth_tests {
         );
         let clean = sanitize_server_text(&hostile);
         assert!(!clean.chars().any(char::is_control), "{clean:?}");
-        assert!(clean.chars().count() <= MAX_SERVER_TEXT_CHARS, "{}", clean.len());
+        assert!(
+            clean.chars().count() <= MAX_SERVER_TEXT_CHARS,
+            "{}",
+            clean.len()
+        );
         assert!(clean.starts_with("agent was replaced  level=ERROR forged"));
         assert_eq!(sanitize_server_text("  short \n"), "short");
         let unicode = "organization is suspended — contact support";

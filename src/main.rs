@@ -1119,7 +1119,12 @@ async fn run_transport(
                         Err(e) => {
                             // A batch the server rejected says nothing about the
                             // upstream: keep trying the others.
-                            if !matches!(e, agent_transport::TransportError::NotRetryable(_)) {
+                            if !matches!(
+                                e,
+                                agent_transport::TransportError::NotRetryable(_)
+                                    | agent_transport::TransportError::Unauthenticated(_)
+                                    | agent_transport::TransportError::Refused(_)
+                            ) {
                                 offline = true;
                             }
                             warn!(error = %e, batch_size = batch_size, "shutdown batch send failed, buffering to disk");

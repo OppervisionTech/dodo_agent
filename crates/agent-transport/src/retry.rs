@@ -14,14 +14,28 @@ fn is_retryable(code: tonic::Code, message: &str) -> bool {
     }
 }
 
-/// gRPC status codes that must NOT be retried.
+/// gRPC status codes that must NOT be retried. PermissionDenied and
+/// Unauthenticated are not retried either; they have their own errors
+/// (see [`classify_rejection`]).
 fn is_non_retryable_code(code: tonic::Code) -> bool {
     matches!(
         code,
-        tonic::Code::InvalidArgument
-            | tonic::Code::Unauthenticated
-            | tonic::Code::ResourceExhausted
+        tonic::Code::InvalidArgument | tonic::Code::ResourceExhausted
     )
+}
+
+/// The upstream refused this agent or its credentials. The status code
+/// decides, never the message, which only travels sanitized (HU285 D1).
+fn classify_rejection(code: tonic::Code, message: &str) -> Option<TransportError> {
+    match code {
+        tonic::Code::PermissionDenied => Some(TransportError::Refused(
+            crate::sanitize_server_text(message),
+        )),
+        tonic::Code::Unauthenticated => Some(TransportError::Unauthenticated(
+            crate::sanitize_server_text(message),
+        )),
+        _ => None,
+    }
 }
 
 /// Retry configuration.
@@ -66,6 +80,9 @@ where
                 return Ok(result);
             }
             Err(TransportError::Grpc { code, ref message }) => {
+                if let Some(rejection) = classify_rejection(code, message) {
+                    return Err(rejection);
+                }
                 if is_non_retryable_code(code) {
                     return Err(TransportError::NotRetryable(format!(
                         "{operation_name}: {code} - {message}"
@@ -103,7 +120,11 @@ where
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms as u64)).await;
                 attempt += 1;
             }
-            Err(e @ TransportError::NotRetryable(_)) => return Err(e),
+            Err(
+                e @ (TransportError::NotRetryable(_)
+                | TransportError::Refused(_)
+                | TransportError::Unauthenticated(_)),
+            ) => return Err(e),
             // An upstream that does not answer within the deadline is not
             // retried: 4 x 10 s per batch would back the agent up (HU281).
             Err(e @ TransportError::Unresponsive(_)) => return Err(e),

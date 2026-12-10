@@ -95,12 +95,15 @@ where
                                         if !message.is_empty() {
                                             headers = headers.header("grpc-message", message);
                                         }
-                                        let _ = response.send_response(headers.body(()).unwrap(), true);
+                                        let _ =
+                                            response.send_response(headers.body(()).unwrap(), true);
                                         return;
                                     }
                                     Reply::Http(code) => {
-                                        let headers =
-                                            http::Response::builder().status(code).body(()).unwrap();
+                                        let headers = http::Response::builder()
+                                            .status(code)
+                                            .body(())
+                                            .unwrap();
                                         let _ = response.send_response(headers, true);
                                         return;
                                     }

@@ -4,7 +4,7 @@ use crate::{attach_auth_metadata, SubmitResult, TransportConfig, TransportError,
 use agent_core::Envelope;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Upper bound for one SubmitBatch request, under the ingestor's 4 MB default.
 const MAX_REQUEST_BYTES: usize = 3 * 1024 * 1024;
@@ -121,6 +121,18 @@ impl GrpcClient {
                     latency_ms = elapsed.as_millis() as u64,
                     "batch submitted successfully"
                 );
+            }
+            // A refusal is logged once by the transport loop (HU285 D8).
+            Err(e @ TransportError::Refused(_)) => {
+                debug!(
+                    batch_size = batch_size,
+                    error = %e,
+                    latency_ms = elapsed.as_millis() as u64,
+                    "batch refused"
+                );
+                // Clear channel to force reconnect on next attempt
+                let mut guard = self.channel.lock().await;
+                *guard = None;
             }
             Err(e) => {
                 warn!(
