@@ -37,6 +37,11 @@ labels: {}
 
 redaction_patterns: []
 
+# interval_seconds is optional: without it a collector runs at its own
+# default. Each collector accepts a range (for example cpu 1-3600, logs 1-60,
+# heartbeat 10-30, kubernetes 15-300, otel only 1); a value outside it is a
+# validation error and the config is refused. A change applies without a
+# restart, except on security. Ranges: crates/agent-config/src/intervals.rs.
 collectors:
   - name: cpu
     enabled: true
