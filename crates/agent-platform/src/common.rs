@@ -941,6 +941,42 @@ mod tests {
         assert!(reader.consumed as u64 <= MAX_IDENTITY_FILE_BYTES + 1);
     }
 
+    /// A FIFO (or a device) at the identity path is refused at once instead
+    /// of blocking the open forever, at boot or in the CPU collector.
+    #[cfg(unix)]
+    #[test]
+    fn identity_path_that_is_not_a_regular_file_is_refused_without_blocking() {
+        use std::os::unix::fs::FileTypeExt;
+        let directory = fresh_directory("host-id-fifo");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("host-id");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        std::thread::spawn(move || {
+            let outcome = read_or_generate_persisted(reader_path.to_str().unwrap(), None)
+                .map_err(|error| error.to_string());
+            let _ = sender.send(outcome);
+        });
+        let Ok(outcome) = receiver.recv_timeout(std::time::Duration::from_secs(5)) else {
+            // Release the stuck open (a writer arrives) before failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&path);
+            panic!("opening a FIFO at the identity path blocked for 5 s");
+        };
+        let error = outcome.expect_err("a FIFO is not an identity");
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     const CHILD_PATH_ENV: &str = "DODO_HU287_CHILD_HOST_ID_PATH";
     const CHILD_READY: &str = "HU287-CHILD-READY";
     const CHILD_OK: &str = "HU287-CHILD-OK ";
