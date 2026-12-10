@@ -484,6 +484,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_from_the_ingestor_or_a_gateway_is_not_retried() {
+        // HU285 SAC3, SAC4: PermissionDenied with a message (percent-encoded
+        // line break included), without one (trailers only), or an HTTP 403
+        // with no gRPC status at all is a refusal, sent once.
+        use crate::test_network::Reply;
+        let cases: [(fn() -> Reply, &str); 3] = [
+            (
+                || Reply::Grpc {
+                    status: 7,
+                    message: "agent%20was%20replaced%0Aforged".into(),
+                    payload: vec![],
+                },
+                "agent was replaced forged",
+            ),
+            (
+                || Reply::TrailersOnly {
+                    status: 7,
+                    message: String::new(),
+                },
+                "",
+            ),
+            (|| Reply::Http(403), "403"),
+        ];
+        for (reply, expected) in cases {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            let server = crate::test_network::grpc_reply(move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                reply()
+            })
+            .await;
+            let client = GrpcClient::new(TransportConfig {
+                endpoint_address: server.address.clone(),
+                tls_enabled: false,
+                timeout_ms: 2000,
+                retry_max: 3,
+                retry_backoff_ms: 1,
+                ..Default::default()
+            });
+            let result = client
+                .submit_batch(envelopes()[..1].to_vec(), &state())
+                .await;
+            match &result {
+                Err(TransportError::Refused(reason)) => {
+                    assert!(reason.contains(expected), "{reason:?}");
+                    assert!(!reason.chars().any(char::is_control), "{reason:?}");
+                }
+                other => panic!("expected a refusal: {other:?}"),
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn actual_grpc_retries_unavailable_and_reuses_connection_with_auth() {
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();

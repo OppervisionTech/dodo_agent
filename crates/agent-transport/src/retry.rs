@@ -139,6 +139,66 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test(start_paused = true)]
+    async fn permission_denied_is_a_refusal_and_the_code_decides_not_the_text() {
+        // HU285 D1, D2, SAC4: PermissionDenied used to come back as
+        // RetryExhausted, and the batch went to the disk buffer for good.
+        let config = RetryConfig {
+            max_retries: 3,
+            base_backoff_ms: 1,
+        };
+        let outcome = |code, message: &str| {
+            let config = config.clone();
+            let message = message.to_string();
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            async move {
+                let result = with_retry(&config, "contract", || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    std::future::ready(Err(TransportError::Grpc {
+                        code,
+                        message: message.clone(),
+                    }))
+                })
+                .await;
+                (result, calls.load(Ordering::Relaxed))
+            }
+        };
+        for message in [
+            "agent 00000000-0000-4000-8000-000000000000 was replaced by a newer registration on the same host",
+            "",
+            "anything a gateway says",
+        ] {
+            let (result, calls) = outcome(tonic::Code::PermissionDenied, message).await;
+            assert_eq!(calls, 1, "{message}");
+            match result {
+                Err(TransportError::Refused(reason)) => assert_eq!(reason, message),
+                other => panic!("PermissionDenied must be a refusal: {other:?}"),
+            }
+        }
+        let (result, calls) = outcome(tonic::Code::PermissionDenied, "refused\nforged").await;
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(&result, Err(TransportError::Refused(reason)) if reason == "refused forged"),
+            "{result:?}"
+        );
+        let (result, calls) = outcome(tonic::Code::Unauthenticated, "token expired").await;
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(&result, Err(TransportError::Unauthenticated(reason)) if reason == "token expired"),
+            "{result:?}"
+        );
+        // The text of a refusal on another code is not a refusal.
+        let replaced = "agent was replaced by a newer registration on the same host";
+        for code in [tonic::Code::Unavailable, tonic::Code::Internal] {
+            let (result, _) = outcome(code, replaced).await;
+            assert!(
+                !matches!(result, Err(TransportError::Refused(_))),
+                "{code:?}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retry_policy_distinguishes_transient_permanent_and_bounded_failures() {
         let defaults = RetryConfig::default();
         assert_eq!((defaults.max_retries, defaults.base_backoff_ms), (3, 1000));

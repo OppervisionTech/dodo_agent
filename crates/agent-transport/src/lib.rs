@@ -29,6 +29,18 @@ pub enum TransportError {
     /// (HU281). Not retried: the batch goes to the disk buffer instead.
     #[error("upstream did not answer in time: {0}")]
     Unresponsive(String),
+    /// The upstream refused this agent (PermissionDenied): the agent is
+    /// revoked, disabled, suspended or replaced, its key or organization is
+    /// refused, or a gateway answered 403. Repeating does not help, so it is
+    /// not retried and the batch is dropped, not buffered (HU285 D1, D2).
+    /// Carries the server text, sanitized.
+    #[error("refused by upstream: {0}")]
+    Refused(String),
+    /// The upstream did not accept the credentials (Unauthenticated). Not
+    /// retried; the batch is buffered unless the transport is already in
+    /// refusal mode (HU285 D5). Carries the server text, sanitized.
+    #[error("not authenticated by upstream: {0}")]
+    Unauthenticated(String),
 }
 
 pub type TransportResult<T> = Result<T, TransportError>;
