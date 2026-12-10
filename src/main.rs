@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 mod health;
 mod updater;
@@ -1041,43 +1041,140 @@ const SHUTDOWN_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs
 /// main()'s 10 s shutdown (HU281).
 const SHUTDOWN_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// Refusal mode of the transport loop (HU285 D3, D4, D5, D8).
+/// What the agent does while refused, and what to do about it (HU285 D8).
+const REFUSAL_HELP: &str = "telemetry is discarded, not buffered, until it is accepted again. \
+Possible causes: replaced by a newer registration on the same host, agent revoked/disabled/suspended, \
+API key revoked or without ingest:write, organization suspended. If it was replaced and should keep \
+monitoring this host, restart it: it registers again and replaces the other registration";
+
+/// Refusal mode of the transport loop (HU285 D3, D4, D5, D8). While the
+/// upstream refuses this agent, live batches are dropped without being sent,
+/// except one probe per wait of the backoff; the disk replay pauses.
 struct TransportRefusal {
-    #[allow(dead_code)]
     backoff: agent_transport::retry::Backoff,
+    refusal: Option<Refusal>,
 }
 
-#[allow(dead_code)]
+/// An ongoing refusal.
+struct Refusal {
+    since: tokio::time::Instant,
+    next_probe: tokio::time::Instant,
+    wait: std::time::Duration,
+    dropped: u64,
+}
+
 impl TransportRefusal {
     fn new(curve: agent_transport::retry::BackoffCurve, seed: &str) -> Self {
         Self {
             backoff: agent_transport::retry::Backoff::new(curve, seed),
+            refusal: None,
         }
     }
 
     fn is_refused(&self) -> bool {
-        false
+        self.refusal.is_some()
     }
 
-    fn admits(&self, _now: tokio::time::Instant) -> bool {
-        true
+    /// Whether a live batch goes to the upstream: always outside a refusal,
+    /// and as a probe once the wait is over during one.
+    fn admits(&self, now: tokio::time::Instant) -> bool {
+        match &self.refusal {
+            None => true,
+            Some(refusal) => now >= refusal.next_probe,
+        }
     }
 
-    fn drop_batch(&mut self, _envelopes: usize, _state: &agent_core::AgentState) {}
+    /// A live batch dropped without being sent during a refusal.
+    fn drop_batch(&mut self, envelopes: usize, state: &agent_core::AgentState) {
+        state
+            .envelopes_refused
+            .fetch_add(envelopes as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some(refusal) = self.refusal.as_mut() {
+            refusal.dropped += envelopes as u64;
+        }
+        debug!(
+            envelopes = envelopes,
+            "batch dropped: the ingestor refuses this agent"
+        );
+    }
 
+    /// The upstream refused this agent. `envelopes` were dropped: 0 for a
+    /// replay, whose records stay on disk. `reason` is already sanitized.
     fn refused(
         &mut self,
-        _now: tokio::time::Instant,
-        _code: &str,
-        _reason: &str,
-        _envelopes: usize,
-        _state: &agent_core::AgentState,
+        now: tokio::time::Instant,
+        code: &str,
+        reason: &str,
+        envelopes: usize,
+        state: &agent_core::AgentState,
     ) {
+        state
+            .envelopes_refused
+            .fetch_add(envelopes as u64, std::sync::atomic::Ordering::Relaxed);
+        let wait = self.backoff.next_wait();
+        match self.refusal.as_mut() {
+            None => {
+                error!(
+                    code = code,
+                    reason = reason,
+                    next_probe_secs = wait.as_secs(),
+                    "ingestor refused this agent; {REFUSAL_HELP}"
+                );
+                self.refusal = Some(Refusal {
+                    since: now,
+                    next_probe: now + wait,
+                    wait,
+                    dropped: envelopes as u64,
+                });
+            }
+            Some(refusal) => {
+                refusal.dropped += envelopes as u64;
+                refusal.next_probe = now + wait;
+                refusal.wait = wait;
+                warn!(
+                    code = code,
+                    reason = reason,
+                    dropped = refusal.dropped,
+                    next_probe_secs = wait.as_secs(),
+                    "ingestor still refuses this agent; telemetry is discarded until it is accepted again"
+                );
+            }
+        }
     }
 
-    fn failed(&mut self, _now: tokio::time::Instant) {}
+    /// A probe failed for another reason (network, Unresponsive): it says
+    /// nothing about the refusal, so the wait stays the same (AC6).
+    fn failed(&mut self, now: tokio::time::Instant) {
+        if let Some(refusal) = self.refusal.as_mut() {
+            refusal.next_probe = now + refusal.wait;
+        }
+    }
 
-    fn accepted(&mut self, _now: tokio::time::Instant) {}
+    /// The upstream accepted a batch: the refusal, if any, is over.
+    fn accepted(&mut self, now: tokio::time::Instant) {
+        self.backoff.reset();
+        if let Some(refusal) = self.refusal.take() {
+            info!(
+                refused_for_secs = now.saturating_duration_since(refusal.since).as_secs(),
+                dropped = refusal.dropped,
+                "ingestor accepts this agent again; delivery resumed"
+            );
+        }
+    }
+}
+
+/// The refusal behind a failed send, as (code, sanitized reason):
+/// PermissionDenied always; Unauthenticated only during a refusal, since
+/// outside one it is usually a JWT a transient refresh failure let expire,
+/// which the disk keeps until the refresh recovers (HU285 D5).
+fn refusal_of(error: &agent_transport::TransportError, refused: bool) -> Option<(&str, &str)> {
+    match error {
+        agent_transport::TransportError::Refused(reason) => Some(("PermissionDenied", reason)),
+        agent_transport::TransportError::Unauthenticated(reason) if refused => {
+            Some(("Unauthenticated", reason))
+        }
+        _ => None,
+    }
 }
 
 async fn run_transport(
@@ -1108,7 +1205,7 @@ async fn run_transport_with(
     agent_state: Arc<agent_core::AgentState>,
     refusal_curve: agent_transport::retry::BackoffCurve,
 ) {
-    let _ = refusal_curve;
+    let mut refusal = TransportRefusal::new(refusal_curve, &agent_state.agent_id);
     let grpc_client = agent_transport::grpc_client::GrpcClient::new(transport_config);
 
     // Initialize disk buffer (for offline resilience)
@@ -1143,6 +1240,7 @@ async fn run_transport_with(
                 // shutdown. main() bounds the entire shutdown to ten seconds.
                 let mut drained = 0u64;
                 let mut failed = 0u64;
+                let mut refused = 0u64;
                 // Each send is capped, the drain as a whole has a budget, and
                 // once the upstream stops answering the rest goes straight to
                 // disk: a connect that runs out of time (HU281) would otherwise
@@ -1151,6 +1249,12 @@ async fn run_transport_with(
                 let mut offline = false;
                 while let Some(batch) = batch_rx.recv().await {
                     let batch_size = batch.len();
+                    // Refused: the rest of the queue is dropped unsent (HU285 AC8).
+                    if refusal.is_refused() {
+                        refusal.drop_batch(batch_size, &agent_state);
+                        refused += batch_size as u64;
+                        continue;
+                    }
                     let remaining =
                         drain_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
@@ -1178,13 +1282,17 @@ async fn run_transport_with(
                             record_delivery(&agent_state, &result);
                         }
                         Err(e) => {
+                            if let Some((code, reason)) = refusal_of(&e, refusal.is_refused()) {
+                                refusal.refused(tokio::time::Instant::now(), code, reason, batch_size, &agent_state);
+                                refused += batch_size as u64;
+                                continue;
+                            }
                             // A batch the server rejected says nothing about the
                             // upstream: keep trying the others.
                             if !matches!(
                                 e,
                                 agent_transport::TransportError::NotRetryable(_)
                                     | agent_transport::TransportError::Unauthenticated(_)
-                                    | agent_transport::TransportError::Refused(_)
                             ) {
                                 offline = true;
                             }
@@ -1200,12 +1308,17 @@ async fn run_transport_with(
                         }
                     }
                 }
-                info!(drained = drained, failed = failed, "transport shutdown drain complete");
+                info!(drained = drained, failed = failed, refused = refused, "transport shutdown drain complete");
                 grpc_client.disconnect().await;
                 return;
             }
             Some(batch) = batch_rx.recv() => {
                 let batch_size = batch.len();
+                // Refused: dropped unsent until the next probe (HU285 D4).
+                if !refusal.admits(tokio::time::Instant::now()) {
+                    refusal.drop_batch(batch_size, &agent_state);
+                    continue;
+                }
                 // A send still running SHUTDOWN_SEND_BUDGET after cancellation
                 // counts as failed: the batch goes to disk below and the loop
                 // shuts down (HU281). Until then it may finish normally.
@@ -1222,9 +1335,17 @@ async fn run_transport_with(
                 };
                 match sent {
                     Ok(result) => {
+                        refusal.accepted(tokio::time::Instant::now());
                         record_delivery(&agent_state, &result);
                     }
                     Err(e) => {
+                        // Refused: dropped, never buffered (HU285 D3).
+                        if let Some((code, reason)) = refusal_of(&e, refusal.is_refused()) {
+                            refusal.refused(tokio::time::Instant::now(), code, reason, batch_size, &agent_state);
+                            continue;
+                        }
+                        // A probe that failed for another reason keeps its wait (AC6).
+                        refusal.failed(tokio::time::Instant::now());
                         warn!(error = %e, batch_size = batch_size, "batch send failed, buffering to disk");
                         agent_state.envelopes_failed.fetch_add(
                             batch_size as u64,
@@ -1239,7 +1360,9 @@ async fn run_transport_with(
                     }
                 }
             }
-            _ = disk_retry.tick() => {
+            // Paused while refused: what is on disk waits for the agent to be
+            // accepted again (HU285 D3).
+            _ = disk_retry.tick(), if !refusal.is_refused() => {
                 if let Some(ref buffer) = disk_buffer {
                     let reader = Arc::clone(buffer);
                     let peeked = tokio::task::spawn_blocking(move || reader.peek(500))
@@ -1269,7 +1392,11 @@ async fn run_transport_with(
                                     if let Err(error) = acked { warn!(error=%error,"disk acknowledgement failed; records remain replayable"); }
                                     agent_state.buffer_used_bytes.store(buffer.used_bytes(),std::sync::atomic::Ordering::Relaxed);
                                 }
-                                Err(error) => warn!(error=%error,"disk replay failed; retaining unacknowledged records"),
+                                // Refused: the records stay on disk, not acknowledged.
+                                Err(error) => match refusal_of(&error, false) {
+                                    Some((code, reason)) => refusal.refused(tokio::time::Instant::now(), code, reason, 0, &agent_state),
+                                    None => warn!(error=%error,"disk replay failed; retaining unacknowledged records"),
+                                },
                             }
                         }
                         Err(error) => warn!(error=%error,"disk replay read failed; retaining records"),
@@ -2717,7 +2844,7 @@ mod tests {
             // 401 during the refusal counts as a refusal: the wait doubles.
             third, // Unavailable during the refusal: to disk, same wait.
             third, // Accepted: out of the refusal.
-            now, // A new refusal starts over.
+            now,   // A new refusal starts over.
             first,
         ];
         for (i, wait) in waits.iter().enumerate() {
