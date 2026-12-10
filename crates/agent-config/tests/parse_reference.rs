@@ -86,3 +86,39 @@ fn invalid_yaml_is_a_parse_error() {
         "{result:?}"
     );
 }
+
+/// HU286 D2: every interval the repo configs, the installers, the Helm chart
+/// and the staging ConfigMap declare is inside its collector's range, so
+/// honoring the intervals never stops one of them from starting.
+#[test]
+fn known_configs_declare_intervals_inside_the_ranges() {
+    let files = [
+        manifest_dir().join("../../config/agent.yaml"),
+        manifest_dir().join("../../config/agent-dev.yaml"),
+        manifest_dir().join("tests/fixtures/staging-agent.yaml"),
+        manifest_dir().join("tests/fixtures/getsh-server.yaml"),
+        manifest_dir().join("tests/fixtures/getsh-dev.yaml"),
+        manifest_dir().join("tests/fixtures/install-sh.yaml"),
+        manifest_dir().join("tests/fixtures/helm-default.yaml"),
+        manifest_dir().join("tests/fixtures/helm-logs.yaml"),
+    ];
+    for file in files {
+        let contents = std::fs::read_to_string(&file).expect("read yaml");
+        let parsed = agent_config::loader::parse_yaml(&contents).expect("parse yaml");
+        // Only the collectors: other sections of some fixtures (plaintext
+        // upstream in the Helm examples) are not valid on their own.
+        let mut all_enabled = parsed.collectors.clone();
+        for entry in &mut all_enabled {
+            entry.enabled = true;
+        }
+        for collectors in [parsed.collectors, all_enabled] {
+            let config = agent_config::LocalAgentConfig {
+                collectors,
+                ..Default::default()
+            };
+            if let Err(e) = agent_config::loader::validate(&config) {
+                panic!("{}: {e}", file.display());
+            }
+        }
+    }
+}
