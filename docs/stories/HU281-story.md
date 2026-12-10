@@ -182,4 +182,10 @@
   - O dreno passou a ter orçamento total (D8), e só o upstream sem resposta liga o modo offline.
   - Teste do AC2 reescrito (o anterior passava mesmo sem o prazo); testes novos para o lado ao vivo do D7 e para o D8.
   - Para outra HU: um modo offline (circuit breaker) que mande os lotes ao vivo direto para o disco enquanto o upstream estiver fora; e um prazo até o primeiro cabeçalho no stream de comandos, que hoje só o keepalive do HTTP/2 limita.
+- **2026-12-09, validação no staging (AC5 ok):**
+  - Imagem `sha-0e9df68` no DaemonSet (dodo_gitops#62). O rollout terminou nos 3 nós em cerca de 20 s.
+  - Em cerca de 10 minutos, os 3 agents enviaram 116, 108 e 111 lotes, sem nenhuma falha de envio, erro, estouro de prazo ou falha de conexão, e com 0 restarts. O ingestor recebeu os lotes dos 3, e o health monitor seguiu recebendo heartbeats. Os únicos WARN são o rate limit do coletor de logs no boot, como antes.
+  - Vistos no ingestor na mesma janela, sem relação com esta HU:
+    - "failed to unmarshal EventPayload for sub-routing" nos 3 agents. Já acontecia antes do rollout, desde as 18:16, e é sobre o formato do payload de eventos.
+    - PermissionDenied para o agent `0429854b…`, de fora do cluster (status "replaced" no backend), a partir das 19:36.
 
