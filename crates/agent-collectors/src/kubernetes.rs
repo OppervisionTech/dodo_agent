@@ -22,7 +22,6 @@
 //!   server's certificate is verified against that CA (no system roots).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,8 +32,12 @@ use serde_json::{json, Value};
 use crate::kubernetes_state;
 
 const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
-/// Pod/node resource metrics every Nth tick (15s ticks → once a minute).
-const RESOURCES_EVERY: u64 = 4;
+/// Pod/node resources and cluster state go out once a minute by the clock,
+/// whatever the pass interval; from a minute up, on every pass (HU286 D5).
+const RESOURCES_EVERY: Duration = Duration::from_secs(60);
+/// A pass this close to the minute counts: the check runs after the workload
+/// scan, whose latency varies from pass to pass.
+const RESOURCES_SLACK: Duration = Duration::from_secs(1);
 const WORKLOAD_KINDS: [(&str, &str); 3] = [
     ("Deployment", "/apis/apps/v1/deployments?limit=500"),
     ("StatefulSet", "/apis/apps/v1/statefulsets?limit=500"),
@@ -131,7 +134,9 @@ pub struct KubernetesCollector {
     workloads: Mutex<Option<HashMap<String, WorkloadState>>>,
     /// Pods and container restart counts seen in the last scan of this node.
     pods: Mutex<Option<PodLifecycle>>,
-    ticks: AtomicU64,
+    /// When the resources block last went out (tokio clock, so tests can
+    /// drive it); None until the first pass.
+    resources_sent: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl KubernetesCollector {
@@ -174,7 +179,7 @@ impl KubernetesCollector {
             api,
             workloads: Mutex::new(None),
             pods: Mutex::new(None),
-            ticks: AtomicU64::new(0),
+            resources_sent: Mutex::new(None),
         }
     }
 
@@ -183,10 +188,23 @@ impl KubernetesCollector {
         self.in_kubernetes
     }
 
-    /// Whether this pass sends the pod/node resources and the cluster state.
+    /// Whether this pass sends the pod/node resources and the cluster state:
+    /// the first pass, then once [`RESOURCES_EVERY`] has gone by.
     fn resources_due(&self) -> bool {
-        let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
-        tick % RESOURCES_EVERY == 0
+        let now = tokio::time::Instant::now();
+        let mut sent = match self.resources_sent.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let due = sent.map_or(true, |at| {
+            now.saturating_duration_since(at)
+                .saturating_add(RESOURCES_SLACK)
+                >= RESOURCES_EVERY
+        });
+        if due {
+            *sent = Some(now);
+        }
+        due
     }
 
     async fn scan_workloads(&self, api: &K8sApi) -> Vec<Envelope> {
