@@ -1015,6 +1015,104 @@ mod tests {
         assert!(!collector.resources_due(), "58 s");
     }
 
+    /// A minimal HTTP/1.1 stand-in for the kube-apiserver: every GET gets an
+    /// empty list. The first request after `delay` is set waits that long,
+    /// and every path is recorded.
+    struct FakeApi {
+        base: String,
+        delay: Arc<Mutex<Duration>>,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn fake_api() -> FakeApi {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let delay = Arc::new(Mutex::new(Duration::ZERO));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let (d, p) = (delay.clone(), paths.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (d, p) = (d.clone(), p.clone());
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&pending[..end]).to_string();
+                            pending.drain(..end + 4);
+                            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                            p.lock().unwrap().push(path);
+                            let wait = std::mem::take(&mut *d.lock().unwrap());
+                            tokio::time::sleep(wait).await;
+                            let body = r#"{"items":[]}"#;
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if socket.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        FakeApi { base, delay, paths }
+    }
+
+    /// A collector in a fake cluster: no reporter election (no namespace or
+    /// pod), and a node, so the resources block asks for that node.
+    fn fake_cluster_collector(api: &FakeApi) -> KubernetesCollector {
+        let mut collector = mock_collector();
+        collector.in_kubernetes = true;
+        collector.namespace = None;
+        collector.pod_name = None;
+        collector.node_name = Some("node-1".into());
+        collector.api = Some(K8sApi {
+            base: api.base.clone(),
+            token: String::new(),
+            client: reqwest::Client::new(),
+        });
+        collector
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_follow_the_pass_start_whatever_the_scan_latency() {
+        // HU286 review I2: the block's clock is the start of the pass. The
+        // workload scan comes first and its latency varies: a first pass
+        // 2.2 s slower than the next ones made the minute's pass miss the
+        // block (15 s: 0, 75, 135 s).
+        for interval in [15u64, 30, 60] {
+            let api = fake_api().await;
+            let collector = fake_cluster_collector(&api);
+            let start = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            for k in 0..=(300 / interval) {
+                tokio::time::sleep_until(start + Duration::from_secs(interval * k)).await;
+                let latency = if k == 0 { 2_500 } else { 300 };
+                *api.delay.lock().unwrap() = Duration::from_millis(latency);
+                let before = api.paths.lock().unwrap().len();
+                collector.collect().await.unwrap();
+                let paths = api.paths.lock().unwrap();
+                if paths[before..].iter().any(|p| p == "/api/v1/nodes/node-1") {
+                    sent.push(interval * k);
+                }
+            }
+            assert_eq!(sent, [0, 60, 120, 180, 240, 300], "passes of {interval} s");
+        }
+    }
+
     #[test]
     fn interval_is_15s() {
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new());
