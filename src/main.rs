@@ -1189,6 +1189,15 @@ struct Refusal {
     rechecking: bool,
 }
 
+/// A send as it left: the credential generation it carried, and whether
+/// it was the probe the curve had due (otherwise an ordinary send, or a
+/// probe an accepted refresh released) (review N2, N3).
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    generation: u64,
+    due: bool,
+}
+
 impl TransportRefusal {
     fn new(
         curve: agent_transport::retry::BackoffCurve,
@@ -1204,6 +1213,17 @@ impl TransportRefusal {
 
     fn is_refused(&self) -> bool {
         self.refusal.is_some()
+    }
+
+    /// What `refused` and `failed` need to know about a send going out now.
+    fn outgoing(&self, now: tokio::time::Instant) -> Sent {
+        Sent {
+            generation: self.credentials.generation(),
+            due: match &self.refusal {
+                None => true,
+                Some(refusal) => now >= refusal.next_probe,
+            },
+        }
     }
 
     /// Whether a batch goes to the upstream: always outside a refusal, and
@@ -1257,6 +1277,7 @@ impl TransportRefusal {
     fn refused(
         &mut self,
         now: tokio::time::Instant,
+        _sent: Sent,
         code: &str,
         reason: &str,
         envelopes: usize,
@@ -1315,7 +1336,7 @@ impl TransportRefusal {
 
     /// A probe failed for another reason (network, Unresponsive): it says
     /// nothing about the refusal, so the wait stays the same (AC6).
-    fn failed(&mut self, now: tokio::time::Instant) {
+    fn failed(&mut self, now: tokio::time::Instant, _sent: Sent) {
         let generation = self.credentials.generation();
         if let Some(refusal) = self.refusal.as_mut() {
             refusal.next_probe = now + refusal.wait;
@@ -1424,6 +1445,7 @@ async fn run_transport_with(
                     if remaining.is_zero() {
                         offline = true;
                     }
+                    let outgoing = refusal.outgoing(tokio::time::Instant::now());
                     let sent = if offline {
                         Err(agent_transport::TransportError::Unresponsive(
                             "skipped: upstream unreachable or shutdown budget spent".into(),
@@ -1447,7 +1469,7 @@ async fn run_transport_with(
                         }
                         Err(e) => {
                             if let Some((code, reason)) = refusal.classify(&e) {
-                                refusal.refused(tokio::time::Instant::now(), code, reason, batch_size, &agent_state);
+                                refusal.refused(tokio::time::Instant::now(), outgoing, code, reason, batch_size, &agent_state);
                                 refused += batch_size as u64;
                                 continue;
                             }
@@ -1483,6 +1505,7 @@ async fn run_transport_with(
                     refusal.drop_batch(batch_size, &agent_state);
                     continue;
                 }
+                let outgoing = refusal.outgoing(tokio::time::Instant::now());
                 // A send still running SHUTDOWN_SEND_BUDGET after cancellation
                 // counts as failed: the batch goes to disk below and the loop
                 // shuts down (HU281). Until then it may finish normally.
@@ -1505,11 +1528,11 @@ async fn run_transport_with(
                     Err(e) => {
                         // Refused: dropped, never buffered (HU285 D3).
                         if let Some((code, reason)) = refusal.classify(&e) {
-                            refusal.refused(tokio::time::Instant::now(), code, reason, batch_size, &agent_state);
+                            refusal.refused(tokio::time::Instant::now(), outgoing, code, reason, batch_size, &agent_state);
                             continue;
                         }
                         // A probe that failed for another reason keeps its wait (AC6).
-                        refusal.failed(tokio::time::Instant::now());
+                        refusal.failed(tokio::time::Instant::now(), outgoing);
                         warn!(error = %e, batch_size = batch_size, "batch send failed, buffering to disk");
                         agent_state.envelopes_failed.fetch_add(
                             batch_size as u64,
@@ -1531,6 +1554,7 @@ async fn run_transport_with(
                 if !refusal.admits(tokio::time::Instant::now()) {
                     continue;
                 }
+                let outgoing = refusal.outgoing(tokio::time::Instant::now());
                 if let Some(ref buffer) = disk_buffer {
                     let reader = Arc::clone(buffer);
                     let peeked = tokio::task::spawn_blocking(move || reader.peek(500))
@@ -1563,9 +1587,9 @@ async fn run_transport_with(
                                 }
                                 // Refused: the records stay on disk, not acknowledged.
                                 Err(error) => match refusal.classify(&error) {
-                                    Some((code, reason)) => refusal.refused(tokio::time::Instant::now(), code, reason, 0, &agent_state),
+                                    Some((code, reason)) => refusal.refused(tokio::time::Instant::now(), outgoing, code, reason, 0, &agent_state),
                                     None => {
-                                        refusal.failed(tokio::time::Instant::now());
+                                        refusal.failed(tokio::time::Instant::now(), outgoing);
                                         warn!(error=%error,"disk replay failed; retaining unacknowledged records");
                                     }
                                 },
@@ -3074,7 +3098,14 @@ mod tests {
         }
         use Next::{Curve, Recheck};
         let mut now = start;
-        refusal.refused(now, "PermissionDenied", REPLACED, 3, &agent_state);
+        refusal.refused(
+            now,
+            refusal.outgoing(now),
+            "PermissionDenied",
+            REPLACED,
+            3,
+            &agent_state,
+        );
         assert!(refusal.is_refused());
         for next in [
             Curve(30),
@@ -3099,17 +3130,32 @@ mod tests {
                     now + recheck
                 }
             };
-            refusal.refused(now, "PermissionDenied", REPLACED, 1, &agent_state);
+            refusal.refused(
+                now,
+                refusal.outgoing(now),
+                "PermissionDenied",
+                REPLACED,
+                1,
+                &agent_state,
+            );
         }
-        // A probe that fails for another reason keeps the wait (AC6).
-        refusal.failed(now);
-        now = probe(&refusal, now, 900);
+        // A due probe that fails for another reason keeps the wait (AC6).
+        let due = refusal.refusal.as_ref().unwrap().next_probe;
+        refusal.failed(due, refusal.outgoing(due));
+        now = probe(&refusal, due, 900);
         refusal.drop_batch(5, &agent_state);
         refusal.accepted(now);
         assert!(!refusal.is_refused() && refusal.admits(now));
         assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 19);
         // A new refusal starts over at 30 s.
-        refusal.refused(now, "Unauthenticated", "token expired", 2, &agent_state);
+        refusal.refused(
+            now,
+            refusal.outgoing(now),
+            "Unauthenticated",
+            "token expired",
+            2,
+            &agent_state,
+        );
         probe(&refusal, now, 30);
         assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 21);
         // An accepted token refresh lets the next batch go as a probe at
@@ -3121,13 +3167,20 @@ mod tests {
             refusal.admits(soon),
             "an accepted refresh must release a probe"
         );
-        refusal.refused(soon, "PermissionDenied", REPLACED, 0, &agent_state);
+        refusal.refused(
+            soon,
+            refusal.outgoing(soon),
+            "PermissionDenied",
+            REPLACED,
+            0,
+            &agent_state,
+        );
         assert!(!refusal.admits(soon + std::time::Duration::from_secs(1)));
         // The probe the refresh released fails for another reason: it
         // waits the same interval, not every batch after it (AC6).
         refusal.credentials.renewed();
         assert!(refusal.admits(soon));
-        refusal.failed(soon);
+        refusal.failed(soon, refusal.outgoing(soon));
         assert!(
             !refusal.admits(soon + std::time::Duration::from_secs(1)),
             "a failed probe released by a refresh must wait like any other"
@@ -3139,6 +3192,109 @@ mod tests {
         let infos = logs.at("INFO");
         assert_eq!(infos.len(), 1, "{infos:?}");
         assert!(infos[0].contains("dropped=19"), "{infos:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_released_probe_that_fails_keeps_the_probe_already_scheduled() {
+        // HU285 review N2: at the ceiling, a refresh accepted a minute before
+        // the next probe releases one; it times out. The scheduled probe
+        // stays where it was, instead of moving a whole wait away.
+        let agent_state = state();
+        let mut refusal = TransportRefusal::new(
+            agent_transport::retry::REFUSAL_CURVE,
+            "agent",
+            Default::default(),
+        );
+        let now = tokio::time::Instant::now();
+        refusal.refused(
+            now,
+            refusal.outgoing(now),
+            "PermissionDenied",
+            REPLACED,
+            1,
+            &agent_state,
+        );
+        // Probes refused until the wait reaches the ceiling (15 min +-20%).
+        while refusal.refusal.as_ref().unwrap().wait < std::time::Duration::from_secs(600) {
+            let due = refusal.refusal.as_ref().unwrap().next_probe;
+            tokio::time::advance(due - tokio::time::Instant::now()).await;
+            let now = tokio::time::Instant::now();
+            refusal.refused(
+                now,
+                refusal.outgoing(now),
+                "PermissionDenied",
+                REPLACED,
+                1,
+                &agent_state,
+            );
+        }
+        let scheduled = refusal.refusal.as_ref().unwrap().next_probe;
+        let minute_before = scheduled - std::time::Duration::from_secs(60);
+        tokio::time::advance(minute_before - tokio::time::Instant::now()).await;
+        refusal.credentials.renewed();
+        let released = tokio::time::Instant::now();
+        assert!(refusal.admits(released));
+        let sent = refusal.outgoing(released);
+        assert!(!sent.due, "a released probe is not the due one");
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        refusal.failed(tokio::time::Instant::now(), sent);
+        assert_eq!(
+            refusal.refusal.as_ref().unwrap().next_probe,
+            scheduled,
+            "the failed released probe moved the scheduled one"
+        );
+        assert!(
+            !refusal.admits(tokio::time::Instant::now()),
+            "the release is spent"
+        );
+        assert!(refusal.admits(scheduled));
+    }
+
+    #[test]
+    fn an_answer_to_the_old_token_does_not_spend_a_newer_release() {
+        // HU285 review N3: the probe left with the old token, and a refresh
+        // was accepted while it was out. Its answer, refused or failed, is
+        // about the old token: the new one still gets a probe at once.
+        let agent_state = state();
+        let mut refusal = TransportRefusal::new(
+            agent_transport::retry::REFUSAL_CURVE,
+            "agent",
+            Default::default(),
+        );
+        let start = tokio::time::Instant::now();
+        refusal.refused(
+            start,
+            refusal.outgoing(start),
+            "PermissionDenied",
+            REPLACED,
+            1,
+            &agent_state,
+        );
+        let due = refusal.refusal.as_ref().unwrap().next_probe;
+        let sent = refusal.outgoing(due);
+        refusal.credentials.renewed();
+        refusal.refused(
+            due,
+            sent,
+            "Unauthenticated",
+            "token expired",
+            1,
+            &agent_state,
+        );
+        assert!(
+            refusal.admits(due),
+            "a refusal of the old token spent the release of the new one"
+        );
+        let sent = refusal.outgoing(due);
+        refusal.credentials.renewed();
+        refusal.failed(due, sent);
+        assert!(
+            refusal.admits(due),
+            "a failure of the old token spent the release of the new one"
+        );
+        // Answered with the current token, the release is spent.
+        refusal.failed(due, refusal.outgoing(due));
+        assert!(!refusal.admits(due));
     }
 
     #[tokio::test]
