@@ -1267,4 +1267,77 @@ mod tests {
         );
         supervisor.shutdown().await;
     }
+
+    /// Each pass takes `takes`; its default interval is 1 s.
+    struct Slow {
+        takes: Duration,
+        passes: Arc<AtomicU64>,
+    }
+    impl Collector for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            let (takes, passes) = (self.takes, self.passes.clone());
+            Box::pin(async move {
+                tokio::time::sleep(takes).await;
+                passes.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_timeout_follows_the_retime() {
+        // HU286 review M1: the pass timeout is twice the current interval. A
+        // 3 s pass times out at 1 s (2 s timeout) and completes at 10 s (20 s).
+        let (tx, _rx) = mpsc::channel(1000);
+        let state = test_state();
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), state.clone());
+        let passes = Arc::new(AtomicU64::new(0));
+        let counted = passes.clone();
+        let mut build = move |_: &str| -> Result<Option<Box<dyn Collector>>, String> {
+            Ok(Some(Box::new(Slow {
+                takes: Duration::from_secs(3),
+                passes: counted.clone(),
+            })))
+        };
+        supervisor
+            .reconcile(vec![want("slow#0", "a", None)], &mut build)
+            .await
+            .expect("start");
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        assert!(
+            state.collector_errors.load(Ordering::Relaxed) > 0,
+            "times out at 1 s"
+        );
+        assert_eq!(passes.load(Ordering::Relaxed), 0);
+        supervisor
+            .reconcile(vec![want("slow#0", "a", Some(10))], &mut build)
+            .await
+            .expect("retime");
+        // Let the pass in flight at the retime end, then count.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let errors = state.collector_errors.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            state.collector_errors.load(Ordering::Relaxed),
+            errors,
+            "no timeout at 10 s"
+        );
+        assert!(
+            passes.load(Ordering::Relaxed) >= 2,
+            "passes complete at 10 s"
+        );
+        supervisor.shutdown().await;
+    }
 }
