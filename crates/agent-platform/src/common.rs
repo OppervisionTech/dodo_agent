@@ -328,13 +328,14 @@ pub(crate) fn publish_new_file(
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Ok(Published::AlreadyExists)
         }
-        Err(error) => {
-            // Filesystem without hard links: write in place, as before
-            // HU287. A concurrent reader can see the file before its bytes.
+        Err(error) if link_unsupported(&error) => {
+            // No hard links here: write in place, as before HU287. A
+            // concurrent reader can see the file before its bytes.
             tracing::warn!(
                 path = %path.display(),
+                errno = error.raw_os_error(),
                 error = %error,
-                "filesystem refused a hard link: writing the state file in place; concurrent first starts may fail to read it"
+                "link(2) refused: writing the state file in place, where a concurrent first start may read it before its contents"
             );
             match write_new_private_file(path, contents, ops.sync_file) {
                 Ok(()) => {
@@ -347,7 +348,29 @@ pub(crate) fn publish_new_file(
                 Err(error) => Err(error),
             }
         }
+        Err(error) => Err(error),
     }
+}
+
+/// link(2) errnos that mean "no hard links on this filesystem" (vfat,
+/// exFAT, many FUSE mounts). Anything else (EACCES from AppArmor or
+/// SELinux, ENOSPC, EDQUOT, EIO) is a real failure: falling back would
+/// hide it and reopen the race.
+#[cfg(unix)]
+fn link_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == libc::EPERM
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOTSUP
+            || code == libc::ENOSYS
+    )
+}
+
+// The Windows variant is a stub (HU287 D12): keep the in-place fallback.
+#[cfg(not(unix))]
+fn link_unsupported(_error: &std::io::Error) -> bool {
+    true
 }
 
 /// Creates `path` (never an existing file or symlink), owner-only from the
