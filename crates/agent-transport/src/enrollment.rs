@@ -302,6 +302,15 @@ pub enum RefreshError {
     /// or a local error building the proof.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
+    /// HTTP 403 with a `Date` too far from the local clock: the ingestor
+    /// rejects the proof's timestamp (±60 s), which says nothing about this
+    /// agent (review N1). The host clock's offset in seconds, positive when
+    /// it is ahead.
+    #[error(
+        "host clock differs from the ingestor by ~{}s; token refresh proofs are rejected until the clock is fixed (NTP)",
+        .0.unsigned_abs()
+    )]
+    ClockSkew(i64),
 }
 
 /// Whether a boot refresh that failed with `error` enrolls again: only a
@@ -575,12 +584,102 @@ mod tests {
         }
     }
 
+    /// Reads one HTTP request: headers, then Content-Length bytes.
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut data = Vec::new();
+        loop {
+            let mut bytes = [0; 4096];
+            let count = socket.read(&mut bytes).await.unwrap();
+            assert!(count > 0, "request cut short");
+            data.extend_from_slice(&bytes[..count]);
+            let text = String::from_utf8_lossy(&data).to_ascii_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length: usize = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                if data.len() >= end + 4 + length {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_refresh_far_from_the_ingestor_clock_is_not_a_refusal() {
+        // HU285 review N1: the ingestor answers a proof timestamp outside
+        // ±60 s with the same 403 as a refusal. With the response's Date more
+        // than 50 s from the host clock, it is the clock: no refusal, so
+        // telemetry is buffered, not discarded, until NTP fixes it. Without a
+        // Date, or with one that does not parse, it stays a refusal.
+        use tokio::io::AsyncWriteExt;
+        let directory = crate::test_network::Directory::new();
+        let certs = directory.0.to_str().unwrap();
+        let (key, _) = generate_csr("agent", None).unwrap();
+        write_private_file(
+            directory.0.join("agent-key.pem").to_str().unwrap(),
+            key.as_bytes(),
+        )
+        .unwrap();
+        let at = |offset: i64| {
+            let now = SystemTime::now();
+            let date = if offset >= 0 {
+                now + Duration::from_secs(offset as u64)
+            } else {
+                now - Duration::from_secs(offset.unsigned_abs())
+            };
+            Some(httpdate::fmt_http_date(date))
+        };
+        for (date, clock) in [
+            (at(120), Some(-120)),
+            (at(-90), Some(90)),
+            (at(30), None),
+            (None, None),
+            (Some("yesterday".to_string()), None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let header = date.clone();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                let body = "agent identity not authorized";
+                let date = header.map_or(String::new(), |date| format!("Date: {date}\r\n"));
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let endpoint = format!("http://{address}/v1/enroll");
+            let token = crate::SharedToken::default();
+            let outcome = refresh_token(&endpoint, "synthetic-key", "agent", certs, &token).await;
+            server.abort();
+            match (clock, &outcome) {
+                (Some(expected), Err(RefreshError::ClockSkew(offset))) => {
+                    assert!((offset - expected).abs() <= 3, "{date:?}: {offset}");
+                    let text = outcome.as_ref().unwrap_err().to_string();
+                    assert!(
+                        text.contains(&format!("~{}s", offset.unsigned_abs())),
+                        "{text}"
+                    );
+                    assert!(text.contains("NTP"), "{text}");
+                }
+                (None, Err(RefreshError::Refused(reason))) => {
+                    assert!(reason.starts_with("agent identity"), "{reason:?}");
+                }
+                _ => panic!("{date:?}: expected clock {clock:?}, got {outcome:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_refusal_reads_at_most_its_first_bytes_of_a_slow_endless_body() {
         // HU285 D8 and review M6(b): a refusal body announced as 10 MB that
         // stalls after 600 bytes. Reading it whole would hold the refresh
         // until the client timeout (30 s); the refusal needs 512 bytes.
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let directory = crate::test_network::Directory::new();
         let certs = directory.0.to_str().unwrap();
         let (key, _) = generate_csr("agent", None).unwrap();
@@ -593,24 +692,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            // The whole request: headers, then Content-Length bytes.
-            let mut data = Vec::new();
-            loop {
-                let mut bytes = [0; 4096];
-                let count = socket.read(&mut bytes).await.unwrap();
-                assert!(count > 0, "request cut short");
-                data.extend_from_slice(&bytes[..count]);
-                let text = String::from_utf8_lossy(&data).to_ascii_lowercase();
-                if let Some(end) = text.find("\r\n\r\n") {
-                    let length: usize = text
-                        .lines()
-                        .find_map(|line| line.strip_prefix("content-length:"))
-                        .map_or(0, |value| value.trim().parse().unwrap());
-                    if data.len() >= end + 4 + length {
-                        break;
-                    }
-                }
-            }
+            read_request(&mut socket).await;
             socket
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10000000\r\n\r\n")
                 .await
@@ -640,6 +722,9 @@ mod tests {
         // HU285 AC11 and D6: the type decides. A failure whose text has
         // "403" (a proxy page, a URL with that port) is not a refusal.
         assert!(enrolls_again(&RefreshError::Refused(String::new())));
+        // The host clock is off (review N1): a boot enrolls again, which
+        // needs no proof, so the agent still starts and buffers until NTP.
+        assert!(enrolls_again(&RefreshError::ClockSkew(-120)));
         for text in [
             "token refresh endpoint returned 403 Forbidden",
             "sending token refresh request: error sending request for url (http://127.0.0.1:403/v1/token/refresh)",

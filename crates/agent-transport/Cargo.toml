@@ -23,6 +23,8 @@ http = "1"
 ring = "0.17"
 base64 = "0.22"
 uuid = { workspace = true }
+# Already in the build through hyper: the Date of a refused refresh (HU285 N1).
+httpdate = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

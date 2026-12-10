@@ -1082,6 +1082,15 @@ async fn refresh_loop<F, Fut>(
                 );
                 wait
             }
+            Err(error @ RefreshError::ClockSkew(_)) => {
+                let wait = failures.next_wait();
+                warn!(
+                    error = %error,
+                    next_attempt_secs = wait.as_secs(),
+                    "agent JWT refresh failed — retrying"
+                );
+                wait
+            }
         };
 
         tokio::select! {
@@ -2638,6 +2647,40 @@ mod tests {
         )
         .await;
         attempts.into_inner().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_rejected_for_the_host_clock_is_one_error_and_no_refusal() {
+        // HU285 review N1: a host clock out of the ingestor's window is not a
+        // refusal. The credentials stay as they were, so an expired token
+        // still buffers to disk; the refresh retries on the failure curve
+        // and logs one ERROR until it is accepted again.
+        use agent_transport::enrollment::RefreshError;
+        let (logs, _guard) = capture_logs();
+        let credentials = agent_transport::CredentialStatus::default();
+        let outcomes = vec![
+            Err(RefreshError::ClockSkew(-120)),
+            Err(RefreshError::ClockSkew(-121)),
+            Err(RefreshError::ClockSkew(-119)),
+            Ok(std::time::Duration::from_secs(60)),
+        ];
+        let attempts = refresh_attempts(outcomes, &credentials).await;
+        assert!(
+            attempts.iter().all(|(_, refused, _)| !refused),
+            "the clock must not mark the credentials as refused"
+        );
+        let gaps: Vec<_> = attempts.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        for (gap, base) in gaps.iter().zip([30u64, 60, 120]) {
+            let base = std::time::Duration::from_secs(base);
+            assert!(
+                *gap >= base.mul_f64(0.8) && *gap <= base.mul_f64(1.2),
+                "{gaps:?}"
+            );
+        }
+        let errors = logs.at("ERROR");
+        assert_eq!(errors.len(), 1, "one ERROR for the clock: {errors:?}");
+        assert!(errors[0].contains("NTP"), "{errors:?}");
+        assert_eq!(logs.at("WARN").len(), 2, "a WARN per attempt after it");
     }
 
     #[tokio::test(start_paused = true)]
