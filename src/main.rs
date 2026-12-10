@@ -208,6 +208,7 @@ async fn main() -> Result<()> {
                             started = ?report.started,
                             stopped = ?report.stopped,
                             kept = ?report.kept,
+                            retimed = ?report.retimed,
                             "config reload applied"
                         ),
                         Err(e) => warn!(
@@ -745,8 +746,8 @@ fn desired_collectors(
         if !cc.enabled {
             continue;
         }
-        // interval_seconds is left out: it is not used (card PDYcGLqz), and a
-        // change to it must not recreate the collector.
+        // interval_seconds stays out of the fingerprint: a change to it
+        // retimes the running instance instead of recreating it (HU286 D3).
         let settings = (&cc.name, &cc.parameters);
         let fingerprint = if cc.name == "process" {
             agent_config::loader::hash_value(&(settings, &config.redaction_patterns))?
@@ -757,7 +758,9 @@ fn desired_collectors(
             agent_core::scheduler::DesiredCollector {
                 key,
                 fingerprint,
-                interval: None,
+                interval: cc
+                    .interval_seconds
+                    .map(|seconds| std::time::Duration::from_secs(u64::from(seconds))),
             },
             cc.clone(),
         ));
