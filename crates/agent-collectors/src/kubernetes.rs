@@ -953,6 +953,50 @@ mod tests {
         assert_eq!(collector.name(), "kubernetes");
     }
 
+    fn mock_collector() -> KubernetesCollector {
+        KubernetesCollector::new(Arc::new(MockPlatform::new()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_go_out_once_a_minute_at_any_interval() {
+        // HU286 AC6, D5: the block follows the clock, not the pass count.
+        for interval in [15, 30] {
+            let collector = mock_collector();
+            let start = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            while start.elapsed() < Duration::from_secs(300) {
+                if collector.resources_due() {
+                    sent.push(start.elapsed().as_secs());
+                }
+                tokio::time::advance(Duration::from_secs(interval)).await;
+            }
+            assert_eq!(sent, [0, 60, 120, 180, 240], "passes of {interval} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_go_out_every_pass_from_a_minute_up() {
+        let collector = mock_collector();
+        for pass in 0..3 {
+            assert!(collector.resources_due(), "pass {pass} of 90 s");
+            tokio::time::advance(Duration::from_secs(90)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_a_hair_before_the_minute_still_counts() {
+        // One second of slack: the check runs after the workload scan, whose
+        // latency varies from pass to pass.
+        let collector = mock_collector();
+        assert!(collector.resources_due());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(!collector.resources_due(), "30 s");
+        tokio::time::advance(Duration::from_millis(29_600)).await;
+        assert!(collector.resources_due(), "59.6 s");
+        tokio::time::advance(Duration::from_secs(58)).await;
+        assert!(!collector.resources_due(), "58 s");
+    }
+
     #[test]
     fn interval_is_15s() {
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new());
