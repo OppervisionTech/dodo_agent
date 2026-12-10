@@ -259,3 +259,13 @@ No experimento, com o código de hoje, 62% das rodadas de 16 threads falharam.
   - Q3: testes com threads (AC1) e com processos (AC2).
   - Regra do repo reforçada para a implementação: sem `unwrap()` nem `expect()` em código de produção.
   - Cards criados à parte, fora desta HU: estado compartilhado do agent (`agent_id`, enrollment, `seen_ports`) e identidade resolvida uma vez por processo.
+- **2026-12-10, implementação:**
+  - RED confirmado antes de cada correção. AC1 e AC2 falharam no código antigo com "persisted host identity is empty" em 5 de 5 execuções, sempre até a 10ª rodada. Os testes do AC3 falharam porque a mensagem não trazia o caminho, o symlink era seguido (o conteúdo do alvo virava a identidade) e o legado inválido era migrado. O AC4 tem o RED medido na SPEC: 18 de 30 rodadas.
+  - GREEN: AC1 (50 rodadas × 16 threads), AC2 (100 rodadas × 2 processos), AC3, AC5 e os testes de 0600 e de não sobrescrever passam. AC4: 20 de 20 rodadas no container `rust:1`, com `/var/lib/aegis` apagado antes de cada uma; no fim, só o `host-id`, com modo 0600.
+  - A função `publish_new_file` recebe caminho e conteúdo, para o card do `agent_id` reaproveitar. Com isso, o WARN do fallback (D3) é genérico e não cita o `DODO_HOST_ID`; o WARN de identidade gerada, logo depois, já cita.
+  - No fallback, um arquivo que a função criou e não conseguiu preencher é removido, para não ficar um `host-id` vazio.
+  - Erros de IO na leitura (permissão, diretório no lugar do arquivo) também passam a trazer o caminho. Bytes fora de UTF-8 continuam como erro de IO, agora com o caminho e o que fazer.
+  - O AC5 não verifica o WARN por teste: o crate não tem um subscriber de teste, e acrescentar um só para isso não compensa.
+  - O teste do legado em `linux/tests.rs` ganhou os casos de conteúdo inválido e de symlink.
+  - Checagens locais no container `rust:1`, como no CI: `cargo fmt --all -- --check`; clippy com `-D warnings` nas 3 features; clippy cruzado para `x86_64-pc-windows-gnu` (também com `--all-targets` no `agent-platform`); e `cargo test --features linux --all`, com 340 testes passando e 0 falhas. O job de cobertura (tarpaulin) não foi rodado localmente.
+  - Mutações de controle: trocar o `hard_link` por `rename` derruba o AC1, o AC2 e o teste de não sobrescrever; tirar o `O_NOFOLLOW` derruba os testes de symlink; tirar a validação derruba os testes de conteúdo inválido. Tirar o fsync do temporário não derruba nenhum teste, porque a durabilidade não é observável em teste.
