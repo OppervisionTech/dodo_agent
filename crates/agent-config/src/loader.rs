@@ -209,15 +209,8 @@ pub fn validate(config: &LocalAgentConfig) -> ConfigResult<()> {
             }
         }
     }
-    // Validate collector intervals. Messages name entries by position, never
-    // by value: they are logged on every rejected reload (HU280 SAC2).
-    for (i, c) in config.collectors.iter().enumerate() {
-        if c.enabled && c.interval_seconds == 0 {
-            return Err(ConfigError::Validation(format!(
-                "collectors[{i}] has interval_seconds=0, must be >= 1"
-            )));
-        }
-    }
+    // Collector intervals: range per collector, errors by position (HU286 D2).
+    crate::intervals::validate_intervals(&config.collectors)?;
 
     // Validate buffer
     if config.buffer.max_size_bytes < 1024 * 1024 {
@@ -306,7 +299,7 @@ mod tests {
         let mut config = LocalAgentConfig::default();
         config.collectors[0].name = "s3cr3t-name".into();
         config.collectors[0].enabled = true;
-        config.collectors[0].interval_seconds = 0;
+        config.collectors[0].interval_seconds = Some(0);
         let message = validate(&config).expect_err("zero interval").to_string();
         assert!(!message.contains("s3cr3t"), "{message}");
         assert!(message.contains("collectors[0]"), "{message}");
@@ -335,7 +328,7 @@ mod tests {
                 c.tls.client_key_path = "relative/key.pem".into();
             }),
             ("zero enabled collector interval", |c| {
-                c.collectors[0].interval_seconds = 0
+                c.collectors[0].interval_seconds = Some(0)
             }),
             ("undersized buffer", |c| c.buffer.max_size_bytes = 1),
             ("zero flush interval", |c| c.buffer.flush_interval_ms = 0),
@@ -399,11 +392,13 @@ mod tests {
     fn config_hash_of_the_staging_config_is_pinned() {
         // Golden value: a change to the hash format shows up here. Keys are
         // sorted, so it holds with and without serde_json's preserve_order.
+        // HU286 D1 changed it on purpose: entries without interval_seconds
+        // no longer serialize a 0.
         let config = parse_yaml(include_str!("../tests/fixtures/staging-agent.yaml"))
             .expect("staging config");
         assert_eq!(
             config_hash(&config).expect("hash"),
-            "90a2163393eb15248a405c4ef47318f2aeb8f18680b0c54d68daa1cef1d6685e"
+            "943a7420543f65a887c8ab7013530a5819a9a96c02accac39ebd5cfbb005870f"
         );
     }
     #[test]
@@ -519,6 +514,94 @@ mod tests {
             hash_value(&LocalAgentConfig::default()).expect("hash"),
             config_hash(&LocalAgentConfig::default()).expect("hash")
         );
+    }
+
+    /// One collector entry at position 1, after a disabled entry whose
+    /// interval is out of every range (disabled entries are not checked).
+    fn one_collector(name: &str, interval: &str) -> String {
+        format!(
+            "collectors:\n  - name: cpu\n    enabled: false\n    interval_seconds: 99999\n  \
+             - name: {name}\n    enabled: true\n{interval}    parameters:\n      dsn: \"s3cr3t-dsn\"\n"
+        )
+    }
+
+    #[test]
+    fn absent_or_null_interval_means_the_collector_default() {
+        // HU286 D1, AC2: an enabled entry without interval_seconds used to
+        // fail validation (absent read as 0). Absent, `~` and empty all mean
+        // "the collector's own default", and the field stays out of the JSON
+        // (and of the hash).
+        for interval in ["", "    interval_seconds: ~\n", "    interval_seconds:\n"] {
+            let config = parse_yaml(&one_collector("cpu", interval)).expect("parse");
+            validate(&config).expect("absent interval is the default");
+            let entry = serde_json::to_value(&config.collectors[1]).expect("json");
+            assert!(
+                entry.get("interval_seconds").is_none(),
+                "{interval:?}: {entry}"
+            );
+        }
+        // The built-in defaults (no config file) follow the code too.
+        let defaults = serde_json::to_value(LocalAgentConfig::default().collectors).expect("json");
+        assert!(
+            !defaults.to_string().contains("interval_seconds"),
+            "{defaults}"
+        );
+    }
+
+    #[test]
+    fn intervals_outside_the_collector_range_are_rejected_by_position() {
+        // HU286 D2, AC3, SAC2, SAC4: each collector has a range; values
+        // outside it are a validation error that names the position and the
+        // range, never the collector name, the value or the parameters.
+        let ranges: &[(&str, u32, u32)] = &[
+            ("cpu", 1, 3600),
+            ("memory", 1, 3600),
+            ("network", 1, 3600),
+            ("disk", 1, 3600),
+            ("self_metrics", 1, 3600),
+            ("logs", 1, 60),
+            ("otel", 1, 1),
+            ("heartbeat", 10, 30),
+            ("process", 10, 3600),
+            ("security", 15, 300),
+            ("kubernetes", 15, 300),
+            ("certs", 3600, 86400),
+            ("inventory", 3600, 86400),
+            ("docker", 10, 3600),
+            ("redis", 10, 3600),
+            ("postgres", 15, 3600),
+            ("mongodb", 15, 3600),
+            ("mysql", 15, 3600),
+            ("nginx", 15, 3600),
+            ("kafka", 30, 3600),
+            ("unknown_collector", 1, 86400),
+        ];
+        let at = |seconds: u32| format!("    interval_seconds: {seconds}\n");
+        for &(name, min, max) in ranges {
+            for ok in [min, max] {
+                let config = parse_yaml(&one_collector(name, &at(ok))).expect("parse");
+                assert!(validate(&config).is_ok(), "{name} {ok} must be accepted");
+            }
+            for bad in [min - 1, max + 1] {
+                let config = parse_yaml(&one_collector(name, &at(bad))).expect("parse");
+                let message = validate(&config)
+                    .expect_err(&format!("{name} {bad} must be rejected"))
+                    .to_string();
+                assert!(message.contains("collectors[1]"), "{name}: {message}");
+                assert!(
+                    message.contains(&format!("[{min}, {max}]")),
+                    "{name}: {message}"
+                );
+                assert!(!message.contains(name), "{name}: {message}");
+                assert!(!message.contains("s3cr3t"), "{name}: {message}");
+                if bad > 1 && !format!("[{min}, {max}]").contains(&bad.to_string()) {
+                    assert!(!message.contains(&bad.to_string()), "{name}: {message}");
+                }
+            }
+        }
+        // The largest u32 (136 years) is out of every range.
+        let config = parse_yaml(&one_collector("cpu", &at(u32::MAX))).expect("parse");
+        assert!(validate(&config).is_err());
     }
 
     #[test]

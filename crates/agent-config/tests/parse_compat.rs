@@ -9,10 +9,16 @@
 use serde_json::Value;
 
 /// Inputs on which the new parser is deliberately allowed to differ.
-const ACCEPTED_DIVERGENCES: &[(&str, &str)] = &[(
-    "int_tag_on_quoted",
-    "`!!int \"5000\"` is accepted as 5000; serde_yaml rejected it",
-)];
+const ACCEPTED_DIVERGENCES: &[(&str, &str)] = &[
+    (
+        "int_tag_on_quoted",
+        "`!!int \"5000\"` is accepted as 5000; serde_yaml rejected it",
+    ),
+    (
+        "interval_null",
+        "an empty interval_seconds is the collector's default (HU286 D1); the u32 field rejected it",
+    ),
+];
 
 fn parse(yaml: &str) -> Result<Value, String> {
     agent_config::loader::parse_yaml(yaml)

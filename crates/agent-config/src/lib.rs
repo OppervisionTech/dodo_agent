@@ -1,3 +1,4 @@
+pub mod intervals;
 pub mod loader;
 pub mod merger;
 pub mod watcher;
@@ -269,126 +270,132 @@ pub struct CollectorLocalConfig {
     pub name: String,
     #[serde(default = "bool_true")]
     pub enabled: bool,
-    #[serde(default)]
-    pub interval_seconds: u32,
+    /// Seconds between collection passes. Absent (or `~`) means the
+    /// collector's own default; the range per collector is in
+    /// [`intervals`] (HU286 D1, D2). Absent stays out of the JSON, and so
+    /// out of the config hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u32>,
     #[serde(default)]
     pub parameters: std::collections::HashMap<String, String>,
 }
 
+/// The collectors run without a config file. Intervals are left to each
+/// collector's own default (HU286 D1).
 fn default_collectors() -> Vec<CollectorLocalConfig> {
     vec![
         CollectorLocalConfig {
             name: "otel".into(),
             enabled: true,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "cpu".into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "memory".into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "disk".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "network".into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "process".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "security".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "certs".into(),
             enabled: true,
-            interval_seconds: 3600,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "logs".into(),
             enabled: true,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "inventory".into(),
             enabled: true,
-            interval_seconds: 3600,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "self_metrics".into(),
             enabled: true,
-            interval_seconds: 30,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "heartbeat".into(),
             enabled: true,
-            interval_seconds: 30,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "docker".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "postgres".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "mongodb".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "redis".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "nginx".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "mysql".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "kafka".into(),
             enabled: true,
-            interval_seconds: 30,
+            interval_seconds: None,
             parameters: Default::default(),
         },
     ]

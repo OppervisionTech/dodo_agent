@@ -21,19 +21,16 @@
     },
     {
       "enabled": false,
-      "interval_seconds": 0,
       "name": "disk",
       "parameters": {}
     },
     {
       "enabled": false,
-      "interval_seconds": 0,
       "name": "network",
       "parameters": {}
     },
     {
       "enabled": false,
-      "interval_seconds": 0,
       "name": "process",
       "parameters": {}
     },
@@ -72,13 +69,11 @@
     },
     {
       "enabled": false,
-      "interval_seconds": 0,
       "name": "otel",
       "parameters": {}
     },
     {
       "enabled": false,
-      "interval_seconds": 0,
       "name": "security",
       "parameters": {}
     }

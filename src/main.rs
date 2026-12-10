@@ -208,6 +208,7 @@ async fn main() -> Result<()> {
                             started = ?report.started,
                             stopped = ?report.stopped,
                             kept = ?report.kept,
+                            retimed = ?report.retimed,
                             "config reload applied"
                         ),
                         Err(e) => warn!(
@@ -745,8 +746,8 @@ fn desired_collectors(
         if !cc.enabled {
             continue;
         }
-        // interval_seconds is left out: it is not used (card PDYcGLqz), and a
-        // change to it must not recreate the collector.
+        // interval_seconds stays out of the fingerprint: a change to it
+        // retimes the running instance instead of recreating it (HU286 D3).
         let settings = (&cc.name, &cc.parameters);
         let fingerprint = if cc.name == "process" {
             agent_config::loader::hash_value(&(settings, &config.redaction_patterns))?
@@ -754,7 +755,13 @@ fn desired_collectors(
             agent_config::loader::hash_value(&settings)?
         };
         desired.push((
-            agent_core::scheduler::DesiredCollector { key, fingerprint },
+            agent_core::scheduler::DesiredCollector {
+                key,
+                fingerprint,
+                interval: cc
+                    .interval_seconds
+                    .map(|seconds| std::time::Duration::from_secs(u64::from(seconds))),
+            },
             cc.clone(),
         ));
     }
@@ -1776,7 +1783,7 @@ mod tests {
             .map(|name| agent_config::CollectorLocalConfig {
                 name: (*name).into(),
                 enabled: true,
-                interval_seconds: 1,
+                interval_seconds: None,
                 parameters: [
                     ("monitored_files", "/fixture/one,/fixture/two"),
                     ("scan_paths", "/fixture/certs"),
@@ -1795,13 +1802,13 @@ mod tests {
         config.collectors.push(agent_config::CollectorLocalConfig {
             name: "ignored".into(),
             enabled: true,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         });
         config.collectors.push(agent_config::CollectorLocalConfig {
             name: "cpu".into(),
             enabled: false,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         });
         let mut registry = agent_core::CollectorRegistry::new();
@@ -1826,7 +1833,7 @@ mod tests {
         agent_config::CollectorLocalConfig {
             name: name.into(),
             enabled,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         }
     }
@@ -1888,12 +1895,117 @@ mod tests {
             .insert("extra".into(), "1".into());
         let changed = keys(&config);
         assert_ne!(changed[0], redacted[0]);
-        // interval_seconds is not used (card PDYcGLqz): changing it must not
-        // recreate the collector (logs would re-read every file).
-        config.collectors[1].interval_seconds = 99;
+        // HU286 D3: the interval is not in the fingerprint (a change must not
+        // recreate the collector: logs would re-read every file); it travels
+        // next to it, and absent means the collector's own default.
+        let intervals =
+            |config: &agent_config::LocalAgentConfig| -> Vec<Option<std::time::Duration>> {
+                desired_collectors(config)
+                    .expect("desired")
+                    .into_iter()
+                    .map(|(d, _)| d.interval)
+                    .collect()
+            };
+        assert_eq!(intervals(&config), [None, None, None]);
+        config.collectors[1].interval_seconds = Some(99);
         let interval = keys(&config);
         assert_eq!(interval[1], changed[1]);
         assert_eq!(changed[1], redacted[1]);
+        assert_eq!(
+            intervals(&config),
+            [None, Some(std::time::Duration::from_secs(99)), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_retimes_a_collector_whose_interval_changed() {
+        // HU286 AC4: only the interval changes, so the instance is kept and
+        // retimed; the other collector is kept as it was.
+        let agent_state = state();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+        let config = agent_config::LocalAgentConfig {
+            collectors: vec![entry("cpu", true), entry("memory", true)],
+            ..Default::default()
+        };
+        let mut runtime = CollectorRuntime::start(
+            &effective(&config),
+            context(&agent_state),
+            tx,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("start");
+        let mut next = config.clone();
+        next.collectors[0].interval_seconds = Some(15);
+        let report = runtime.apply(&effective(&next)).await.expect("apply");
+        assert_eq!(report.retimed, strings(&["cpu#0"]), "{report:?}");
+        assert_eq!(report.kept, strings(&["memory#0"]), "{report:?}");
+        assert!(
+            report.started.is_empty() && report.stopped.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(
+            *agent_state.config_hash.read().unwrap(),
+            effective(&next).hash
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn every_collector_default_is_inside_its_range() {
+        // HU286 AC2, D2: an entry without interval_seconds runs at the
+        // collector's own default, which must pass the same range check.
+        let agent_state = state();
+        let ctx = context(&agent_state);
+        let redaction = Arc::new(agent_core::RedactionEngine::new(&[]).unwrap());
+        let names = [
+            "cpu",
+            "memory",
+            "disk",
+            "network",
+            "process",
+            "security",
+            "certs",
+            "logs",
+            "otel",
+            "kubernetes",
+            "inventory",
+            "self_metrics",
+            "heartbeat",
+            "docker",
+            "postgres",
+            "mongodb",
+            "nginx",
+            "mysql",
+            "kafka",
+            "redis",
+        ];
+        // Integrations a variant leaves out (lite has no database clients,
+        // HU286 review M3); every other name must build.
+        let left_out = |name: &str| match name {
+            "otel" => !cfg!(feature = "otel"),
+            "docker" => !cfg!(feature = "docker"),
+            "postgres" => !cfg!(feature = "postgres"),
+            "mongodb" => !cfg!(feature = "mongodb"),
+            "mysql" => !cfg!(feature = "mysql-collector"),
+            "redis" => !cfg!(feature = "redis-collector"),
+            "nginx" => !cfg!(feature = "nginx"),
+            "kafka" => !cfg!(feature = "kafka-collector"),
+            _ => false,
+        };
+        for name in names.into_iter().filter(|name| !left_out(name)) {
+            let collector = build_collector(&entry(name, true), &ctx, &redaction)
+                .unwrap_or_else(|| panic!("{name} is not built"));
+            let seconds = u32::try_from(collector.interval().as_secs()).expect("seconds");
+            let range = agent_config::intervals::interval_range(name);
+            assert!(
+                range.contains(seconds),
+                "{name}: {seconds} s outside {range:?}"
+            );
+            // Dropping the otel collector closes its listeners.
+            drop(collector);
+        }
     }
 
     #[tokio::test]

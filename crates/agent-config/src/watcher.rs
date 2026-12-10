@@ -328,13 +328,18 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
+            // The clock alone is not unique: tests start in parallel, and on
+            // a 24 MHz counter (arm64) two of them can read the same tick and
+            // share a file.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "dodo-watcher-{}-{}",
+                "dodo-watcher-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("clock")
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).expect("temp dir");
             Self(dir.join("agent.yaml"))
@@ -365,7 +370,7 @@ mod tests {
         crate::CollectorLocalConfig {
             name: name.into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         }
     }
@@ -493,6 +498,27 @@ mod tests {
     }
 
     #[test]
+    fn an_interval_change_applies_except_on_security() {
+        // HU286 D3, D8: an interval change is a runtime change for every
+        // collector but security, which keeps needing a restart (HU280 D10).
+        let current = base();
+        let mut candidate = current.clone();
+        candidate.collectors[0].interval_seconds = Some(30);
+        candidate.collectors[1].interval_seconds = Some(5);
+        let change = classify(&current, &candidate).expect("classify");
+        assert_eq!(change.applied, ["collectors"]);
+        assert!(change.needs_restart.is_empty());
+        assert_eq!(change.effective.collectors, candidate.collectors);
+
+        let mut candidate = current.clone();
+        candidate.collectors[2].interval_seconds = Some(60);
+        let change = classify(&current, &candidate).expect("classify");
+        assert_eq!(change.needs_restart, ["collectors.security#0"]);
+        assert!(change.applied.is_empty());
+        assert_eq!(change.effective.collectors, current.collectors);
+    }
+
+    #[test]
     fn safe_collector_changes_still_apply_next_to_restart_only_ones() {
         let current = base();
         // Stop reading (disable logs) and a non-path parameter apply at runtime.
@@ -606,9 +632,13 @@ mod tests {
         let valid = watcher.effective().hash.clone();
         let mut invalid = config.clone();
         invalid.buffer.max_size_bytes = 1;
+        // HU286 SAC3: an interval outside its collector's range, too.
+        let mut out_of_range = config.clone();
+        out_of_range.collectors[1].interval_seconds = Some(86_400);
         for bad in [
             "collectors: {broken: true}".to_string(),
             serde_saphyr::to_string(&invalid).expect("yaml"),
+            serde_saphyr::to_string(&out_of_range).expect("yaml"),
             String::new(),
             "# nothing\n".to_string(),
         ] {

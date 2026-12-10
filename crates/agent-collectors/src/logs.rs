@@ -4,7 +4,8 @@
 //! log format (JSON, logfmt, syslog, plaintext). Extracts trace_id and
 //! span_id when present. Enforces rate limits and truncation.
 //!
-//! Interval: 1 second (streaming approximation via polling).
+//! Interval: 1 second by default (streaming approximation via polling). The
+//! line limit is per second of elapsed time, so it holds at any interval.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +106,56 @@ const MAX_LINE_LENGTH: usize = 16 * 1024;
 /// Default maximum lines per second (rate limit).
 const DEFAULT_MAX_LINES_PER_SEC: usize = 10_000;
 
+/// Least time a pass is budgeted for: the first pass of an instance, and
+/// passes closer than a second, get one second of lines (HU286 D4).
+const MIN_BUDGET_WINDOW: Duration = Duration::from_secs(1);
+
+/// Most time a pass is budgeted for: twice the longest logs interval, so a
+/// skipped pass is covered but a stall does not let minutes of lines through.
+const MAX_BUDGET_WINDOW: Duration = Duration::from_secs(120);
+
+/// Most lines one pass may emit, whatever the rate and the time since the
+/// previous pass (HU286 review I3). A pass holds its envelopes in memory
+/// (~254 bytes each, so ~25 MB) and builds them in ~0.2 s, inside the 2 s
+/// timeout of a 1 s interval; it is 10 s at the default 10,000 lines/s.
+const MAX_LINES_PER_PASS: usize = 100_000;
+
+/// Which limit sets a pass's budget, named in the rate limit WARN (HU286 D4,
+/// review round 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// `max_lines_per_sec` over the time since the previous pass.
+    PerSec,
+    /// [`MAX_LINES_PER_PASS`]: past 100,000 / `max_lines_per_sec` seconds, it
+    /// drops lines below `max_lines_per_sec`.
+    PerPass,
+}
+
+impl Cap {
+    fn as_str(self) -> &'static str {
+        match self {
+            Cap::PerSec => "per_sec",
+            Cap::PerPass => "per_pass",
+        }
+    }
+}
+
+/// Lines a pass may emit, and the limit that sets them: `per_sec` for each
+/// second of `elapsed`, kept between [`MIN_BUDGET_WINDOW`] and
+/// [`MAX_BUDGET_WINDOW`], and never more than [`MAX_LINES_PER_PASS`].
+fn line_budget(per_sec: usize, elapsed: Option<Duration>) -> (usize, Cap) {
+    let window = elapsed
+        .unwrap_or(MIN_BUDGET_WINDOW)
+        .clamp(MIN_BUDGET_WINDOW, MAX_BUDGET_WINDOW);
+    let lines = (per_sec as u128).saturating_mul(window.as_millis()) / 1_000;
+    let lines = usize::try_from(lines).unwrap_or(usize::MAX);
+    if lines > MAX_LINES_PER_PASS {
+        (MAX_LINES_PER_PASS, Cap::PerPass)
+    } else {
+        (lines, Cap::PerSec)
+    }
+}
+
 /// Tracked state per log file.
 struct FileState {
     /// Current byte offset in the file.
@@ -129,8 +180,11 @@ pub struct LogsCollector {
     log_path_patterns: Vec<String>,
     /// Per-file offset state for tailing.
     file_states: Mutex<HashMap<String, FileState>>,
-    /// Maximum lines per collection interval.
+    /// Maximum lines per second; a pass may emit this for each second since
+    /// the previous pass (see [`line_budget`]).
     max_lines_per_sec: usize,
+    /// When the previous pass started (tokio clock, so tests can drive it).
+    last_pass: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl LogsCollector {
@@ -148,6 +202,7 @@ impl LogsCollector {
             log_path_patterns: log_paths,
             file_states: Mutex::new(HashMap::new()),
             max_lines_per_sec: max_lines_per_sec.unwrap_or(DEFAULT_MAX_LINES_PER_SEC),
+            last_pass: Mutex::new(None),
         }
     }
 
@@ -357,6 +412,13 @@ impl Collector for LogsCollector {
             let mut envelopes = Vec::new();
             let mut total_lines: usize = 0;
             let mut states = self.file_states.lock().await;
+            let (budget, cap) = {
+                let now = tokio::time::Instant::now();
+                let mut last = self.last_pass.lock().await;
+                let elapsed = last.map(|at| now.saturating_duration_since(at));
+                *last = Some(now);
+                line_budget(self.max_lines_per_sec, elapsed)
+            };
 
             // Re-expand glob patterns each cycle to pick up new log files
             let resolved_paths = expand_paths(&self.log_path_patterns);
@@ -400,9 +462,11 @@ impl Collector for LogsCollector {
                 let lines: Vec<&str> = new_content.lines().collect();
 
                 for line in lines {
-                    if total_lines >= self.max_lines_per_sec {
+                    if total_lines >= budget {
                         tracing::warn!(
                             limit = self.max_lines_per_sec,
+                            budget,
+                            cap = cap.as_str(),
                             "log rate limit reached, dropping remaining lines"
                         );
                         break;
@@ -603,6 +667,207 @@ mod tests {
         );
         assert_eq!(log.fields.get("pod").map(String::as_str), Some("api-1"));
         assert_eq!(log.fields.get("container").map(String::as_str), Some("api"));
+    }
+
+    #[test]
+    fn a_huge_rate_does_not_overflow_the_budget() {
+        let window = Some(Duration::from_secs(600));
+        assert_eq!(
+            line_budget(usize::MAX, window),
+            (MAX_LINES_PER_PASS, Cap::PerPass)
+        );
+        assert_eq!(
+            line_budget(3, Some(Duration::from_millis(1_500))),
+            (4, Cap::PerSec)
+        );
+    }
+
+    /// A collector tailing one empty file in its own temp dir.
+    #[cfg(target_os = "linux")]
+    fn tail_collector(name: &str, rate: usize) -> (std::path::PathBuf, LogsCollector) {
+        let dir = std::env::temp_dir().join(format!("aegis-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.log");
+        std::fs::write(&file, "").unwrap();
+        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let collector = LogsCollector::new(platform, vec![file.display().to_string()], Some(rate));
+        (dir, collector)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_lines(dir: &std::path::Path, count: usize) {
+        use std::io::Write;
+        let lines: String = (0..count).map(|i| format!("line {i}\n")).collect();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("app.log"))
+            .unwrap();
+        file.write_all(lines.as_bytes()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_line_budget_follows_the_time_since_the_last_pass() {
+        // HU286 AC5, D4: max_lines_per_sec is per second of elapsed time, not
+        // per pass. The first pass of an instance gets one second.
+        let (dir, collector) = tail_collector("budget", 500);
+        append_lines(&dir, 3_000);
+        let first = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        append_lines(&dir, 3_000);
+        let five = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        append_lines(&dir, 600);
+        let one = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        append_lines(&dir, 600);
+        let early = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(first, 500, "first pass: one second");
+        assert_eq!(five, 2_500, "5 s since the last pass");
+        assert_eq!(one, 500, "1 s passes keep the old limit");
+        assert_eq!(early, 500, "never less than one second");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_line_budget_stops_at_120_seconds() {
+        // HU286 D4: a stalled pass does not open the gate for minutes of lines.
+        let (dir, collector) = tail_collector("budget-cap", 10);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        append_lines(&dir, 3_000);
+        let late = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(late, 1_200, "at most 120 s of budget");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_is_for_the_pass_across_all_files() {
+        // HU286 review M6: 3,000 and 10 new lines in two files under a 500
+        // limit make 500 lines in the pass, not 500 per file.
+        let dir = std::env::temp_dir().join(format!("aegis-budget-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("a.log"), dir.join("b.log")];
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let paths = files.iter().map(|f| f.display().to_string()).collect();
+        let collector = LogsCollector::new(platform, paths, Some(500));
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for (file, count) in files.iter().zip([3_000, 10]) {
+            let lines: String = (0..count).map(|i| format!("line {i}\n")).collect();
+            std::fs::write(file, lines).unwrap();
+        }
+        let got = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, 500);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_never_takes_more_than_the_absolute_line_cap() {
+        // HU286 review I3: after a 300 s stall at the default 10,000 lines/s,
+        // the 120 s window alone would let 1.2 million lines into one pass
+        // (over 300 MB of envelopes). A pass stops at 100,000 lines.
+        let (dir, collector) = tail_collector("budget-absolute", 10_000);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        append_lines(&dir, 150_000);
+        let late = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(late, 100_000);
+    }
+
+    /// Records the `cap` field of every "log rate limit reached" WARN.
+    #[derive(Clone, Default)]
+    struct Cuts(Arc<std::sync::Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Cuts {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            #[derive(Default)]
+            struct Fields {
+                message: String,
+                cap: String,
+            }
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "cap" {
+                        self.cap = value.to_owned();
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.message = format!("{value:?}");
+                    }
+                }
+            }
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            if fields.message.starts_with("log rate limit reached") {
+                self.0.lock().expect("cuts").push(fields.cap);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_warn_says_which_limit_cut_the_pass() {
+        // HU286 review round 2: the WARN tells the per-second limit from the
+        // per-pass cap, which drops lines below max_lines_per_sec once the
+        // interval passes 100,000 / max_lines_per_sec seconds.
+        // tracing caches a callsite's interest for all threads. With a single
+        // dispatcher registered, a test on another thread that reaches the
+        // WARN first caches it from its own empty default, and the WARN never
+        // gets here; with two registered, every one of them is asked.
+        let _second = tracing::Dispatch::new(Cuts::default());
+        let cuts = Cuts::default();
+        let _guard = tracing::subscriber::set_default(cuts.clone());
+        let (dir, collector) = tail_collector("cut-per-sec", 500);
+        append_lines(&dir, 3_000);
+        collector.collect().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (dir, collector) = tail_collector("cut-per-pass", 10_000);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        append_lines(&dir, 150_000);
+        collector.collect().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(*cuts.0.lock().unwrap(), ["per_sec", "per_pass"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn steady_lines_below_the_rate_are_never_dropped() {
+        // HU286 SAC5: 400 lines/s under a 500 limit, at 1, 5 and 60 s passes.
+        for interval in [1_usize, 5, 60] {
+            let (dir, collector) = tail_collector(&format!("steady-{interval}"), 500);
+            collector.collect().await.unwrap();
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                tokio::time::advance(Duration::from_secs(interval as u64)).await;
+                append_lines(&dir, 400 * interval);
+                got.push(collector.collect().await.unwrap().len());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(got, [400 * interval; 3], "passes of {interval} s");
+        }
     }
 
     #[test]

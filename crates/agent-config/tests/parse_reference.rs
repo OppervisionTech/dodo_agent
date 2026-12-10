@@ -86,3 +86,75 @@ fn invalid_yaml_is_a_parse_error() {
         "{result:?}"
     );
 }
+
+/// The `collectors:` section of every YAML heredoc (`cat > ... <<YAML` up to
+/// the `YAML` line) in a shell installer of this repo, as written there.
+fn installer_collectors(script: &str) -> Vec<String> {
+    let path = manifest_dir().join("../..").join(script);
+    let text = std::fs::read_to_string(&path).expect("read installer");
+    let mut blocks = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let opens = line
+            .split_once("<<")
+            .is_some_and(|(_, tag)| tag.trim().trim_matches('\'') == "YAML");
+        if !opens {
+            continue;
+        }
+        let body: Vec<&str> = lines.by_ref().take_while(|l| l.trim() != "YAML").collect();
+        let start = body
+            .iter()
+            .position(|l| *l == "collectors:")
+            .unwrap_or_else(|| panic!("{script}: a YAML heredoc without collectors"));
+        blocks.push(body[start..].join("\n"));
+    }
+    blocks
+}
+
+/// HU286 D2: every interval the repo configs, the installers, the Helm chart
+/// and the staging ConfigMap declare is inside its collector's range, so
+/// honoring the intervals never stops one of them from starting. The
+/// installers are read from the scripts themselves (review M5); the Helm
+/// chart and the staging ConfigMap live in other repos, so their copies in
+/// the fixtures stand in for them.
+#[test]
+fn known_configs_declare_intervals_inside_the_ranges() {
+    let mut configs: Vec<(String, String)> = [
+        manifest_dir().join("../../config/agent.yaml"),
+        manifest_dir().join("../../config/agent-dev.yaml"),
+        manifest_dir().join("tests/fixtures/staging-agent.yaml"),
+        manifest_dir().join("tests/fixtures/helm-default.yaml"),
+        manifest_dir().join("tests/fixtures/helm-logs.yaml"),
+    ]
+    .into_iter()
+    .map(|file| {
+        let contents = std::fs::read_to_string(&file).expect("read yaml");
+        (file.display().to_string(), contents)
+    })
+    .collect();
+    for (script, heredocs) in [("get.sh", 2), ("scripts/install.sh", 1)] {
+        let blocks = installer_collectors(script);
+        assert_eq!(blocks.len(), heredocs, "{script}: agent.yaml heredocs");
+        for (i, block) in blocks.into_iter().enumerate() {
+            configs.push((format!("{script} heredoc {i}"), block));
+        }
+    }
+    for (name, contents) in configs {
+        let parsed = agent_config::loader::parse_yaml(&contents).expect("parse yaml");
+        // Only the collectors: other sections of some fixtures (plaintext
+        // upstream in the Helm examples) are not valid on their own.
+        let mut all_enabled = parsed.collectors.clone();
+        for entry in &mut all_enabled {
+            entry.enabled = true;
+        }
+        for collectors in [parsed.collectors, all_enabled] {
+            let config = agent_config::LocalAgentConfig {
+                collectors,
+                ..Default::default()
+            };
+            if let Err(e) = agent_config::loader::validate(&config) {
+                panic!("{name}: {e}");
+            }
+        }
+    }
+}
