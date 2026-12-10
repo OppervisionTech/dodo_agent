@@ -605,6 +605,84 @@ mod tests {
         assert_eq!(log.fields.get("container").map(String::as_str), Some("api"));
     }
 
+    /// A collector tailing one empty file in its own temp dir.
+    #[cfg(target_os = "linux")]
+    fn tail_collector(name: &str, rate: usize) -> (std::path::PathBuf, LogsCollector) {
+        let dir = std::env::temp_dir().join(format!("aegis-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.log");
+        std::fs::write(&file, "").unwrap();
+        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let collector = LogsCollector::new(platform, vec![file.display().to_string()], Some(rate));
+        (dir, collector)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_lines(dir: &std::path::Path, count: usize) {
+        use std::io::Write;
+        let lines: String = (0..count).map(|i| format!("line {i}\n")).collect();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("app.log"))
+            .unwrap();
+        file.write_all(lines.as_bytes()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_line_budget_follows_the_time_since_the_last_pass() {
+        // HU286 AC5, D4: max_lines_per_sec is per second of elapsed time, not
+        // per pass. The first pass of an instance gets one second.
+        let (dir, collector) = tail_collector("budget", 500);
+        append_lines(&dir, 3_000);
+        let first = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        append_lines(&dir, 3_000);
+        let five = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        append_lines(&dir, 600);
+        let one = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        append_lines(&dir, 600);
+        let early = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(first, 500, "first pass: one second");
+        assert_eq!(five, 2_500, "5 s since the last pass");
+        assert_eq!(one, 500, "1 s passes keep the old limit");
+        assert_eq!(early, 500, "never less than one second");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_line_budget_stops_at_120_seconds() {
+        // HU286 D4: a stalled pass does not open the gate for minutes of lines.
+        let (dir, collector) = tail_collector("budget-cap", 10);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        append_lines(&dir, 3_000);
+        let late = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(late, 1_200, "at most 120 s of budget");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn steady_lines_below_the_rate_are_never_dropped() {
+        // HU286 SAC5: 400 lines/s under a 500 limit, at 1, 5 and 60 s passes.
+        for interval in [1_usize, 5, 60] {
+            let (dir, collector) = tail_collector(&format!("steady-{interval}"), 500);
+            collector.collect().await.unwrap();
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                tokio::time::advance(Duration::from_secs(interval as u64)).await;
+                append_lines(&dir, 400 * interval);
+                got.push(collector.collect().await.unwrap().len());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(got, [400 * interval; 3], "passes of {interval} s");
+        }
+    }
+
     #[test]
     fn service_prefix_sets_source() {
         assert_eq!(
