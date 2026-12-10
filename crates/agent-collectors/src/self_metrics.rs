@@ -154,6 +154,7 @@ impl Collector for SelfMetricsCollector {
             // ------------------------------------------------------------------
             let sent = self.state.envelopes_sent.load(Ordering::Relaxed);
             let failed = self.state.envelopes_failed.load(Ordering::Relaxed);
+            let refused = self.state.envelopes_refused.load(Ordering::Relaxed);
             let collector_errors = self.state.collector_errors.load(Ordering::Relaxed);
             let redactions = self.state.redactions_total.load(Ordering::Relaxed);
             let buffer_used = self.state.buffer_used_bytes.load(Ordering::Relaxed);
@@ -167,6 +168,13 @@ impl Collector for SelfMetricsCollector {
             envelopes.push(metric_envelope(
                 "agent.envelopes.failed_total",
                 failed as f64,
+                &[],
+                "counter",
+            ));
+            // Dropped because the upstream refused this agent (HU285 D3).
+            envelopes.push(metric_envelope(
+                "agent.envelopes.refused_total",
+                refused as f64,
                 &[],
                 "counter",
             ));
