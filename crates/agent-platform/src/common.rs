@@ -313,7 +313,7 @@ pub(crate) fn publish_new_file(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    write_new_private_file(&temporary, contents, ops.sync_file)?;
+    write_new_private_file(&temporary, contents, ops.sync_file, Unsynced::Remove)?;
     let linked = (ops.link)(&temporary, path);
     // The published name keeps the data; the temporary name is not needed
     // either way. Left behind only if this process dies right here.
@@ -337,7 +337,7 @@ pub(crate) fn publish_new_file(
                 error = %error,
                 "link(2) refused: writing the state file in place, where a concurrent first start may read it before its contents"
             );
-            match write_new_private_file(path, contents, ops.sync_file) {
+            match write_new_private_file(path, contents, ops.sync_file, Unsynced::Keep) {
                 Ok(()) => {
                     (ops.sync_dir)(directory)?;
                     Ok(Published::Created)
@@ -373,13 +373,24 @@ fn link_unsupported(_error: &std::io::Error) -> bool {
     true
 }
 
+/// What to do with a file whose bytes were written but whose fsync failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsynced {
+    /// A temporary nobody else has seen.
+    Remove,
+    /// A published file: another process may already have read and used it.
+    Keep,
+}
+
 /// Creates `path` (never an existing file or symlink), owner-only from the
 /// first moment, writes and syncs it. A file this call created but could
-/// not fill is removed so it is never mistaken for a corrupt identity.
+/// not fill is removed so it is never mistaken for a corrupt identity; a
+/// filled one whose fsync failed is handled as `unsynced` says.
 fn write_new_private_file(
     path: &std::path::Path,
     contents: &[u8],
     sync: fn(&std::path::Path, &std::fs::File) -> std::io::Result<()>,
+    unsynced: Unsynced,
 ) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -390,12 +401,17 @@ fn write_new_private_file(
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    let written = file.write_all(contents).and_then(|()| sync(path, &file));
+    if let Err(error) = file.write_all(contents) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    let synced = sync(path, &file);
     drop(file);
-    if written.is_err() {
+    if synced.is_err() && unsynced == Unsynced::Remove {
         let _ = std::fs::remove_file(path);
     }
-    written
+    synced
 }
 
 #[cfg(unix)]
@@ -1039,7 +1055,8 @@ mod tests {
             }
             let path = directory.join("host-id");
             std::os::unix::fs::symlink(&target, &path).unwrap();
-            let error = write_new_private_file(&path, b"new-id", sync_file).unwrap_err();
+            let error =
+                write_new_private_file(&path, b"new-id", sync_file, Unsynced::Remove).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
             if dangling {
                 assert!(!target.exists());
