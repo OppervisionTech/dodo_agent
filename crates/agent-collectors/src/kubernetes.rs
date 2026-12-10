@@ -183,6 +183,12 @@ impl KubernetesCollector {
         self.in_kubernetes
     }
 
+    /// Whether this pass sends the pod/node resources and the cluster state.
+    fn resources_due(&self) -> bool {
+        let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
+        tick % RESOURCES_EVERY == 0
+    }
+
     async fn scan_workloads(&self, api: &K8sApi) -> Vec<Envelope> {
         let mut current = Vec::new();
         for (kind, path) in WORKLOAD_KINDS {
@@ -359,8 +365,7 @@ impl Collector for KubernetesCollector {
             };
             envelopes.extend(self.scan_workloads(api).await);
 
-            let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
-            if tick % RESOURCES_EVERY == 0 {
+            if self.resources_due() {
                 envelopes.extend(self.scan_state(api).await);
                 if let Some(node) = self.node_name.as_deref() {
                     envelopes.extend(self.scan_resources(api, node).await);
