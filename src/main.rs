@@ -3383,8 +3383,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_pauses_the_replay_and_keeps_the_disk_until_a_probe_is_accepted() {
-        // HU285 AC4.
+    async fn a_refusal_pauses_the_replay_which_probes_on_its_own_without_live_batches() {
+        // HU285 AC4 and review M1: the refusal starts in the replay and no
+        // live batch comes. The replay waits for the probe time, does not
+        // drop the record, and is itself the probe that ends the refusal.
         let directory = test_network::Directory::new();
         let config = buffer(&directory);
         DiskBuffer::new(&config)
@@ -3404,7 +3406,12 @@ mod tests {
             accept(call)
         })
         .await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        // The first probe comes about 5.5 s after the refusal (6 s with this
+        // agent's jitter), after the replay tick at 5 s.
+        let slow = curve(6000, 12000);
+        let first_probe = agent_transport::retry::Backoff::new(slow, "agent").next_wait();
+        assert!(first_probe > std::time::Duration::from_millis(5300));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Envelope>>(10);
         let cancel = CancellationToken::new();
         let agent_state = state();
         let task = tokio::spawn({
@@ -3418,54 +3425,35 @@ mod tests {
                     config,
                     cancel,
                     agent_state,
-                    curve(1000, 2000),
+                    slow,
                 )
                 .await
             }
         });
-        // The replay at startup is refused; then, past the next replay tick
-        // (5 s), live batches keep coming and are refused.
         assert!(
             eventually(|| ingestor.replays.load(Ordering::SeqCst) == 1).await,
             "no replay at startup"
         );
-        let refused_at = std::time::Instant::now();
-        while refused_at.elapsed() < std::time::Duration::from_millis(5600) {
-            tx.send(vec![envelope()]).await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        tokio::time::sleep(std::time::Duration::from_millis(5200)).await;
         assert_eq!(
             ingestor.replays.load(Ordering::SeqCst),
             1,
-            "the replay ran again during the refusal"
+            "the replay ran again before the probe time"
         );
-        assert_eq!(
-            agent_state.envelopes_failed.load(Ordering::Relaxed),
-            0,
-            "a refused batch went to disk"
-        );
-        assert!(agent_state.envelopes_refused.load(Ordering::Relaxed) > 0);
-
         accepting.store(true, Ordering::SeqCst);
-        let mut recovered = false;
-        for _ in 0..100 {
-            tx.send(vec![envelope()]).await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if delivered.load(Ordering::SeqCst) == 1 {
-                recovered = true;
-                break;
-            }
-        }
-        assert!(
-            recovered,
-            "the record on disk was not delivered after the refusal"
-        );
+        let recovered = eventually(|| delivered.load(Ordering::SeqCst) == 1).await;
         drop(tx);
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap();
+        assert!(
+            recovered,
+            "the replay never probed: the refusal did not end"
+        );
+        assert_eq!(ingestor.live_calls().len(), 0);
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 0);
         assert!(DiskBuffer::new(&config)
             .unwrap()
             .peek(10)
