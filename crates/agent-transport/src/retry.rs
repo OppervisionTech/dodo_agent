@@ -53,30 +53,63 @@ pub const REFUSAL_CURVE: BackoffCurve = BackoffCurve {
 };
 
 /// After a token refresh failure that is not a refusal (network, 401, 429,
-/// 5xx): 30 s, doubling up to 2 min (HU285 D6).
+/// 5xx): 30 s, doubling up to 2 min, so a JWT due at 45 min still gets about
+/// six tries before it expires at 55 min (HU285 D6).
 pub const FAILURE_CURVE: BackoffCurve = BackoffCurve {
     initial: std::time::Duration::from_secs(30),
     max: std::time::Duration::from_secs(2 * 60),
 };
 
 /// A growing wait between attempts the upstream keeps refusing or failing.
+/// Each wait gets +-20% jitter derived from a seed (the agent id), so a fleet
+/// spreads out and tests stay deterministic, without a new crate (HU285 D11).
 #[derive(Debug, Clone)]
 pub struct Backoff {
     curve: BackoffCurve,
+    seed: String,
+    step: u32,
 }
 
 impl Backoff {
-    pub fn new(curve: BackoffCurve, _seed: &str) -> Self {
-        Self { curve }
+    pub fn new(curve: BackoffCurve, seed: &str) -> Self {
+        Self {
+            curve,
+            seed: seed.to_string(),
+            step: 0,
+        }
     }
 
-    /// The wait before the next attempt.
+    /// The wait before the next attempt. Each call doubles the base wait, up
+    /// to the ceiling.
     pub fn next_wait(&mut self) -> std::time::Duration {
-        self.curve.initial
+        let base = self
+            .curve
+            .initial
+            .saturating_mul(2u32.saturating_pow(self.step))
+            .min(self.curve.max);
+        let factor = self.jitter();
+        self.step = self.step.saturating_add(1);
+        std::time::Duration::try_from_secs_f64(base.as_secs_f64() * factor).unwrap_or(base)
     }
 
     /// Back to the initial wait, after a success.
-    pub fn reset(&mut self) {}
+    pub fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    /// A factor in [0.8, 1.2] from the seed and the step.
+    fn jitter(&self) -> f64 {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(self.seed.as_bytes())
+            .chain_update(self.step.to_be_bytes())
+            .finalize();
+        let word = digest
+            .iter()
+            .take(8)
+            .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+        0.8 + 0.4 * (word % 10_001) as f64 / 10_000.0
+    }
 }
 
 /// Retry configuration.
