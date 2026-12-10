@@ -2963,11 +2963,40 @@ mod tests {
             assert!(refusal.admits(late), "no probe by {base:?} +20%");
             late
         };
+        // A probe refused after waiting 60 s or more is checked again 65 s
+        // later, before the wait doubles: the ingestor may have answered
+        // from a stale cache entry (review I2).
+        enum Next {
+            Curve(u64),
+            Recheck,
+        }
+        use Next::{Curve, Recheck};
         let mut now = start;
         refusal.refused(now, "PermissionDenied", REPLACED, 3, &agent_state);
         assert!(refusal.is_refused());
-        for base in [30, 60, 120, 240, 480, 900, 900] {
-            now = probe(&refusal, now, base);
+        for next in [
+            Curve(30),
+            Curve(60),
+            Recheck,
+            Curve(120),
+            Recheck,
+            Curve(240),
+            Recheck,
+            Curve(480),
+            Recheck,
+            Curve(900),
+            Recheck,
+        ] {
+            now = match next {
+                Curve(base) => probe(&refusal, now, base),
+                Recheck => {
+                    let recheck = std::time::Duration::from_secs(65);
+                    let early = now + recheck - std::time::Duration::from_millis(1);
+                    assert!(!refusal.admits(early), "recheck before 65 s");
+                    assert!(refusal.admits(now + recheck), "no recheck at 65 s");
+                    now + recheck
+                }
+            };
             refusal.refused(now, "PermissionDenied", REPLACED, 1, &agent_state);
         }
         // A probe that fails for another reason keeps the wait (AC6).
@@ -2976,11 +3005,11 @@ mod tests {
         refusal.drop_batch(5, &agent_state);
         refusal.accepted(now);
         assert!(!refusal.is_refused() && refusal.admits(now));
-        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 15);
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 19);
         // A new refusal starts over at 30 s.
         refusal.refused(now, "Unauthenticated", "token expired", 2, &agent_state);
         probe(&refusal, now, 30);
-        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 17);
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 21);
         // An accepted token refresh lets the next batch go as a probe at
         // once; a refused one waits again (review I1).
         let soon = now + std::time::Duration::from_secs(1);
@@ -2995,10 +3024,10 @@ mod tests {
         let errors = logs.at("ERROR");
         assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
         assert!(errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED));
-        assert_eq!(logs.at("WARN").len(), 8, "one WARN per refused probe");
+        assert_eq!(logs.at("WARN").len(), 12, "one WARN per refused probe");
         let infos = logs.at("INFO");
         assert_eq!(infos.len(), 1, "{infos:?}");
-        assert!(infos[0].contains("dropped=15"), "{infos:?}");
+        assert!(infos[0].contains("dropped=19"), "{infos:?}");
     }
 
     #[tokio::test]
