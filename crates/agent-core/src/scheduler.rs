@@ -1098,4 +1098,82 @@ mod tests {
         assert!(received >= 2, "expected >=2 envelopes, got {received}");
         assert!(counter.load(Ordering::Relaxed) >= 2);
     }
+
+    /// Panics on every pass once `armed` is set (HU286 review I4).
+    struct Fragile {
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Collector for Fragile {
+        fn name(&self) -> &str {
+            "fragile"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            let armed = self.armed.load(Ordering::SeqCst);
+            Box::pin(async move {
+                assert!(!armed, "collector bug");
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_dying_mid_reconcile_is_neither_stopped_nor_retimed() {
+        // HU286 review I4: fragile#0 is alive when the reconcile decides to
+        // retime it, and dies while another key builds. It is still wanted:
+        // not reported stopped, not reported retimed (its task is gone), and
+        // the next reconcile rebuilds it.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let arm = armed.clone();
+        let mut build = move |key: &str| -> Result<Option<Box<dyn Collector>>, String> {
+            if key == "slow#0" {
+                // A slow build of another key; the fragile task dies meanwhile.
+                arm.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                return Ok(Some(Box::new(Ticker {
+                    name: "slow".into(),
+                    passes: Arc::new(AtomicU64::new(0)),
+                })));
+            }
+            Ok(Some(Box::new(Fragile { armed: arm.clone() })))
+        };
+        let fragile = |ms: Option<u64>| DesiredCollector {
+            key: "fragile#0".into(),
+            fingerprint: "a".into(),
+            interval: ms.map(Duration::from_millis),
+        };
+        let slow = || DesiredCollector {
+            key: "slow#0".into(),
+            fingerprint: "a".into(),
+            interval: None,
+        };
+        supervisor
+            .reconcile(vec![fragile(None)], &mut build)
+            .await
+            .expect("start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let report = supervisor
+            .reconcile(vec![fragile(Some(20)), slow()], &mut build)
+            .await
+            .expect("reconcile");
+        assert!(report.stopped.is_empty(), "{report:?}");
+        assert!(report.retimed.is_empty(), "{report:?}");
+        assert_eq!(report.started, keys(&["slow#0"]), "{report:?}");
+        let next = supervisor
+            .reconcile(vec![fragile(Some(20)), slow()], &mut build)
+            .await
+            .expect("next reconcile");
+        assert_eq!(next.started, keys(&["fragile#0"]), "{next:?}");
+        supervisor.shutdown().await;
+    }
 }
