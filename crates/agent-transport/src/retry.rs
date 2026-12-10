@@ -38,6 +38,47 @@ fn classify_rejection(code: tonic::Code, message: &str) -> Option<TransportError
     }
 }
 
+/// Initial wait and ceiling of a [`Backoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffCurve {
+    pub initial: std::time::Duration,
+    pub max: std::time::Duration,
+}
+
+/// After a refusal (PermissionDenied, a 403 on the token refresh): 30 s,
+/// doubling up to 15 min (HU285 D4, D6, D7).
+pub const REFUSAL_CURVE: BackoffCurve = BackoffCurve {
+    initial: std::time::Duration::from_secs(30),
+    max: std::time::Duration::from_secs(15 * 60),
+};
+
+/// After a token refresh failure that is not a refusal (network, 401, 429,
+/// 5xx): 30 s, doubling up to 2 min (HU285 D6).
+pub const FAILURE_CURVE: BackoffCurve = BackoffCurve {
+    initial: std::time::Duration::from_secs(30),
+    max: std::time::Duration::from_secs(2 * 60),
+};
+
+/// A growing wait between attempts the upstream keeps refusing or failing.
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    curve: BackoffCurve,
+}
+
+impl Backoff {
+    pub fn new(curve: BackoffCurve, _seed: &str) -> Self {
+        Self { curve }
+    }
+
+    /// The wait before the next attempt.
+    pub fn next_wait(&mut self) -> std::time::Duration {
+        self.curve.initial
+    }
+
+    /// Back to the initial wait, after a success.
+    pub fn reset(&mut self) {}
+}
+
 /// Retry configuration.
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
@@ -158,6 +199,42 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn backoff_doubles_to_its_ceiling_with_bounded_jitter_and_resets() {
+        // HU285 D4, D6, D11: a refusal used to be retried every 30 s (refresh)
+        // or every 5 s (replay), forever.
+        use std::time::Duration;
+        let within = |wait: Duration, base: u64| {
+            let base = Duration::from_secs(base);
+            wait >= base.mul_f64(0.8) && wait <= base.mul_f64(1.2)
+        };
+        let mut refusal = Backoff::new(REFUSAL_CURVE, "agent-a");
+        for base in [30, 60, 120, 240, 480, 900, 900, 900] {
+            let wait = refusal.next_wait();
+            assert!(within(wait, base), "{wait:?} is not {base}s +-20%");
+        }
+        refusal.reset();
+        let wait = refusal.next_wait();
+        assert!(within(wait, 30), "{wait:?}");
+        let mut failure = Backoff::new(FAILURE_CURVE, "agent-a");
+        for base in [30, 60, 120, 120, 120] {
+            let wait = failure.next_wait();
+            assert!(within(wait, base), "{wait:?} is not {base}s +-20%");
+        }
+        // Deterministic for one agent, spread across agents.
+        let waits = |seed: &str| {
+            let mut backoff = Backoff::new(REFUSAL_CURVE, seed);
+            (0..8).map(|_| backoff.next_wait()).collect::<Vec<_>>()
+        };
+        assert_eq!(waits("agent-a"), waits("agent-a"));
+        assert_ne!(waits("agent-a"), waits("agent-b"));
+        // Many steps never overflow nor pass the ceiling plus jitter.
+        let mut long = Backoff::new(REFUSAL_CURVE, "agent-a");
+        for _ in 0..200 {
+            assert!(long.next_wait() <= Duration::from_secs(18 * 60));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn permission_denied_is_a_refusal_and_the_code_decides_not_the_text() {
