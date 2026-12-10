@@ -1181,4 +1181,36 @@ mod tests {
         assert_eq!(next.started, keys(&["fragile#0"]), "{next:?}");
         supervisor.shutdown().await;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_interval_retimes_without_a_panic() {
+        // HU286 review M4: "now + interval" must not overflow into a panic
+        // that kills the task, whatever interval reaches the scheduler.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut pacer = Pacer::every(5);
+        supervisor
+            .reconcile(vec![want("cpu#0", "a", Some(5))], |k| pacer.build(k))
+            .await
+            .expect("start");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let huge = supervisor
+            .reconcile(vec![want("cpu#0", "a", Some(u64::MAX))], |k| pacer.build(k))
+            .await
+            .expect("huge");
+        assert_eq!(huge.retimed, keys(&["cpu#0"]), "{huge:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let back = supervisor
+            .reconcile(vec![want("cpu#0", "a", Some(5))], |k| pacer.build(k))
+            .await
+            .expect("back");
+        assert_eq!(
+            back.retimed,
+            keys(&["cpu#0"]),
+            "the task is alive: {back:?}"
+        );
+        assert!(back.started.is_empty(), "{back:?}");
+        assert_eq!(pacer.builds["cpu#0"], 1);
+        supervisor.shutdown().await;
+    }
 }
