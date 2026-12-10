@@ -138,7 +138,8 @@ fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<Stri
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK: opening a FIFO without a writer would block forever.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -149,6 +150,14 @@ fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<Stri
         }
         Err(error) => return Err(identity_io_error(path, error)),
     };
+    // fstat on the open descriptor: no window between this check and the read.
+    // Directories still fail at the read, as before.
+    let metadata = file
+        .metadata()
+        .map_err(|error| identity_io_error(path, error))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(identity_error(path, "not a regular file"));
+    }
     let bytes = read_bounded(file).map_err(|error| identity_io_error(path, error))?;
     if bytes.len() as u64 > MAX_IDENTITY_FILE_BYTES {
         return Err(identity_error(path, "too large"));
