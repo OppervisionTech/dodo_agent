@@ -220,10 +220,11 @@ pub async fn enroll_if_needed(
             // API key and the same key pair reactivates it instead of leaving
             // the pod crash-looping; a revoked agent is still refused there.
             // Only at boot: never while running (HU285 D9).
-            Err(RefreshError::Refused(reason)) => {
-                warn!(reason = %reason, "token refresh refused — enrolling again");
+            Err(error) if enrolls_again(&error) => {
+                warn!(error = %error, "token refresh refused — enrolling again");
             }
             Err(RefreshError::Failed(e)) => return Err(e),
+            Err(error) => return Err(error.into()),
         }
     }
 
@@ -301,6 +302,12 @@ pub enum RefreshError {
     /// or a local error building the proof.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
+}
+
+/// Whether a boot refresh that failed with `error` enrolls again: only a
+/// refusal, decided by the status, never by the text (HU285 D6, D9, AC11).
+fn enrolls_again(error: &RefreshError) -> bool {
+    matches!(error, RefreshError::Refused(_))
 }
 
 /// Most of a refusal body read for the log (HU285 D8).
@@ -569,11 +576,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_reads_at_most_its_first_bytes_of_a_slow_endless_body() {
+        // HU285 D8 and review M6(b): a refusal body announced as 10 MB that
+        // stalls after 600 bytes. Reading it whole would hold the refresh
+        // until the client timeout (30 s); the refusal needs 512 bytes.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = crate::test_network::Directory::new();
+        let certs = directory.0.to_str().unwrap();
+        let (key, _) = generate_csr("agent", None).unwrap();
+        write_private_file(
+            directory.0.join("agent-key.pem").to_str().unwrap(),
+            key.as_bytes(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // The whole request: headers, then Content-Length bytes.
+            let mut data = Vec::new();
+            loop {
+                let mut bytes = [0; 4096];
+                let count = socket.read(&mut bytes).await.unwrap();
+                assert!(count > 0, "request cut short");
+                data.extend_from_slice(&bytes[..count]);
+                let text = String::from_utf8_lossy(&data).to_ascii_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length: usize = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    if data.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10000000\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(&[b'a'; 600]).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let endpoint = format!("http://{address}/v1/enroll");
+        let token = crate::SharedToken::default();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh_token(&endpoint, "synthetic-key", "agent", certs, &token),
+        )
+        .await
+        .expect("a refusal must not wait for the rest of the body");
+        server.abort();
+        let Err(RefreshError::Refused(reason)) = outcome else {
+            panic!("a 403 is a refusal, got {outcome:?}");
+        };
+        assert!(reason.starts_with("aaaa"), "{reason:?}");
+        assert!(reason.chars().count() <= crate::MAX_SERVER_TEXT_CHARS);
+    }
+
+    #[test]
+    fn only_a_refusal_enrolls_again_whatever_the_text_says() {
+        // HU285 AC11 and D6: the type decides. A failure whose text has
+        // "403" (a proxy page, a URL with that port) is not a refusal.
+        assert!(enrolls_again(&RefreshError::Refused(String::new())));
+        for text in [
+            "token refresh endpoint returned 403 Forbidden",
+            "sending token refresh request: error sending request for url (http://127.0.0.1:403/v1/token/refresh)",
+        ] {
+            assert!(
+                !enrolls_again(&RefreshError::Failed(anyhow::anyhow!(text.to_string()))),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_refused_boot_refresh_enrolls_again() {
-        // HU285 AC11: 401 and 500 on the boot refresh return the error
-        // without enrolling again (the 403 case is
+        // HU285 AC11: 401, 500 and a network error on the boot refresh
+        // return the error without enrolling again (the 403 case is
         // refused_refresh_enrolls_again_with_the_same_key).
-        for status in [401u16, 500] {
+        for status in [Some(401u16), Some(500), None] {
             let directory = crate::test_network::Directory::new();
             let cert = Certificate::from_params(CertificateParams::default())
                 .unwrap()
@@ -590,7 +673,7 @@ mod tests {
                         "agent_jwt":"enrolled-token"});
                     (200, serde_json::to_vec(&body).unwrap())
                 } else {
-                    (status, b"{}".to_vec())
+                    (status.unwrap_or(200), b"{}".to_vec())
                 }
             })
             .await;
@@ -598,24 +681,42 @@ mod tests {
             let path = directory.0.join("certs/agent.pem");
             let certs = directory.0.join("certs");
             let token = crate::SharedToken::default();
-            let boot = || {
-                enroll_if_needed(
-                    &endpoint,
-                    "synthetic-key",
-                    "agent",
-                    "host",
-                    path.to_str().unwrap(),
-                    certs.to_str().unwrap(),
-                    &token,
-                )
+            let boot = |endpoint: String| {
+                let (path, certs, token) = (path.clone(), certs.clone(), token.clone());
+                async move {
+                    enroll_if_needed(
+                        &endpoint,
+                        "synthetic-key",
+                        "agent",
+                        "host",
+                        path.to_str().unwrap(),
+                        certs.to_str().unwrap(),
+                        &token,
+                    )
+                    .await
+                }
             };
-            boot().await.unwrap();
-            assert!(boot().await.is_err(), "{status}");
-            assert_eq!(
-                *paths.lock().unwrap(),
-                ["/v1/enroll", "/v1/token/refresh"],
-                "{status}"
+            boot(endpoint.clone()).await.unwrap();
+            let second = match status {
+                Some(_) => endpoint,
+                // Nothing listens there any more: connection refused.
+                None => {
+                    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let address = closed.local_addr().unwrap();
+                    drop(closed);
+                    format!("http://{address}/v1/enroll")
+                }
+            };
+            let error = boot(second).await.expect_err("the boot refresh failed");
+            assert!(
+                format!("{error:#}").contains("token refresh"),
+                "{status:?}: {error:#}"
             );
+            let expected: &[&str] = match status {
+                Some(_) => &["/v1/enroll", "/v1/token/refresh"],
+                None => &["/v1/enroll"],
+            };
+            assert_eq!(*paths.lock().unwrap(), expected, "{status:?}");
         }
     }
 
