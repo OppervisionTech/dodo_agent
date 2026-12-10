@@ -1009,10 +1009,76 @@ mod tests {
             assert_eq!(leftovers(&directory), Vec::<String>::new(), "{case}");
             assert!(error.contains(path.to_str().unwrap()), "{case}: {error}");
             assert!(error.contains(HOST_ID_ENV), "{case}: {error}");
+            assert!(
+                error.contains("this host's previous id"),
+                "{case}: a new id would re-enroll as a new host: {error}"
+            );
             assert!(!error.contains("secret"), "{case}: {error}");
             assert!(!error.contains("shadow"), "{case}: {error}");
             std::fs::remove_dir_all(directory).unwrap();
         }
+
+        // A directory at the new path (a container bind mount whose source
+        // did not exist creates one) says so.
+        let directory = fresh_directory("host-id-corrupt");
+        let path = directory.join("host-id");
+        std::fs::create_dir_all(&path).unwrap();
+        let error = read_or_generate_persisted(path.to_str().unwrap(), None)
+            .expect_err("directory")
+            .to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("a directory"), "{error}");
+        assert!(error.contains("bind mount"), "{error}");
+        assert!(error.contains(HOST_ID_ENV), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A file the agent cannot read says whose it is and with which mode:
+    /// the usual cause is a manual `sudo aegis-agent` that created it as
+    /// root 0600 while the service runs as its own user. Called directly:
+    /// tests may run as root, which reads it anyway.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_identity_names_owner_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = fresh_directory("host-id-unreadable");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("host-id");
+        std::fs::write(&path, "some-id").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        let error =
+            identity_io_error(&path, std::io::Error::from_raw_os_error(libc::EACCES)).to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains(&format!("uid {owner}")), "{error}");
+        assert!(error.contains("mode 0600"), "{error}");
+        assert!(error.contains("user the agent runs as"), "{error}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// In the in-place fallback, the loser can find the winner's file still
+    /// empty. That is not corruption: say so, and never suggest deleting it.
+    #[test]
+    fn a_still_empty_file_after_losing_the_race_is_not_called_corrupt() {
+        let winner_still_writing = FileOps {
+            link: |_, target| {
+                std::fs::write(target, b"")?;
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("host-id-still-empty");
+        let path = directory.join("host-id");
+        let error = read_or_generate_persisted_with(&path, None, winner_still_writing)
+            .expect_err("an empty file is not an identity")
+            .to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("another process"), "{error}");
+        assert!(!error.contains("delete"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// AC3, SAC3, SAC4: a symlink at the identity path is refused, even
