@@ -188,10 +188,11 @@ impl KubernetesCollector {
         self.in_kubernetes
     }
 
-    /// Whether this pass sends the pod/node resources and the cluster state:
-    /// the first pass, then once [`RESOURCES_EVERY`] has gone by.
-    fn resources_due(&self) -> bool {
-        let now = tokio::time::Instant::now();
+    /// Whether the pass that started at `now` sends the pod/node resources
+    /// and the cluster state: the first pass, then once [`RESOURCES_EVERY`]
+    /// has gone by. `now` is the start of the pass, read before the workload
+    /// scan, whose latency varies (HU286 review I2).
+    fn resources_due(&self, now: tokio::time::Instant) -> bool {
         let mut sent = match self.resources_sent.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -358,6 +359,8 @@ impl Collector for KubernetesCollector {
         Box<dyn std::future::Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>,
     > {
         Box::pin(async move {
+            // The pass starts here: the resources block goes by this instant.
+            let started = tokio::time::Instant::now();
             if !self.in_kubernetes {
                 // Not in K8s — silently return empty (not an error).
                 return Ok(Vec::new());
@@ -383,7 +386,7 @@ impl Collector for KubernetesCollector {
             };
             envelopes.extend(self.scan_workloads(api).await);
 
-            if self.resources_due() {
+            if self.resources_due(started) {
                 envelopes.extend(self.scan_state(api).await);
                 if let Some(node) = self.node_name.as_deref() {
                     envelopes.extend(self.scan_resources(api, node).await);
@@ -983,7 +986,7 @@ mod tests {
             let start = tokio::time::Instant::now();
             let mut sent = Vec::new();
             while start.elapsed() < Duration::from_secs(300) {
-                if collector.resources_due() {
+                if collector.resources_due(tokio::time::Instant::now()) {
                     sent.push(start.elapsed().as_secs());
                 }
                 tokio::time::advance(Duration::from_secs(interval)).await;
@@ -996,7 +999,10 @@ mod tests {
     async fn resources_go_out_every_pass_from_a_minute_up() {
         let collector = mock_collector();
         for pass in 0..3 {
-            assert!(collector.resources_due(), "pass {pass} of 90 s");
+            assert!(
+                collector.resources_due(tokio::time::Instant::now()),
+                "pass {pass} of 90 s"
+            );
             tokio::time::advance(Duration::from_secs(90)).await;
         }
     }
@@ -1006,13 +1012,22 @@ mod tests {
         // One second of slack: the check runs after the workload scan, whose
         // latency varies from pass to pass.
         let collector = mock_collector();
-        assert!(collector.resources_due());
+        assert!(collector.resources_due(tokio::time::Instant::now()));
         tokio::time::advance(Duration::from_secs(30)).await;
-        assert!(!collector.resources_due(), "30 s");
+        assert!(
+            !collector.resources_due(tokio::time::Instant::now()),
+            "30 s"
+        );
         tokio::time::advance(Duration::from_millis(29_600)).await;
-        assert!(collector.resources_due(), "59.6 s");
+        assert!(
+            collector.resources_due(tokio::time::Instant::now()),
+            "59.6 s"
+        );
         tokio::time::advance(Duration::from_secs(58)).await;
-        assert!(!collector.resources_due(), "58 s");
+        assert!(
+            !collector.resources_due(tokio::time::Instant::now()),
+            "58 s"
+        );
     }
 
     /// A minimal HTTP/1.1 stand-in for the kube-apiserver: every GET gets an
