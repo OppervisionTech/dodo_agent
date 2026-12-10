@@ -37,9 +37,21 @@ pub type TransportResult<T> = Result<T, TransportError>;
 pub const MAX_SERVER_TEXT_CHARS: usize = 256;
 
 /// Makes text that came from the upstream (a gRPC status message, an HTTP
-/// body) safe for one log line (HU285 D8).
+/// body) safe for one log line (HU285 D8): control characters (line breaks,
+/// ESC) become spaces, so the text cannot forge log lines, and it is cut to
+/// [`MAX_SERVER_TEXT_CHARS`] characters, so it cannot flood the log.
 pub fn sanitize_server_text(text: &str) -> String {
-    text.to_string()
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.chars().count() <= MAX_SERVER_TEXT_CHARS {
+        return cleaned.to_string();
+    }
+    let mut cut: String = cleaned.chars().take(MAX_SERVER_TEXT_CHARS - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// Shared cell holding the current agent JWT (see `enrollment::refresh_token`).
