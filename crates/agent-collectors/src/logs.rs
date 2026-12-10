@@ -114,14 +114,23 @@ const MIN_BUDGET_WINDOW: Duration = Duration::from_secs(1);
 /// skipped pass is covered but a stall does not let minutes of lines through.
 const MAX_BUDGET_WINDOW: Duration = Duration::from_secs(120);
 
+/// Most lines one pass may emit, whatever the rate and the time since the
+/// previous pass (HU286 review I3). A pass holds its envelopes in memory
+/// (~254 bytes each, so ~25 MB) and builds them in ~0.2 s, inside the 2 s
+/// timeout of a 1 s interval; it is 10 s at the default 10,000 lines/s.
+const MAX_LINES_PER_PASS: usize = 100_000;
+
 /// Lines a pass may emit: `per_sec` for each second of `elapsed`, kept
-/// between [`MIN_BUDGET_WINDOW`] and [`MAX_BUDGET_WINDOW`].
+/// between [`MIN_BUDGET_WINDOW`] and [`MAX_BUDGET_WINDOW`], and never more
+/// than [`MAX_LINES_PER_PASS`].
 fn line_budget(per_sec: usize, elapsed: Option<Duration>) -> usize {
     let window = elapsed
         .unwrap_or(MIN_BUDGET_WINDOW)
         .clamp(MIN_BUDGET_WINDOW, MAX_BUDGET_WINDOW);
     let lines = (per_sec as u128).saturating_mul(window.as_millis()) / 1_000;
-    usize::try_from(lines).unwrap_or(usize::MAX)
+    usize::try_from(lines)
+        .unwrap_or(usize::MAX)
+        .min(MAX_LINES_PER_PASS)
 }
 
 /// Tracked state per log file.
@@ -639,7 +648,7 @@ mod tests {
     #[test]
     fn a_huge_rate_does_not_overflow_the_budget() {
         let window = Some(Duration::from_secs(600));
-        assert_eq!(line_budget(usize::MAX, window), usize::MAX);
+        assert_eq!(line_budget(usize::MAX, window), MAX_LINES_PER_PASS);
         assert_eq!(line_budget(3, Some(Duration::from_millis(1_500))), 4);
     }
 
