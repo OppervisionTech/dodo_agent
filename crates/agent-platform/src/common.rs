@@ -151,11 +151,20 @@ fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<Stri
         Err(error) => return Err(identity_io_error(path, error)),
     };
     // fstat on the open descriptor: no window between this check and the read.
-    // Directories still fail at the read, as before.
     let metadata = file
         .metadata()
         .map_err(|error| identity_io_error(path, error))?;
-    if !metadata.is_file() && !metadata.is_dir() {
+    if metadata.is_dir() {
+        // Still an IO error, as before HU287.
+        return Err(PlatformError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            identity_problem(
+                path,
+                "a directory, not a file (a container bind mount whose source did not exist creates one)",
+            ),
+        )));
+    }
+    if !metadata.is_file() {
         return Err(identity_error(path, "not a regular file"));
     }
     let bytes = read_bounded(file).map_err(|error| identity_io_error(path, error))?;
@@ -195,7 +204,7 @@ fn read_bounded(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
 
 fn identity_problem(path: &std::path::Path, problem: &str) -> String {
     format!(
-        "persisted host identity {} is {problem}: restore it or set {HOST_ID_ENV}; delete it only if this host never reported (the next start becomes a new host)",
+        "persisted host identity {} is {problem}: restore it, or set {HOST_ID_ENV} to this host's previous id; delete it only if this host never reported (the next start becomes a new host)",
         path.display()
     )
 }
@@ -204,15 +213,40 @@ fn identity_error(path: &std::path::Path, problem: &str) -> PlatformError {
     PlatformError::Parse(identity_problem(path, problem))
 }
 
-/// Keeps the kind (callers and tests tell IO from corruption) and adds the path.
+/// Keeps the kind (callers and tests tell IO from corruption) and adds the
+/// path, plus what to look at when the agent's user cannot read the file.
 fn identity_io_error(path: &std::path::Path, error: std::io::Error) -> PlatformError {
     PlatformError::Io(std::io::Error::new(
         error.kind(),
         format!(
-            "reading persisted host identity {}: {error}",
-            path.display()
+            "reading persisted host identity {}: {error}{}",
+            path.display(),
+            permission_hint(path, &error)
         ),
     ))
+}
+
+/// The usual cause: a manual `sudo aegis-agent` created the file as root
+/// with 0600, and the service runs as its own user.
+#[cfg(unix)]
+fn permission_hint(path: &std::path::Path, error: &std::io::Error) -> String {
+    use std::os::unix::fs::MetadataExt;
+    if error.kind() != std::io::ErrorKind::PermissionDenied {
+        return String::new();
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => format!(
+            "; it belongs to uid {} with mode {:04o}: make it readable by the user the agent runs as (a manual run as root creates it root-only)",
+            metadata.uid(),
+            metadata.mode() & 0o7777
+        ),
+        Err(_) => "; make it and its directory readable by the user the agent runs as".to_string(),
+    }
+}
+
+#[cfg(not(unix))]
+fn permission_hint(_path: &std::path::Path, _error: &std::io::Error) -> String {
+    String::new()
 }
 
 /// Generate or migrate identity only when its state can actually be persisted.
@@ -242,12 +276,24 @@ fn read_or_generate_persisted_with(
             );
             Ok(id)
         }
-        Published::AlreadyExists => read_persisted_identity(path)?.ok_or_else(|| {
-            PlatformError::Parse(
+        Published::AlreadyExists => match read_persisted_identity(path) {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => Err(PlatformError::Parse(
                 "persisted host identity disappeared while initializing".to_string(),
-            )
-        }),
+            )),
+            // Only the in-place fallback leaves this window: the winner has
+            // created the file and not written it yet. Not corruption.
+            Err(_) if is_empty_file(path) => Err(PlatformError::Parse(format!(
+                "persisted host identity {} is still empty: another process on this host is creating it right now; start again in a moment",
+                path.display()
+            ))),
+            Err(error) => Err(error),
+        },
     }
+}
+
+fn is_empty_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
 }
 
 /// Outcome of [`publish_new_file`].
