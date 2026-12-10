@@ -190,7 +190,15 @@ collectors:
         }
     })
     .await;
-    assert!(booted.is_ok(), "no heartbeat after boot");
+    if booted.is_err() {
+        let _ = process.kill().await;
+        let output = process.wait_with_output().await.unwrap();
+        panic!(
+            "no heartbeat after boot: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let heartbeat = received.lock().unwrap()[0].signal_type;
 
     std::fs::write(

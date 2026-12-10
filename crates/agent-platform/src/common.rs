@@ -690,7 +690,10 @@ mod tests {
                     .collect::<Vec<_>>()
             });
             let persisted = std::fs::read_to_string(&path).unwrap();
-            assert!(uuid::Uuid::parse_str(&persisted).is_ok());
+            assert_eq!(
+                uuid::Uuid::parse_str(&persisted).unwrap().get_version_num(),
+                4
+            );
             for outcome in outcomes {
                 match outcome {
                     Ok(identity) => assert_eq!(identity, persisted, "round {round}"),
@@ -708,6 +711,23 @@ mod tests {
     fn publication_is_complete_private_and_never_replaces() {
         let directory = fresh_directory("publish");
         let path = directory.join("host-id");
+        // The 0600 checks only prove something if a plain create here would
+        // get a wider mode: a restrictive umask (077) makes them pass anyway.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&directory).unwrap();
+            let control = directory.join("control");
+            std::fs::File::create(&control).unwrap();
+            let mode = std::fs::metadata(&control).unwrap().permissions().mode();
+            std::fs::remove_file(&control).unwrap();
+            if mode & 0o077 == 0 {
+                eprintln!(
+                    "umask is restrictive ({:o}): the 0600 checks below prove nothing here",
+                    mode & 0o777
+                );
+            }
+        }
         let checked_link = FileOps {
             link: |temporary, target| {
                 assert_eq!(std::fs::read(temporary).unwrap(), b"first-id");
