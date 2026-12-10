@@ -1298,6 +1298,9 @@ impl TransportRefusal {
                     next_probe_secs = wait.as_secs(),
                     "ingestor refused this agent; {REFUSAL_HELP}"
                 );
+                // The command channel reads it for its Unauthenticated
+                // (review Q5a).
+                self.credentials.set_transport_refused(true);
                 self.refusal = Some(Refusal {
                     since: now,
                     next_probe: now + wait,
@@ -1353,6 +1356,7 @@ impl TransportRefusal {
     /// The upstream accepted a batch: the refusal, if any, is over.
     fn accepted(&mut self, now: tokio::time::Instant) {
         self.backoff.reset();
+        self.credentials.set_transport_refused(false);
         if let Some(refusal) = self.refusal.take() {
             info!(
                 refused_for_secs = now.saturating_duration_since(refusal.since).as_secs(),
