@@ -75,6 +75,10 @@ collectors:
     parameters:
       scan_paths: "/etc/ssl/certs,/etc/pki/tls/certs"
 
+  # max_lines_per_sec (default 10000) holds per second of elapsed time, and a
+  # pass never takes more than 100000 lines: the effective limit is the lower
+  # of max_lines_per_sec and 100000 / interval_seconds. At 10000 lines/s, an
+  # interval above 10 s drops lines below max_lines_per_sec.
   - name: logs
     enabled: true
     interval_seconds: 1
