@@ -1010,10 +1010,12 @@ async fn run_token_refresh(
 
 /// What a refused token refresh means, and what to do about it (HU285 D8).
 const REFRESH_REFUSAL_HELP: &str = "the agent keeps its current token until it expires; \
-after that the ingestor refuses its telemetry, which is discarded. Possible causes: replaced by a \
-newer registration on the same host, agent revoked/disabled/suspended, API key revoked or without \
-ingest:write, organization suspended, host clock more than 60 s off. If it was replaced and should \
-keep monitoring this host, restart it: it registers again and replaces the other registration";
+after that its telemetry is refused and discarded, and remote commands stop. \
+Possible causes of a refused refresh: replaced by a newer registration on the same host, \
+agent revoked/disabled/suspended or removed, API key without ingest:write or not the one this agent \
+registered with, host clock more than 60 s off (a revoked API key answers 401, not 403). \
+If it was replaced and should keep monitoring this host, restart it: it registers again and \
+replaces the other registration";
 
 /// The refresh schedule (HU285 D6), apart from the HTTP call so tests can
 /// drive it: accepted, the next one when the server says (45 min); refused
@@ -1122,8 +1124,10 @@ const SHUTDOWN_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_sec
 /// What the agent does while refused, and what to do about it (HU285 D8).
 const REFUSAL_HELP: &str = "telemetry is discarded, not buffered, until it is accepted again. \
 Possible causes: replaced by a newer registration on the same host, agent revoked/disabled/suspended, \
-API key revoked or without ingest:write, organization suspended. If it was replaced and should keep \
-monitoring this host, restart it: it registers again and replaces the other registration";
+API key revoked, without ingest:write or not the one this agent registered with, organization \
+suspended; as Unauthenticated, agent removed or its token expired after a refused refresh. \
+If it was replaced and should keep monitoring this host, restart it: it registers again and \
+replaces the other registration";
 
 /// The ingestor caches entitlements per replica for 60 s and serves a stale
 /// entry while it revalidates (review I2). A probe refused after a wait this

@@ -36,8 +36,9 @@ const ACCEPTED_AFTER: Duration = Duration::from_secs(15);
 /// What a refused CommandStream means, and what to do about it (HU285 D8).
 const REFUSAL_HELP: &str = "remote commands are unavailable until it is accepted again. \
 Possible causes: replaced by a newer registration on the same host, agent revoked/disabled/suspended, \
-API key revoked, organization suspended. If it was replaced and should keep monitoring this host, \
-restart it: it registers again and replaces the other registration";
+API key revoked, without ingest:write or not the one this agent registered with; as Unauthenticated, \
+agent removed or its token expired after a refused refresh. If it was replaced and should keep \
+monitoring this host, restart it: it registers again and replaces the other registration";
 
 /// The wait before the next connect (HU285 D7): the refusal curve while the
 /// server refuses this agent, the normal backoff for anything else.
