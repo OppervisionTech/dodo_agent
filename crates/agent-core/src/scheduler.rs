@@ -357,7 +357,8 @@ async fn stop(running: RunningCollector, grace: std::time::Duration) {
 
 /// Run a single collector in a loop until the cancellation token fires.
 /// `period_rx` carries the interval; a new value retimes the loop without a
-/// pass at the change: the next pass is one new interval away (HU286 D3).
+/// pass at the change: the next pass is one new interval away, but never
+/// later than the pass already due (HU286 D3, review I1).
 async fn run_collector(
     collector: Arc<dyn Collector>,
     mut period_rx: watch::Receiver<Duration>,
@@ -367,8 +368,9 @@ async fn run_collector(
 ) {
     let name = collector.name().to_owned();
     let mut period = floor(*period_rx.borrow_and_update());
-    // The first pass runs at once.
-    let mut interval = ticker(Instant::now(), period);
+    // When the next pass is due. The first one runs at once.
+    let mut next_due = Instant::now();
+    let mut interval = ticker(next_due, period);
     let mut listening = true;
 
     tracing::debug!(
@@ -395,11 +397,17 @@ async fn run_collector(
                 let next = floor(*period_rx.borrow_and_update());
                 if next != period {
                     period = next;
-                    interval = ticker(after(Instant::now(), period), period);
+                    // A shorter interval brings the next pass closer; a
+                    // longer one never pushes back the pass already due, so
+                    // changes in a row cannot starve the collector.
+                    let now = Instant::now();
+                    next_due = next_due.min(after(now, period)).max(now);
+                    interval = ticker(next_due, period);
                 }
             }
 
-            _ = interval.tick() => {
+            scheduled = interval.tick() => {
+                next_due = after(scheduled, period);
                 // Timeout per collection is 2x the interval.
                 let timeout_dur = period.saturating_mul(2);
                 let result = tokio::time::timeout(timeout_dur, collector.collect()).await;
