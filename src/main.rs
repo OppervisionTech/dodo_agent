@@ -3056,6 +3056,15 @@ mod tests {
         );
         refusal.refused(soon, "PermissionDenied", REPLACED, 0, &agent_state);
         assert!(!refusal.admits(soon + std::time::Duration::from_secs(1)));
+        // The probe the refresh released fails for another reason: it
+        // waits the same interval, not every batch after it (AC6).
+        refusal.credentials.renewed();
+        assert!(refusal.admits(soon));
+        refusal.failed(soon);
+        assert!(
+            !refusal.admits(soon + std::time::Duration::from_secs(1)),
+            "a failed probe released by a refresh must wait like any other"
+        );
         let errors = logs.at("ERROR");
         assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
         assert!(errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED));
