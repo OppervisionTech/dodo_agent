@@ -281,6 +281,26 @@ mod tests {
         assert!(names.contains(&"agent.redactions.total".to_string()));
     }
 
+    #[tokio::test]
+    async fn reports_envelopes_dropped_by_a_refusal() {
+        // HU285 D3: dropped envelopes are told apart from failed ones, which
+        // went to the disk buffer.
+        let platform = Arc::new(MockPlatform::new()) as Arc<dyn Platform>;
+        let state = test_state();
+        state
+            .envelopes_refused
+            .fetch_add(7, std::sync::atomic::Ordering::Relaxed);
+        let collector = SelfMetricsCollector::new(platform, state, None);
+        let envelopes = collector.collect().await.unwrap();
+        let refused: Vec<f64> = envelopes
+            .iter()
+            .filter_map(|e| MetricPayload::decode(e.payload.as_slice()).ok())
+            .filter(|p| p.name == "agent.envelopes.refused_total")
+            .map(|p| p.value)
+            .collect();
+        assert_eq!(refused, vec![7.0]);
+    }
+
     #[test]
     fn parse_vm_rss_works() {
         let content = "VmPeak:\t  100000 kB\nVmRSS:\t   51200 kB\nVmSize:\t  200000 kB\n";
