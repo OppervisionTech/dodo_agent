@@ -770,10 +770,11 @@ mod tests {
 
     /// AC5: a filesystem without hard links still gets its identity, written
     /// in place as before, and an existing file still wins.
+    #[cfg(unix)]
     #[test]
     fn publication_falls_back_to_writing_in_place_without_hard_links() {
         let unsupported = FileOps {
-            link: |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+            link: |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
             ..SYSTEM_FILE_OPS
         };
         let directory = fresh_directory("publish-fallback");
@@ -790,6 +791,69 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"fallback-id");
         assert_eq!(leftovers(&directory), Vec::<String>::new());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Only errnos that mean "no hard links on this filesystem" fall back to
+    /// writing in place; any other link failure (a security module's EACCES,
+    /// a full disk, an IO error) is returned and creates nothing.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unsupported_link_falls_back_to_writing_in_place() {
+        type Link = fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>;
+        let cases: [(i32, Link, bool); 6] = [
+            (
+                libc::EPERM,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                true,
+            ),
+            (
+                libc::EOPNOTSUPP,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+                true,
+            ),
+            (
+                libc::ENOSYS,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
+                true,
+            ),
+            (
+                libc::EACCES,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+                false,
+            ),
+            (
+                libc::ENOSPC,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+                false,
+            ),
+            (
+                libc::EIO,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                false,
+            ),
+        ];
+        for (errno, link, falls_back) in cases {
+            let directory = fresh_directory("publish-link-errno");
+            let path = directory.join("host-id");
+            let outcome = publish_new_file(
+                &path,
+                b"some-id",
+                FileOps {
+                    link,
+                    ..SYSTEM_FILE_OPS
+                },
+            );
+            if falls_back {
+                assert_eq!(outcome.unwrap(), Published::Created, "errno {errno}");
+                assert_eq!(std::fs::read(&path).unwrap(), b"some-id", "errno {errno}");
+            } else {
+                let error = outcome.expect_err("must be returned, not hidden by the fallback");
+                assert_eq!(error.raw_os_error(), Some(errno));
+                assert!(!path.exists(), "errno {errno}");
+            }
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "errno {errno}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     /// AC3, SAC2, SAC4: a persisted identity that is empty, out of the
