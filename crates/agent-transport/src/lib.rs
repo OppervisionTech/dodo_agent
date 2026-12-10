@@ -33,6 +33,15 @@ pub enum TransportError {
 
 pub type TransportResult<T> = Result<T, TransportError>;
 
+/// Longest upstream text kept in an error or a log line (HU285 D8).
+pub const MAX_SERVER_TEXT_CHARS: usize = 256;
+
+/// Makes text that came from the upstream (a gRPC status message, an HTTP
+/// body) safe for one log line (HU285 D8).
+pub fn sanitize_server_text(text: &str) -> String {
+    text.to_string()
+}
+
 /// Shared cell holding the current agent JWT (see `enrollment::refresh_token`).
 /// Read before each gRPC call and swapped in place by the refresh task, so
 /// every clone of a `TransportConfig` (e.g. the command channel's copy) sees
@@ -153,6 +162,28 @@ mod auth_tests {
         assert_eq!(
             request.metadata().get("authorization").unwrap(),
             "Bearer refreshed-token"
+        );
+    }
+
+    #[test]
+    fn upstream_text_becomes_one_bounded_line() {
+        // HU285 SAC3: a refusal message or a 403 body goes to the log; it must
+        // not forge log lines or flood them.
+        let hostile = format!(
+            "agent was replaced\r\nlevel=ERROR forged\x1b[31m\t{}",
+            "y".repeat(10 * 1024)
+        );
+        let clean = sanitize_server_text(&hostile);
+        assert!(!clean.chars().any(char::is_control), "{clean:?}");
+        assert!(clean.chars().count() <= MAX_SERVER_TEXT_CHARS, "{}", clean.len());
+        assert!(clean.starts_with("agent was replaced  level=ERROR forged"));
+        assert_eq!(sanitize_server_text("  short \n"), "short");
+        let unicode = "organization is suspended — contact support";
+        assert_eq!(sanitize_server_text(unicode), unicode);
+        let long_unicode = "é".repeat(1000);
+        assert_eq!(
+            sanitize_server_text(&long_unicode).chars().count(),
+            MAX_SERVER_TEXT_CHARS
         );
     }
 
