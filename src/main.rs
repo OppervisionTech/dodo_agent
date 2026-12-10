@@ -1491,9 +1491,13 @@ async fn run_transport_with(
                     }
                 }
             }
-            // Paused while refused: what is on disk waits for the agent to be
-            // accepted again (HU285 D3).
-            _ = disk_retry.tick(), if !refusal.is_refused() => {
+            // While refused, what is on disk waits for the agent to be
+            // accepted again (HU285 D3); the replay is itself the probe once
+            // one is due, so a refusal ends without live batches (review M1).
+            _ = disk_retry.tick() => {
+                if !refusal.admits(tokio::time::Instant::now()) {
+                    continue;
+                }
                 if let Some(ref buffer) = disk_buffer {
                     let reader = Arc::clone(buffer);
                     let peeked = tokio::task::spawn_blocking(move || reader.peek(500))
@@ -1515,6 +1519,7 @@ async fn run_transport_with(
                             };
                             match sent {
                                 Ok(result) => {
+                                    refusal.accepted(tokio::time::Instant::now());
                                     record_delivery(&agent_state, &result);
                                     let acker = Arc::clone(buffer);
                                     let acked = tokio::task::spawn_blocking(move || acker.acknowledge(&pending))
@@ -1526,7 +1531,10 @@ async fn run_transport_with(
                                 // Refused: the records stay on disk, not acknowledged.
                                 Err(error) => match refusal.classify(&error) {
                                     Some((code, reason)) => refusal.refused(tokio::time::Instant::now(), code, reason, 0, &agent_state),
-                                    None => warn!(error=%error,"disk replay failed; retaining unacknowledged records"),
+                                    None => {
+                                        refusal.failed(tokio::time::Instant::now());
+                                        warn!(error=%error,"disk replay failed; retaining unacknowledged records");
+                                    }
                                 },
                             }
                         }
