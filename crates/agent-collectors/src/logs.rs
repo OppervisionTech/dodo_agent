@@ -120,17 +120,40 @@ const MAX_BUDGET_WINDOW: Duration = Duration::from_secs(120);
 /// timeout of a 1 s interval; it is 10 s at the default 10,000 lines/s.
 const MAX_LINES_PER_PASS: usize = 100_000;
 
-/// Lines a pass may emit: `per_sec` for each second of `elapsed`, kept
-/// between [`MIN_BUDGET_WINDOW`] and [`MAX_BUDGET_WINDOW`], and never more
-/// than [`MAX_LINES_PER_PASS`].
-fn line_budget(per_sec: usize, elapsed: Option<Duration>) -> usize {
+/// Which limit sets a pass's budget, named in the rate limit WARN (HU286 D4,
+/// review round 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// `max_lines_per_sec` over the time since the previous pass.
+    PerSec,
+    /// [`MAX_LINES_PER_PASS`]: past 100,000 / `max_lines_per_sec` seconds, it
+    /// drops lines below `max_lines_per_sec`.
+    PerPass,
+}
+
+impl Cap {
+    fn as_str(self) -> &'static str {
+        match self {
+            Cap::PerSec => "per_sec",
+            Cap::PerPass => "per_pass",
+        }
+    }
+}
+
+/// Lines a pass may emit, and the limit that sets them: `per_sec` for each
+/// second of `elapsed`, kept between [`MIN_BUDGET_WINDOW`] and
+/// [`MAX_BUDGET_WINDOW`], and never more than [`MAX_LINES_PER_PASS`].
+fn line_budget(per_sec: usize, elapsed: Option<Duration>) -> (usize, Cap) {
     let window = elapsed
         .unwrap_or(MIN_BUDGET_WINDOW)
         .clamp(MIN_BUDGET_WINDOW, MAX_BUDGET_WINDOW);
     let lines = (per_sec as u128).saturating_mul(window.as_millis()) / 1_000;
-    usize::try_from(lines)
-        .unwrap_or(usize::MAX)
-        .min(MAX_LINES_PER_PASS)
+    let lines = usize::try_from(lines).unwrap_or(usize::MAX);
+    if lines > MAX_LINES_PER_PASS {
+        (MAX_LINES_PER_PASS, Cap::PerPass)
+    } else {
+        (lines, Cap::PerSec)
+    }
 }
 
 /// Tracked state per log file.
@@ -389,7 +412,7 @@ impl Collector for LogsCollector {
             let mut envelopes = Vec::new();
             let mut total_lines: usize = 0;
             let mut states = self.file_states.lock().await;
-            let budget = {
+            let (budget, cap) = {
                 let now = tokio::time::Instant::now();
                 let mut last = self.last_pass.lock().await;
                 let elapsed = last.map(|at| now.saturating_duration_since(at));
@@ -443,6 +466,7 @@ impl Collector for LogsCollector {
                         tracing::warn!(
                             limit = self.max_lines_per_sec,
                             budget,
+                            cap = cap.as_str(),
                             "log rate limit reached, dropping remaining lines"
                         );
                         break;
@@ -648,8 +672,14 @@ mod tests {
     #[test]
     fn a_huge_rate_does_not_overflow_the_budget() {
         let window = Some(Duration::from_secs(600));
-        assert_eq!(line_budget(usize::MAX, window), MAX_LINES_PER_PASS);
-        assert_eq!(line_budget(3, Some(Duration::from_millis(1_500))), 4);
+        assert_eq!(
+            line_budget(usize::MAX, window),
+            (MAX_LINES_PER_PASS, Cap::PerPass)
+        );
+        assert_eq!(
+            line_budget(3, Some(Duration::from_millis(1_500))),
+            (4, Cap::PerSec)
+        );
     }
 
     /// A collector tailing one empty file in its own temp dir.
