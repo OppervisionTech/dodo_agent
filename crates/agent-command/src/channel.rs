@@ -27,6 +27,12 @@ pub struct CommandChannel {
 /// Normal reconnect backoff: 1 s, doubling up to 60 s.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// A refusal comes back within a round trip of the registration (the
+/// ingestor checks the agent right after it). A stream still open after
+/// this long was accepted, even if the ingestor, which only sends headers
+/// with the first command, has said nothing yet (HU285 review I3).
+const ACCEPTED_AFTER: Duration = Duration::from_secs(15);
+
 /// What a refused CommandStream means, and what to do about it (HU285 D8).
 const REFUSAL_HELP: &str = "remote commands are unavailable until it is accepted again. \
 Possible causes: replaced by a newer registration on the same host, agent revoked/disabled/suspended, \
@@ -131,6 +137,26 @@ impl Reconnect {
             );
         }
         wait
+    }
+}
+
+/// What one connection attempt learned about the server's answer.
+#[derive(Default)]
+struct Attempt {
+    /// When the stream was requested, once connected.
+    asked: Option<tokio::time::Instant>,
+    /// gRPC response headers arrived.
+    answered: bool,
+}
+
+impl Attempt {
+    /// The server accepted the stream: it answered with gRPC headers, or it
+    /// kept the stream open past the time a refusal takes.
+    fn established(&self) -> bool {
+        self.answered
+            || self
+                .asked
+                .is_some_and(|asked| asked.elapsed() >= ACCEPTED_AFTER)
     }
 }
 
@@ -440,7 +466,7 @@ mod tests {
             let cancel = tokio_util::sync::CancellationToken::new();
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
-                channel.connect_and_run(&cancel, &mut false),
+                channel.connect_and_run(&cancel, &mut Attempt::default()),
             )
             .await
             .expect("the stream must end");
@@ -481,7 +507,7 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            channel.connect_and_run(&cancel, &mut false),
+            channel.connect_and_run(&cancel, &mut Attempt::default()),
         )
         .await
         .expect("connect_and_run must give up within the connect deadline");
@@ -594,13 +620,13 @@ impl CommandChannel {
             // uninterruptible: tls.rs's connect_timeout bounds it eventually,
             // but shutdown must not have to wait that long — select against
             // cancellation so a shutdown mid-connect returns immediately.
-            let mut established = false;
+            let mut attempt = Attempt::default();
             let connect_result = tokio::select! {
                 _ = cancel.cancelled() => {
                     info!(agent_id = %self.agent_id, "CommandChannel shutting down mid-connect");
                     return;
                 }
-                result = self.connect_and_run(&cancel, &mut established) => result,
+                result = self.connect_and_run(&cancel, &mut attempt) => result,
             };
 
             if connect_result.is_ok() {
@@ -609,7 +635,7 @@ impl CommandChannel {
             if cancel.is_cancelled() {
                 return;
             }
-            let wait = reconnect.after(&self.agent_id, established, &connect_result);
+            let wait = reconnect.after(&self.agent_id, attempt.established(), &connect_result);
 
             tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -618,12 +644,12 @@ impl CommandChannel {
         }
     }
 
-    /// One connection. `established` is set once the server accepted the
-    /// stream, whatever ends it later.
+    /// One connection. `attempt` records what the server answered, for the
+    /// caller to tell an accepted stream from a refused one.
     async fn connect_and_run(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
-        established: &mut bool,
+        attempt: &mut Attempt,
     ) -> Result<(), CommandError> {
         let channel = build_grpc_channel(&self.config)
             .await
@@ -650,6 +676,7 @@ impl CommandChannel {
         let mut request = tonic::Request::new(outbound);
         agent_transport::attach_auth_metadata(&mut request, &self.config);
 
+        attempt.asked = Some(tokio::time::Instant::now());
         let response = client
             .command_stream(request)
             .await
@@ -659,8 +686,8 @@ impl CommandChannel {
         // refusal and resets the backoff (HU285 review I3). A gateway's HTTP
         // error also gets here, without them; its status comes with the
         // first message.
-        *established = answered_by_grpc(response.metadata());
-        if *established {
+        attempt.answered = answered_by_grpc(response.metadata());
+        if attempt.answered {
             info!(agent_id = %self.agent_id, "CommandStream established");
         }
         let mut inbound = response.into_inner();
