@@ -705,6 +705,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
+    async fn a_pass_never_takes_more_than_the_absolute_line_cap() {
+        // HU286 review I3: after a 300 s stall at the default 10,000 lines/s,
+        // the 120 s window alone would let 1.2 million lines into one pass
+        // (over 300 MB of envelopes). A pass stops at 100,000 lines.
+        let (dir, collector) = tail_collector("budget-absolute", 10_000);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        append_lines(&dir, 150_000);
+        let late = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(late, 100_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
     async fn steady_lines_below_the_rate_are_never_dropped() {
         // HU286 SAC5: 400 lines/s under a 500 limit, at 1, 5 and 60 s passes.
         for interval in [1_usize, 5, 60] {
