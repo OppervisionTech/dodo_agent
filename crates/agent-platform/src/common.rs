@@ -448,40 +448,155 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fresh_directory(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("dodo-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// Everything left in `directory` besides `host-id` (an orphaned
+    /// temporary, for instance).
+    fn leftovers(directory: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "host-id")
+            .collect()
+    }
+
+    /// HU287 AC1: first starts released together never see a half-written
+    /// identity and all end up with the one that was persisted.
     #[test]
-    fn concurrent_first_starts_never_overwrite_the_winning_identity() {
-        let directory =
-            std::env::temp_dir().join(format!("dodo-host-id-race-{}", uuid::Uuid::new_v4()));
-        let path = directory.join("host-id");
-        let barrier = std::sync::Barrier::new(16);
-        let identities = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..16)
-                .map(|_| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        read_or_generate_persisted(path.to_str().unwrap(), None)
+    fn concurrent_first_starts_all_get_the_persisted_identity() {
+        for round in 0..50 {
+            let directory = fresh_directory("host-id-race");
+            let path = directory.join("host-id");
+            let barrier = std::sync::Barrier::new(16);
+            let outcomes = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            read_or_generate_persisted(path.to_str().unwrap(), None)
+                        })
                     })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let persisted = std::fs::read_to_string(&path).unwrap();
+            assert!(uuid::Uuid::parse_str(&persisted).is_ok());
+            for outcome in outcomes {
+                match outcome {
+                    Ok(identity) => assert_eq!(identity, persisted, "round {round}"),
+                    Err(error) => panic!("round {round}: a concurrent first start failed: {error}"),
+                }
+            }
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "round {round}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    const CHILD_PATH_ENV: &str = "DODO_HU287_CHILD_HOST_ID_PATH";
+    const CHILD_READY: &str = "HU287-CHILD-READY";
+    const CHILD_OK: &str = "HU287-CHILD-OK ";
+    const CHILD_ERR: &str = "HU287-CHILD-ERR ";
+
+    /// Child half of AC2, run only when re-executed by the test below: it
+    /// says it is ready, waits for the go byte on stdin and resolves.
+    #[test]
+    #[ignore = "child process of two_processes_starting_together_agree_on_the_identity"]
+    fn identity_child_process() {
+        use std::io::{Read, Write};
+        let Ok(path) = std::env::var(CHILD_PATH_ENV) else {
+            return;
+        };
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "{CHILD_READY}").unwrap();
+        stdout.flush().unwrap();
+        let mut go = [0u8; 1];
+        std::io::stdin().read_exact(&mut go).unwrap();
+        match read_or_generate_persisted(&path, None) {
+            Ok(identity) => writeln!(stdout, "{CHILD_OK}{identity}").unwrap(),
+            Err(error) => writeln!(stdout, "{CHILD_ERR}{error}").unwrap(),
+        }
+        stdout.flush().unwrap();
+    }
+
+    /// HU287 AC2: the card's scenario with real processes. Both children
+    /// report ready before either is released, so they resolve together.
+    #[test]
+    fn two_processes_starting_together_agree_on_the_identity() {
+        use std::io::{BufRead, Read, Write};
+        let executable = std::env::current_exe().unwrap();
+        for round in 0..100 {
+            let directory = fresh_directory("host-id-processes");
+            let path = directory.join("host-id");
+            let mut children: Vec<_> = (0..2)
+                .map(|_| {
+                    std::process::Command::new(&executable)
+                        .args([
+                            "--exact",
+                            "common::tests::identity_child_process",
+                            "--ignored",
+                            "--nocapture",
+                            "--test-threads=1",
+                        ])
+                        .env(CHILD_PATH_ENV, &path)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::inherit())
+                        .spawn()
+                        .unwrap()
                 })
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| match handle.join().unwrap() {
-                    Ok(identity) => Some(identity),
-                    // A second process may see the first writer's empty file;
-                    // it fails closed and can retry after initialization.
-                    Err(PlatformError::Parse(_)) => None,
-                    Err(error) => panic!("unexpected state IO failure: {error}"),
+            let mut readers: Vec<_> = children
+                .iter_mut()
+                .map(|child| std::io::BufReader::new(child.stdout.take().unwrap()))
+                .collect();
+            for reader in &mut readers {
+                let mut seen = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(
+                        reader.read_line(&mut line).unwrap(),
+                        0,
+                        "child exited: {seen}"
+                    );
+                    seen.push_str(&line);
+                    if line.contains(CHILD_READY) {
+                        break;
+                    }
+                }
+            }
+            for child in &mut children {
+                child.stdin.take().unwrap().write_all(b"g").unwrap();
+            }
+            let reports: Vec<String> = readers
+                .iter_mut()
+                .map(|reader| {
+                    let mut rest = String::new();
+                    reader.read_to_string(&mut rest).unwrap();
+                    rest
                 })
-                .collect::<Vec<_>>()
-        });
-        assert!(!identities.is_empty());
-        let persisted = std::fs::read_to_string(&path).unwrap();
-        assert!(uuid::Uuid::parse_str(&persisted).is_ok());
-        assert!(identities.iter().all(|identity| identity == &persisted));
-        assert_eq!(
-            read_or_generate_persisted(path.to_str().unwrap(), None).unwrap(),
-            persisted
-        );
-        std::fs::remove_dir_all(directory).unwrap();
+                .collect();
+            for child in &mut children {
+                assert!(child.wait().unwrap().success());
+            }
+            let persisted = std::fs::read_to_string(&path).unwrap();
+            for report in reports {
+                let identity = report
+                    .lines()
+                    .find_map(|line| line.split_once(CHILD_OK).map(|(_, id)| id.to_string()));
+                assert_eq!(
+                    identity.as_deref(),
+                    Some(persisted.as_str()),
+                    "round {round}: {report}"
+                );
+                assert!(!report.contains(CHILD_ERR), "round {round}: {report}");
+            }
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "round {round}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 }
