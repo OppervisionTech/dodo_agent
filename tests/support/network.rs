@@ -18,8 +18,8 @@ impl Drop for Server {
 /// How a test gRPC server answers one request.
 #[allow(dead_code)]
 pub enum Reply {
-    /// Headers, the message when `status` is 0, then trailers with
-    /// `grpc-status` and, when not empty, `grpc-message`.
+    /// Headers, the message when `status` is 0 or a payload is given, then
+    /// trailers with `grpc-status` and, when not empty, `grpc-message`.
     Grpc {
         status: u32,
         message: String,
@@ -116,7 +116,7 @@ where
                             let Ok(mut stream) = response.send_response(headers, false) else {
                                 return;
                             };
-                            if status == 0 {
+                            if status == 0 || !payload.is_empty() {
                                 let mut frame = vec![0];
                                 frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
                                 frame.extend_from_slice(&payload);

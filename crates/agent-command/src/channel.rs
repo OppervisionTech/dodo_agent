@@ -24,11 +24,176 @@ pub struct CommandChannel {
     executor: Arc<CommandExecutor>,
 }
 
+/// The wait before the next connect (HU285 D7).
+struct Reconnect {
+    normal: Duration,
+}
+
+impl Reconnect {
+    fn new(_seed: &str) -> Self {
+        Self {
+            normal: Duration::from_secs(1),
+        }
+    }
+
+    /// The wait after an attempt that ended with `outcome`.
+    fn after(&mut self, _agent_id: &str, _outcome: &Result<(), CommandError>) -> Duration {
+        let wait = self.normal;
+        self.normal = (self.normal * 2).min(Duration::from_secs(60));
+        wait
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use prost::Message;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the ERROR and WARN events emitted under it.
+    #[derive(Clone, Default)]
+    struct Levels {
+        errors: Arc<AtomicUsize>,
+        warnings: Arc<AtomicUsize>,
+    }
+
+    impl tracing::Subscriber for Levels {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            match *event.metadata().level() {
+                tracing::Level::ERROR => self.errors.fetch_add(1, Ordering::SeqCst),
+                tracing::Level::WARN => self.warnings.fetch_add(1, Ordering::SeqCst),
+                _ => 0,
+            };
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn reconnects_follow_the_refusal_curve_only_while_refused() {
+        // HU285 AC12 and D7: one ERROR per refusal, the refusal curve while
+        // refused, the normal backoff for anything else.
+        let levels = Levels::default();
+        let around = |wait: Duration, base: u64| {
+            let base = Duration::from_secs(base);
+            wait >= base.mul_f64(0.8) && wait <= base.mul_f64(1.2) + Duration::from_millis(1)
+        };
+        tracing::subscriber::with_default(levels.clone(), || {
+            let mut reconnect = Reconnect::new("agent");
+            let refused = || Err(CommandError::Refused("agent was replaced".into()));
+            let unauthenticated = || Err(CommandError::Unauthenticated("expired".into()));
+            let broken = || Err(CommandError::Transport("stream reset".into()));
+            for base in [30, 60, 120, 240, 480, 900, 900] {
+                let wait = reconnect.after("agent", &refused());
+                assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
+            }
+            // Unauthenticated right after a refusal still counts as one.
+            let wait = reconnect.after("agent", &unauthenticated());
+            assert!(around(wait, 900), "{wait:?}");
+            assert_eq!(levels.errors.load(Ordering::SeqCst), 1);
+            // Any other end: the normal backoff, and the refusal curve resets.
+            assert_eq!(reconnect.after("agent", &broken()), Duration::from_secs(1));
+            assert_eq!(
+                reconnect.after("agent", &unauthenticated()),
+                Duration::from_secs(2)
+            );
+            assert_eq!(reconnect.after("agent", &Ok(())), Duration::from_secs(4));
+            let wait = reconnect.after("agent", &refused());
+            assert!(around(wait, 30), "a new refusal waited {wait:?}");
+        });
+        assert_eq!(
+            levels.errors.load(Ordering::SeqCst),
+            2,
+            "one ERROR per refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_before_the_first_command_is_typed_and_later_ones_are_not() {
+        // HU285 AC12, D7 and SAC4: the status code decides; the message only
+        // travels sanitized. After a command, PermissionDenied may be about a
+        // result, so it is an ordinary transport error.
+        use crate::test_network::Reply;
+        let command = agent_transport::proto::AgentCommand {
+            command_id: "command".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        type Case = (Box<dyn Fn() -> Reply + Send + Sync>, &'static str);
+        let cases: Vec<Case> = vec![
+            (
+                Box::new(|| Reply::TrailersOnly {
+                    status: 7,
+                    message: "agent%20was%20replaced%0Aforged".into(),
+                }),
+                "refused",
+            ),
+            (
+                Box::new(|| Reply::Grpc {
+                    status: 7,
+                    message: String::new(),
+                    payload: vec![],
+                }),
+                "refused",
+            ),
+            (Box::new(|| Reply::Http(403)), "refused"),
+            (
+                Box::new(|| Reply::TrailersOnly {
+                    status: 16,
+                    message: String::new(),
+                }),
+                "unauthenticated",
+            ),
+            (
+                Box::new(move || Reply::Grpc {
+                    status: 7,
+                    message: "result is not a pending command".into(),
+                    payload: command.clone(),
+                }),
+                "transport",
+            ),
+            (
+                Box::new(|| Reply::Grpc {
+                    status: 14,
+                    message: "was replaced by a newer registration on the same host".into(),
+                    payload: vec![],
+                }),
+                "transport",
+            ),
+        ];
+        for (reply, expected) in cases {
+            let server = crate::test_network::grpc_reply(move |_| reply()).await;
+            let config = TransportConfig {
+                endpoint_address: server.address.clone(),
+                tls_enabled: false,
+                ..Default::default()
+            };
+            let channel = CommandChannel::new("agent".into(), config);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), channel.connect_and_run(&cancel))
+                    .await
+                    .expect("the stream must end");
+            let kind = match &result {
+                Err(CommandError::Refused(reason)) => {
+                    assert!(!reason.chars().any(char::is_control), "{reason:?}");
+                    "refused"
+                }
+                Err(CommandError::Unauthenticated(_)) => "unauthenticated",
+                Err(CommandError::Transport(_)) => "transport",
+                _ => "other",
+            };
+            assert_eq!(kind, expected, "{result:?}");
+        }
+    }
 
     #[tokio::test]
     async fn a_mute_server_fails_the_connect_so_the_channel_can_back_off() {
