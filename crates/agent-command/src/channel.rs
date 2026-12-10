@@ -38,40 +38,47 @@ restart it: it registers again and replaces the other registration";
 struct Reconnect {
     normal: Duration,
     refusals: agent_transport::retry::Backoff,
-    refused: bool,
+    /// The current wait while refused.
+    refused: Option<Duration>,
+    credentials: agent_transport::SharedCredentialStatus,
 }
 
 impl Reconnect {
-    fn new(seed: &str, _credentials: agent_transport::SharedCredentialStatus) -> Self {
+    fn new(seed: &str, credentials: agent_transport::SharedCredentialStatus) -> Self {
         Self {
             normal: Duration::from_secs(1),
             refusals: agent_transport::retry::Backoff::new(
                 agent_transport::retry::REFUSAL_CURVE,
                 seed,
             ),
-            refused: false,
+            refused: None,
+            credentials,
         }
     }
 
     /// The wait after an attempt that ended with `outcome`, which it logs:
     /// one ERROR when a refusal starts, a WARN per attempt after that.
+    /// `established` says the server accepted the stream before it ended.
     fn after(
         &mut self,
         agent_id: &str,
-        _established: bool,
+        established: bool,
         outcome: &Result<(), CommandError>,
     ) -> Duration {
         let refusal = match outcome {
             Err(CommandError::Refused(reason)) => Some(("PermissionDenied", reason)),
-            // Right after a refusal, an expired JWT is the same refusal.
-            Err(CommandError::Unauthenticated(reason)) if self.refused => {
+            // During a refusal, or after a refused token refresh, an expired
+            // JWT is the same refusal (review I4).
+            Err(CommandError::Unauthenticated(reason))
+                if self.refused.is_some() || self.credentials.is_refused() =>
+            {
                 Some(("Unauthenticated", reason))
             }
             _ => None,
         };
         if let Some((code, reason)) = refusal {
             let wait = self.refusals.next_wait();
-            if self.refused {
+            if self.refused.is_some() {
                 warn!(
                     agent_id = %agent_id,
                     code = code,
@@ -88,11 +95,31 @@ impl Reconnect {
                     "ingestor refused this agent's CommandStream; {REFUSAL_HELP}"
                 );
             }
-            self.refused = true;
+            self.refused = Some(wait);
             return wait;
         }
-        self.refused = false;
-        self.refusals.reset();
+        if established {
+            // Only a stream the server accepted ends a refusal, and it is
+            // also what resets the normal backoff (review I3).
+            if self.refused.take().is_some() {
+                info!(agent_id = %agent_id, "ingestor accepts this agent's CommandStream again");
+            }
+            self.refusals.reset();
+            self.normal = Duration::from_secs(1);
+        } else if let Some(wait) = self.refused {
+            // Gateway 502/503, connect timeout, network: it says nothing
+            // about the refusal, so the wait stays the same (as the
+            // transport's probes, AC6).
+            if let Err(e) = outcome {
+                warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    next_attempt_secs = wait.as_secs(),
+                    "CommandStream attempt failed while refused; retrying at the same interval"
+                );
+            }
+            return wait;
+        }
         let wait = self.normal;
         self.normal = (self.normal * 2).min(MAX_BACKOFF);
         if let Err(e) = outcome {
@@ -105,6 +132,14 @@ impl Reconnect {
         }
         wait
     }
+}
+
+/// Response headers from a gRPC server, not a gateway's HTTP error page.
+fn answered_by_grpc(headers: &tonic::metadata::MetadataMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"))
 }
 
 /// A status that ended the stream. Before the first command, PermissionDenied
@@ -547,12 +582,15 @@ impl CommandChannel {
             .await
             .map_err(|status| stream_error(&status, false))?;
 
+        // gRPC headers: the server accepted this agent, so the caller ends a
+        // refusal and resets the backoff (HU285 review I3). A gateway's HTTP
+        // error also gets here, without them; its status comes with the
+        // first message.
+        *established = answered_by_grpc(response.metadata());
+        if *established {
+            info!(agent_id = %self.agent_id, "CommandStream established");
+        }
         let mut inbound = response.into_inner();
-
-        // The server accepted this agent: the caller ends a refusal and
-        // resets the backoff (HU285 review I3).
-        *established = true;
-        info!(agent_id = %self.agent_id, "CommandStream established");
 
         let mut delivered = false;
         loop {
