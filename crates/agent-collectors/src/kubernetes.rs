@@ -35,8 +35,9 @@ const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 /// Pod/node resources and cluster state go out once a minute by the clock,
 /// whatever the pass interval; from a minute up, on every pass (HU286 D5).
 const RESOURCES_EVERY: Duration = Duration::from_secs(60);
-/// A pass this close to the minute counts: the check runs after the workload
-/// scan, whose latency varies from pass to pass.
+/// A pass this close to the minute counts. The clock is the start of the
+/// pass (HU286 review I2), so this only covers the tick's imprecision: a pass
+/// starts on its tick give or take the timer and the runtime's scheduling.
 const RESOURCES_SLACK: Duration = Duration::from_secs(1);
 const WORKLOAD_KINDS: [(&str, &str); 3] = [
     ("Deployment", "/apis/apps/v1/deployments?limit=500"),
@@ -1009,8 +1010,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_pass_a_hair_before_the_minute_still_counts() {
-        // One second of slack: the check runs after the workload scan, whose
-        // latency varies from pass to pass.
+        // One second of slack for the tick's imprecision: a pass starts on
+        // its tick give or take the timer and the runtime's scheduling.
         let collector = mock_collector();
         assert!(collector.resources_due(tokio::time::Instant::now()));
         tokio::time::advance(Duration::from_secs(30)).await;
