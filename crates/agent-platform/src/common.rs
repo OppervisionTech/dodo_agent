@@ -879,6 +879,44 @@ mod tests {
         }
     }
 
+    /// A failed fsync after the bytes were written: the final file (fallback)
+    /// stays, since another agent may already have read and used that id; a
+    /// temporary nobody has seen is removed. The error is returned either way.
+    #[cfg(unix)]
+    #[test]
+    fn an_unsynced_final_file_is_kept_and_an_unsynced_temporary_removed() {
+        let final_sync_fails = FileOps {
+            link: |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            sync_file: |path, file| {
+                if path.file_name() == Some(std::ffi::OsStr::new("host-id")) {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    file.sync_all()
+                }
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-unsynced-final");
+        let path = directory.join("host-id");
+        let error = publish_new_file(&path, b"written-id", final_sync_fails).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(std::fs::read(&path).unwrap(), b"written-id");
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let temporary_sync_fails = FileOps {
+            sync_file: |_, _| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-unsynced-temporary");
+        let path = directory.join("host-id");
+        let error = publish_new_file(&path, b"some-id", temporary_sync_fails).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(!path.exists());
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     /// AC3, SAC2, SAC4: a persisted identity that is empty, out of the
     /// DODO_HOST_ID rule, oversized or not UTF-8 stops startup, is left as
     /// it was, and its content never reaches the error message.
