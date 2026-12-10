@@ -42,7 +42,7 @@ struct Reconnect {
 }
 
 impl Reconnect {
-    fn new(seed: &str) -> Self {
+    fn new(seed: &str, _credentials: agent_transport::SharedCredentialStatus) -> Self {
         Self {
             normal: Duration::from_secs(1),
             refusals: agent_transport::retry::Backoff::new(
@@ -55,7 +55,12 @@ impl Reconnect {
 
     /// The wait after an attempt that ended with `outcome`, which it logs:
     /// one ERROR when a refusal starts, a WARN per attempt after that.
-    fn after(&mut self, agent_id: &str, outcome: &Result<(), CommandError>) -> Duration {
+    fn after(
+        &mut self,
+        agent_id: &str,
+        _established: bool,
+        outcome: &Result<(), CommandError>,
+    ) -> Duration {
         let refusal = match outcome {
             Err(CommandError::Refused(reason)) => Some(("PermissionDenied", reason)),
             // Right after a refusal, an expired JWT is the same refusal.
@@ -152,39 +157,107 @@ mod tests {
     #[test]
     fn reconnects_follow_the_refusal_curve_only_while_refused() {
         // HU285 AC12 and D7: one ERROR per refusal, the refusal curve while
-        // refused, the normal backoff for anything else.
+        // refused, the normal backoff for anything else. Review I3: during a
+        // refusal, an attempt that fails for another reason (gateway 502/503,
+        // network) is neutral; only an established stream ends the refusal.
+        // Review I4: after a refused token refresh, Unauthenticated is one.
         let levels = Levels::default();
         let around = |wait: Duration, base: u64| {
             let base = Duration::from_secs(base);
             wait >= base.mul_f64(0.8) && wait <= base.mul_f64(1.2) + Duration::from_millis(1)
         };
+        let credentials = agent_transport::SharedCredentialStatus::default();
         tracing::subscriber::with_default(levels.clone(), || {
-            let mut reconnect = Reconnect::new("agent");
+            let mut reconnect = Reconnect::new("agent", credentials.clone());
             let refused = || Err(CommandError::Refused("agent was replaced".into()));
             let unauthenticated = || Err(CommandError::Unauthenticated("expired".into()));
-            let broken = || Err(CommandError::Transport("stream reset".into()));
+            let broken = || Err(CommandError::Transport("Unavailable: bad gateway".into()));
             for base in [30, 60, 120, 240, 480, 900, 900] {
-                let wait = reconnect.after("agent", &refused());
+                let wait = reconnect.after("agent", false, &refused());
                 assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
+                assert_eq!(
+                    reconnect.after("agent", false, &broken()),
+                    wait,
+                    "a failure that is not a refusal must keep the refusal and its wait"
+                );
             }
-            // Unauthenticated right after a refusal still counts as one.
-            let wait = reconnect.after("agent", &unauthenticated());
+            // Unauthenticated during a refusal still counts as one.
+            let wait = reconnect.after("agent", false, &unauthenticated());
             assert!(around(wait, 900), "{wait:?}");
             assert_eq!(levels.errors.load(Ordering::SeqCst), 1);
-            // Any other end: the normal backoff, and the refusal curve resets.
-            assert_eq!(reconnect.after("agent", &broken()), Duration::from_secs(1));
+            // An established stream ends the refusal and resets both curves,
+            // however it ends later.
             assert_eq!(
-                reconnect.after("agent", &unauthenticated()),
+                reconnect.after("agent", true, &broken()),
+                Duration::from_secs(1)
+            );
+            assert_eq!(
+                reconnect.after("agent", false, &broken()),
                 Duration::from_secs(2)
             );
-            assert_eq!(reconnect.after("agent", &Ok(())), Duration::from_secs(4));
-            let wait = reconnect.after("agent", &refused());
+            // Outside a refusal, Unauthenticated is an expired JWT.
+            assert_eq!(
+                reconnect.after("agent", false, &unauthenticated()),
+                Duration::from_secs(4)
+            );
+            assert_eq!(
+                reconnect.after("agent", true, &Ok(())),
+                Duration::from_secs(1)
+            );
+            // After a refused token refresh, it is a refusal (review I4).
+            credentials.mark_refused();
+            let wait = reconnect.after("agent", false, &unauthenticated());
             assert!(around(wait, 30), "a new refusal waited {wait:?}");
         });
         assert_eq!(
             levels.errors.load(Ordering::SeqCst),
             2,
             "one ERROR per refusal"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_errors_between_refusals_keep_one_refusal() {
+        // HU285 review I3 and M6(c), through run(): a gateway answers 503
+        // between the refusals. Each 503 used to end the refusal: one ERROR
+        // per refusal and a reconnect every few seconds, for good.
+        use crate::test_network::Reply;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let server = crate::test_network::grpc_reply(move |_| {
+            if counted.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+                Reply::TrailersOnly {
+                    status: 7,
+                    message: "agent was replaced".into(),
+                }
+            } else {
+                Reply::Http(503)
+            }
+        })
+        .await;
+        let config = TransportConfig {
+            endpoint_address: server.address.clone(),
+            tls_enabled: false,
+            ..Default::default()
+        };
+        let levels = Levels::default();
+        let _guard = tracing::subscriber::set_default(levels.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(CommandChannel::new("agent".into(), config).run(cancel.clone()));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        cancel.cancel();
+        task.await.unwrap();
+        let connections = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            levels.errors.load(Ordering::SeqCst),
+            1,
+            "one ERROR for the whole refusal ({connections} connections)"
+        );
+        // Waits of 30, 30, 60, 60, ..., 480, 480 s, then 900 s (+-20%):
+        // about 13 attempts in an hour.
+        assert!(
+            (8..=16).contains(&connections),
+            "{connections} connections in an hour"
         );
     }
 
@@ -257,10 +330,12 @@ mod tests {
             };
             let channel = CommandChannel::new("agent".into(), config);
             let cancel = tokio_util::sync::CancellationToken::new();
-            let result =
-                tokio::time::timeout(Duration::from_secs(5), channel.connect_and_run(&cancel))
-                    .await
-                    .expect("the stream must end");
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                channel.connect_and_run(&cancel, &mut false),
+            )
+            .await
+            .expect("the stream must end");
             let kind = match &result {
                 Err(CommandError::Refused(reason)) => {
                     assert!(!reason.chars().any(char::is_control), "{reason:?}");
@@ -296,10 +371,12 @@ mod tests {
         };
         let channel = CommandChannel::new("agent".into(), config);
         let cancel = tokio_util::sync::CancellationToken::new();
-        let result =
-            tokio::time::timeout(Duration::from_secs(15), channel.connect_and_run(&cancel))
-                .await
-                .expect("connect_and_run must give up within the connect deadline");
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            channel.connect_and_run(&cancel, &mut false),
+        )
+        .await
+        .expect("connect_and_run must give up within the connect deadline");
         let Err(CommandError::Transport(message)) = result else {
             panic!("expected a transport error: {result:?}");
         };
@@ -392,7 +469,7 @@ impl CommandChannel {
     /// Run the command channel loop. Reconnects automatically.
     /// Exits only when the cancellation token is triggered.
     pub async fn run(self, cancel: tokio_util::sync::CancellationToken) {
-        let mut reconnect = Reconnect::new(&self.agent_id);
+        let mut reconnect = Reconnect::new(&self.agent_id, self.config.credentials.clone());
 
         loop {
             tokio::select! {
@@ -409,12 +486,13 @@ impl CommandChannel {
             // uninterruptible: tls.rs's connect_timeout bounds it eventually,
             // but shutdown must not have to wait that long — select against
             // cancellation so a shutdown mid-connect returns immediately.
+            let mut established = false;
             let connect_result = tokio::select! {
                 _ = cancel.cancelled() => {
                     info!(agent_id = %self.agent_id, "CommandChannel shutting down mid-connect");
                     return;
                 }
-                result = self.connect_and_run(&cancel) => result,
+                result = self.connect_and_run(&cancel, &mut established) => result,
             };
 
             if connect_result.is_ok() {
@@ -423,7 +501,7 @@ impl CommandChannel {
             if cancel.is_cancelled() {
                 return;
             }
-            let wait = reconnect.after(&self.agent_id, &connect_result);
+            let wait = reconnect.after(&self.agent_id, established, &connect_result);
 
             tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -432,9 +510,12 @@ impl CommandChannel {
         }
     }
 
+    /// One connection. `established` is set once the server accepted the
+    /// stream, whatever ends it later.
     async fn connect_and_run(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
+        established: &mut bool,
     ) -> Result<(), CommandError> {
         let channel = build_grpc_channel(&self.config)
             .await
@@ -468,7 +549,9 @@ impl CommandChannel {
 
         let mut inbound = response.into_inner();
 
-        // Reset backoff on successful connect (done by caller via Ok return)
+        // The server accepted this agent: the caller ends a refusal and
+        // resets the backoff (HU285 review I3).
+        *established = true;
         info!(agent_id = %self.agent_id, "CommandStream established");
 
         let mut delivered = false;
