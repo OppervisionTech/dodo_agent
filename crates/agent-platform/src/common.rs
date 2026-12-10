@@ -67,17 +67,23 @@ pub fn resolve_machine_id(fallback_path: &str) -> PlatformResult<String> {
 /// and the same machine shows up as a new host each time.
 pub const HOST_ID_ENV: &str = "DODO_HOST_ID";
 
-/// A usable operator-provided host id: 1–128 characters of `[A-Za-z0-9._-]`.
+/// The one rule for a host identity that the agent chose or was given
+/// (`DODO_HOST_ID` and the persisted files): 1–128 characters of
+/// `[A-Za-z0-9._-]`. Generated ids are UUIDs and always pass.
+pub(crate) fn is_valid_host_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A usable operator-provided host id (see [`is_valid_host_id`]).
 /// Anything else is ignored (never trusted as an identity) rather than
 /// failing startup over a typo.
 pub(crate) fn host_id_override(value: Option<&str>) -> Option<String> {
     let id = value?.trim();
-    let valid = !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if !valid {
+    if !is_valid_host_id(id) {
         if !id.is_empty() {
             tracing::warn!(
                 env = HOST_ID_ENV,
@@ -119,17 +125,78 @@ fn read_identity(path: &std::path::Path) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// More than any valid identity plus surrounding whitespace: reading stops
+/// here, so a huge file (or a device) at the path costs nothing.
+const MAX_IDENTITY_FILE_BYTES: u64 = 256;
+
 // A missing state file permits first installation; unreadable/corrupt state must
-// never be mistaken for a new physical host.
+// never be mistaken for a new physical host. The file is not followed if it is
+// a symlink, and its content is never echoed: it may not be an identity at all.
 fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(identity) if !identity.trim().is_empty() => Ok(Some(identity.trim().to_string())),
-        Ok(_) => Err(PlatformError::Parse(
-            "persisted host identity is empty".to_string(),
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
     }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(identity_error(path, "a symbolic link (refused)"));
+        }
+        Err(error) => return Err(identity_io_error(path, error)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_IDENTITY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| identity_io_error(path, error))?;
+    if bytes.len() as u64 > MAX_IDENTITY_FILE_BYTES {
+        return Err(identity_error(path, "too large"));
+    }
+    // Not UTF-8 stays an IO error (InvalidData), as before HU287.
+    let text = String::from_utf8(bytes).map_err(|_| {
+        PlatformError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            identity_problem(path, "not UTF-8"),
+        ))
+    })?;
+    let id = text.trim();
+    if id.is_empty() {
+        return Err(identity_error(path, "empty"));
+    }
+    if !is_valid_host_id(id) {
+        return Err(identity_error(
+            path,
+            "not a valid host id (1-128 chars of [A-Za-z0-9._-])",
+        ));
+    }
+    Ok(Some(id.to_string()))
+}
+
+fn identity_problem(path: &std::path::Path, problem: &str) -> String {
+    format!(
+        "persisted host identity {} is {problem}: restore it or set {HOST_ID_ENV}; delete it only if this host never reported (the next start becomes a new host)",
+        path.display()
+    )
+}
+
+fn identity_error(path: &std::path::Path, problem: &str) -> PlatformError {
+    PlatformError::Parse(identity_problem(path, problem))
+}
+
+/// Keeps the kind (callers and tests tell IO from corruption) and adds the path.
+fn identity_io_error(path: &std::path::Path, error: std::io::Error) -> PlatformError {
+    PlatformError::Io(std::io::Error::new(
+        error.kind(),
+        format!(
+            "reading persisted host identity {}: {error}",
+            path.display()
+        ),
+    ))
 }
 
 /// Generate or migrate identity only when its state can actually be persisted.
@@ -680,10 +747,8 @@ mod tests {
                 .to_string();
             assert_eq!(std::fs::read(&path).unwrap(), content, "{case}");
             assert_eq!(leftovers(&directory), Vec::<String>::new(), "{case}");
-            if case != "not-utf8" {
-                assert!(error.contains(path.to_str().unwrap()), "{case}: {error}");
-                assert!(error.contains(HOST_ID_ENV), "{case}: {error}");
-            }
+            assert!(error.contains(path.to_str().unwrap()), "{case}: {error}");
+            assert!(error.contains(HOST_ID_ENV), "{case}: {error}");
             assert!(!error.contains("secret"), "{case}: {error}");
             assert!(!error.contains("shadow"), "{case}: {error}");
             std::fs::remove_dir_all(directory).unwrap();
