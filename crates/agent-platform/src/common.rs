@@ -67,17 +67,23 @@ pub fn resolve_machine_id(fallback_path: &str) -> PlatformResult<String> {
 /// and the same machine shows up as a new host each time.
 pub const HOST_ID_ENV: &str = "DODO_HOST_ID";
 
-/// A usable operator-provided host id: 1–128 characters of `[A-Za-z0-9._-]`.
+/// The one rule for a host identity that the agent chose or was given
+/// (`DODO_HOST_ID` and the persisted files): 1–128 characters of
+/// `[A-Za-z0-9._-]`. Generated ids are UUIDs and always pass.
+pub(crate) fn is_valid_host_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A usable operator-provided host id (see [`is_valid_host_id`]).
 /// Anything else is ignored (never trusted as an identity) rather than
 /// failing startup over a typo.
 pub(crate) fn host_id_override(value: Option<&str>) -> Option<String> {
     let id = value?.trim();
-    let valid = !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if !valid {
+    if !is_valid_host_id(id) {
         if !id.is_empty() {
             tracing::warn!(
                 env = HOST_ID_ENV,
@@ -119,30 +125,324 @@ fn read_identity(path: &std::path::Path) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// More than any valid identity plus surrounding whitespace: reading stops
+/// here, so a huge file (or a device) at the path costs nothing.
+const MAX_IDENTITY_FILE_BYTES: u64 = 256;
+
 // A missing state file permits first installation; unreadable/corrupt state must
-// never be mistaken for a new physical host.
+// never be mistaken for a new physical host. The file is not followed if it is
+// a symlink, and its content is never echoed: it may not be an identity at all.
 fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(identity) if !identity.trim().is_empty() => Ok(Some(identity.trim().to_string())),
-        Ok(_) => Err(PlatformError::Parse(
-            "persisted host identity is empty".to_string(),
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: opening a FIFO without a writer would block forever.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(identity_error(path, "a symbolic link (refused)"));
+        }
+        Err(error) => return Err(identity_io_error(path, error)),
+    };
+    // fstat on the open descriptor: no window between this check and the read.
+    let metadata = file
+        .metadata()
+        .map_err(|error| identity_io_error(path, error))?;
+    if metadata.is_dir() {
+        // Still an IO error, as before HU287.
+        return Err(PlatformError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            identity_problem(
+                path,
+                "a directory, not a file (a container bind mount whose source did not exist creates one)",
+            ),
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(identity_error(path, "not a regular file"));
+    }
+    let bytes = read_bounded(file).map_err(|error| identity_io_error(path, error))?;
+    if bytes.len() as u64 > MAX_IDENTITY_FILE_BYTES {
+        return Err(identity_error(path, "too large"));
+    }
+    // Not UTF-8 stays an IO error (InvalidData), as before HU287.
+    let text = String::from_utf8(bytes).map_err(|_| {
+        PlatformError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            identity_problem(path, "not UTF-8"),
+        ))
+    })?;
+    let id = text.trim();
+    if id.is_empty() {
+        return Err(identity_error(path, "empty"));
+    }
+    if !is_valid_host_id(id) {
+        return Err(identity_error(
+            path,
+            "not a valid host id (1-128 chars of [A-Za-z0-9._-])",
+        ));
+    }
+    Ok(Some(id.to_string()))
+}
+
+/// Reads at most one byte past [`MAX_IDENTITY_FILE_BYTES`]: enough to tell
+/// "too large" apart without consuming the rest.
+fn read_bounded(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_IDENTITY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn identity_problem(path: &std::path::Path, problem: &str) -> String {
+    format!(
+        "persisted host identity {} is {problem}: restore it, or set {HOST_ID_ENV} to this host's previous id; delete it only if this host never reported (the next start becomes a new host)",
+        path.display()
+    )
+}
+
+fn identity_error(path: &std::path::Path, problem: &str) -> PlatformError {
+    PlatformError::Parse(identity_problem(path, problem))
+}
+
+/// Keeps the kind (callers and tests tell IO from corruption) and adds the
+/// path, plus what to look at when the agent's user cannot read the file.
+fn identity_io_error(path: &std::path::Path, error: std::io::Error) -> PlatformError {
+    PlatformError::Io(std::io::Error::new(
+        error.kind(),
+        format!(
+            "reading persisted host identity {}: {error}{}",
+            path.display(),
+            permission_hint(path, &error)
+        ),
+    ))
+}
+
+/// The usual cause: a manual `sudo aegis-agent` created the file as root
+/// with 0600, and the service runs as its own user.
+#[cfg(unix)]
+fn permission_hint(path: &std::path::Path, error: &std::io::Error) -> String {
+    use std::os::unix::fs::MetadataExt;
+    if error.kind() != std::io::ErrorKind::PermissionDenied {
+        return String::new();
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => format!(
+            "; it belongs to uid {} with mode {:04o}: make it readable by the user the agent runs as (a manual run as root creates it root-only)",
+            metadata.uid(),
+            metadata.mode() & 0o7777
+        ),
+        Err(_) => "; make it and its directory readable by the user the agent runs as".to_string(),
     }
 }
 
+#[cfg(not(unix))]
+fn permission_hint(_path: &std::path::Path, _error: &std::io::Error) -> String {
+    String::new()
+}
+
 /// Generate or migrate identity only when its state can actually be persisted.
-/// create_new prevents concurrent first starts from overwriting the winning id.
+/// The id is published without replacing an existing file (see
+/// [`publish_new_file`]): concurrent first starts all end up with the one
+/// identity that was persisted, and none of them reads it half-written.
 fn read_or_generate_persisted(path: &str, legacy: Option<String>) -> PlatformResult<String> {
-    use std::io::Write;
-    if let Some(id) = read_persisted_identity(std::path::Path::new(path))? {
+    read_or_generate_persisted_with(std::path::Path::new(path), legacy, SYSTEM_FILE_OPS)
+}
+
+fn read_or_generate_persisted_with(
+    path: &std::path::Path,
+    legacy: Option<String>,
+    ops: FileOps,
+) -> PlatformResult<String> {
+    if let Some(id) = read_persisted_identity(path)? {
         return Ok(id);
     }
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let id = legacy.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    match publish_new_file(path, id.as_bytes(), ops)? {
+        Published::Created => {
+            // A generated identity lives only as long as this file. In a
+            // container without a volume here, the next recreate is a "new host".
+            tracing::warn!(
+                path = %path.display(),
+                "no machine-id found: generated a host identity; persist this path (volume) or set DODO_HOST_ID so this host keeps one identity across reinstalls"
+            );
+            Ok(id)
+        }
+        Published::AlreadyExists => match read_persisted_identity(path) {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => Err(PlatformError::Parse(
+                "persisted host identity disappeared while initializing".to_string(),
+            )),
+            // Only the in-place fallback leaves this window: the winner has
+            // created the file and not written it yet. Not corruption.
+            Err(_) if is_empty_file(path) => Err(PlatformError::Parse(format!(
+                "persisted host identity {} is still empty: another process on this host is creating it right now; start again in a moment",
+                path.display()
+            ))),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+fn is_empty_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+}
+
+/// Outcome of [`publish_new_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Published {
+    /// This call created the file with the given contents.
+    Created,
+    /// The path already existed; it was left untouched.
+    AlreadyExists,
+}
+
+/// The filesystem calls behind [`publish_new_file`]. Production always uses
+/// [`SYSTEM_FILE_OPS`]; tests swap one call to reach failure branches (link
+/// refused, fsync failing) that a real filesystem does not produce on demand.
+#[derive(Clone, Copy)]
+pub(crate) struct FileOps {
+    link: fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    /// Receives the path too, so a test can fail only the final file.
+    sync_file: fn(&std::path::Path, &std::fs::File) -> std::io::Result<()>,
+    sync_dir: fn(&std::path::Path) -> std::io::Result<()>,
+}
+
+pub(crate) const SYSTEM_FILE_OPS: FileOps = FileOps {
+    link: link_file,
+    sync_file,
+    sync_dir: sync_directory,
+};
+
+fn link_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)
+}
+
+fn sync_file(_path: &std::path::Path, file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+/// Publishes `contents` at `path` only if nothing is there yet. The bytes go
+/// to a private temporary in the same directory and are synced first; then
+/// link(2) makes them appear at `path` in one step, failing with EEXIST
+/// instead of replacing. So no reader ever sees a partial file, and no
+/// writer replaces another's (unlike rename, which replaces on every OS).
+/// The directory is synced afterwards, by the winner and by the loser, so
+/// the name survives a crash; a failure there only warns.
+pub(crate) fn publish_new_file(
+    path: &std::path::Path,
+    contents: &[u8],
+    ops: FileOps,
+) -> std::io::Result<Published> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state file path has no file name",
+        )
+    })?;
+    std::fs::create_dir_all(directory)?;
+    // Unpredictable, and create_new never follows a planted symlink.
+    let temporary = directory.join(format!(
+        ".{}.tmp-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    write_new_private_file(&temporary, contents, ops.sync_file, Unsynced::Remove)?;
+    let linked = (ops.link)(&temporary, path);
+    // The published name keeps the data; the temporary name is not needed
+    // either way. Left behind only if this process dies right here.
+    if let Err(error) = std::fs::remove_file(&temporary) {
+        tracing::debug!(path = %temporary.display(), error = %error, "could not remove temporary state file");
+    }
+    let published = match linked {
+        Ok(()) => Published::Created,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Published::AlreadyExists,
+        Err(error) if link_unsupported(&error) => {
+            // No hard links here: write in place, as before HU287. A
+            // concurrent reader can see the file before its bytes.
+            tracing::warn!(
+                path = %path.display(),
+                errno = error.raw_os_error(),
+                error = %error,
+                "link(2) refused: writing the state file in place, where a concurrent first start may read it before its contents"
+            );
+            match write_new_private_file(path, contents, ops.sync_file, Unsynced::Keep) {
+                Ok(()) => Published::Created,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Published::AlreadyExists
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    // Makes the name durable before anyone uses the id: the winner after
+    // publishing, the loser before trusting the winner's. The file is already
+    // in place and the next start reads it, so a failure here only warns.
+    if let Err(error) = (ops.sync_dir)(directory) {
+        tracing::warn!(
+            path = %directory.display(),
+            error = %error,
+            "could not sync the state directory: a power loss now could lose the new identity file"
+        );
+    }
+    Ok(published)
+}
+
+/// link(2) errnos that mean "no hard links on this filesystem" (vfat,
+/// exFAT, many FUSE mounts). Anything else (EACCES from AppArmor or
+/// SELinux, ENOSPC, EDQUOT, EIO) is a real failure: falling back would
+/// hide it and reopen the race.
+#[cfg(unix)]
+fn link_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == libc::EPERM
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOTSUP
+            || code == libc::ENOSYS
+    )
+}
+
+// The Windows variant is a stub (HU287 D12): keep the in-place fallback.
+#[cfg(not(unix))]
+fn link_unsupported(_error: &std::io::Error) -> bool {
+    true
+}
+
+/// What to do with a file whose bytes were written but whose fsync failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsynced {
+    /// A temporary nobody else has seen.
+    Remove,
+    /// A published file: another process may already have read and used it.
+    Keep,
+}
+
+/// Creates `path` (never an existing file or symlink), owner-only from the
+/// first moment, writes and syncs it. A file this call created but could
+/// not fill is removed so it is never mistaken for a corrupt identity; a
+/// filled one whose fsync failed is handled as `unsynced` says.
+fn write_new_private_file(
+    path: &std::path::Path,
+    contents: &[u8],
+    sync: fn(&std::path::Path, &std::fs::File) -> std::io::Result<()>,
+    unsynced: Unsynced,
+) -> std::io::Result<()> {
+    use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -150,26 +450,29 @@ fn read_or_generate_persisted(path: &str, legacy: Option<String>) -> PlatformRes
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return read_persisted_identity(std::path::Path::new(path))?.ok_or_else(|| {
-                PlatformError::Parse(
-                    "persisted host identity disappeared while initializing".to_string(),
-                )
-            });
-        }
-        Err(error) => return Err(error.into()),
-    };
-    file.write_all(id.as_bytes())?;
-    file.sync_all()?;
-    // A generated identity lives only as long as this file. In a container
-    // without a volume here, the next recreate is a "new host".
-    tracing::warn!(
-        path = path,
-        "no machine-id found: generated a host identity; persist this path (volume) or set DODO_HOST_ID so this host keeps one identity across reinstalls"
-    );
-    Ok(id)
+    let mut file = options.open(path)?;
+    if let Err(error) = file.write_all(contents) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    let synced = sync(path, &file);
+    drop(file);
+    if synced.is_err() && unsynced == Unsynced::Remove {
+        let _ = std::fs::remove_file(path);
+    }
+    synced
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(directory)?.sync_all()
+}
+
+// std cannot open a directory handle on Windows; NTFS journals the metadata.
+#[cfg(not(unix))]
+fn sync_directory(_directory: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// TCP state codes from /proc/net/tcp.
@@ -448,40 +751,645 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fresh_directory(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("dodo-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// Everything left in `directory` besides `host-id` (an orphaned
+    /// temporary, for instance).
+    fn leftovers(directory: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "host-id")
+            .collect()
+    }
+
+    /// HU287 AC1: first starts released together never see a half-written
+    /// identity and all end up with the one that was persisted.
     #[test]
-    fn concurrent_first_starts_never_overwrite_the_winning_identity() {
-        let directory =
-            std::env::temp_dir().join(format!("dodo-host-id-race-{}", uuid::Uuid::new_v4()));
-        let path = directory.join("host-id");
-        let barrier = std::sync::Barrier::new(16);
-        let identities = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..16)
-                .map(|_| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        read_or_generate_persisted(path.to_str().unwrap(), None)
+    fn concurrent_first_starts_all_get_the_persisted_identity() {
+        for round in 0..50 {
+            let directory = fresh_directory("host-id-race");
+            let path = directory.join("host-id");
+            let barrier = std::sync::Barrier::new(16);
+            let outcomes = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            read_or_generate_persisted(path.to_str().unwrap(), None)
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| match handle.join().unwrap() {
-                    Ok(identity) => Some(identity),
-                    // A second process may see the first writer's empty file;
-                    // it fails closed and can retry after initialization.
-                    Err(PlatformError::Parse(_)) => None,
-                    Err(error) => panic!("unexpected state IO failure: {error}"),
-                })
-                .collect::<Vec<_>>()
-        });
-        assert!(!identities.is_empty());
-        let persisted = std::fs::read_to_string(&path).unwrap();
-        assert!(uuid::Uuid::parse_str(&persisted).is_ok());
-        assert!(identities.iter().all(|identity| identity == &persisted));
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let persisted = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                uuid::Uuid::parse_str(&persisted).unwrap().get_version_num(),
+                4
+            );
+            for outcome in outcomes {
+                match outcome {
+                    Ok(identity) => assert_eq!(identity, persisted, "round {round}"),
+                    Err(error) => panic!("round {round}: a concurrent first start failed: {error}"),
+                }
+            }
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "round {round}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// SAC1, SAC5: the bytes are complete and owner-only before the name
+    /// appears, and an existing file is never replaced.
+    #[test]
+    fn publication_is_complete_private_and_never_replaces() {
+        let directory = fresh_directory("publish");
+        let path = directory.join("host-id");
+        // The 0600 checks only prove something if a plain create here would
+        // get a wider mode: a restrictive umask (077) makes them pass anyway.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&directory).unwrap();
+            let control = directory.join("control");
+            std::fs::File::create(&control).unwrap();
+            let mode = std::fs::metadata(&control).unwrap().permissions().mode();
+            std::fs::remove_file(&control).unwrap();
+            if mode & 0o077 == 0 {
+                eprintln!(
+                    "umask is restrictive ({:o}): the 0600 checks below prove nothing here",
+                    mode & 0o777
+                );
+            }
+        }
+        let checked_link = FileOps {
+            link: |temporary, target| {
+                assert_eq!(std::fs::read(temporary).unwrap(), b"first-id");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(temporary).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
+                assert!(!target.exists());
+                std::fs::hard_link(temporary, target)
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let published = publish_new_file(&path, b"first-id", checked_link).unwrap();
+        assert_eq!(published, Published::Created);
         assert_eq!(
-            read_or_generate_persisted(path.to_str().unwrap(), None).unwrap(),
-            persisted
+            publish_new_file(&path, b"second-id", SYSTEM_FILE_OPS).unwrap(),
+            Published::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"first-id");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// AC5: a filesystem without hard links still gets its identity, written
+    /// in place as before, and an existing file still wins.
+    #[cfg(unix)]
+    #[test]
+    fn publication_falls_back_to_writing_in_place_without_hard_links() {
+        let unsupported = FileOps {
+            link: |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-fallback");
+        let path = directory.join("host-id");
+        assert_eq!(
+            publish_new_file(&path, b"fallback-id", unsupported).unwrap(),
+            Published::Created
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"fallback-id");
+        assert_eq!(
+            publish_new_file(&path, b"other-id", unsupported).unwrap(),
+            Published::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"fallback-id");
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Only errnos that mean "no hard links on this filesystem" fall back to
+    /// writing in place; any other link failure (a security module's EACCES,
+    /// a full disk, an IO error) is returned and creates nothing.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unsupported_link_falls_back_to_writing_in_place() {
+        type Link = fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>;
+        let cases: [(i32, Link, bool); 6] = [
+            (
+                libc::EPERM,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                true,
+            ),
+            (
+                libc::EOPNOTSUPP,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+                true,
+            ),
+            (
+                libc::ENOSYS,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
+                true,
+            ),
+            (
+                libc::EACCES,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+                false,
+            ),
+            (
+                libc::ENOSPC,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+                false,
+            ),
+            (
+                libc::EIO,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                false,
+            ),
+        ];
+        for (errno, link, falls_back) in cases {
+            let directory = fresh_directory("publish-link-errno");
+            let path = directory.join("host-id");
+            let outcome = publish_new_file(
+                &path,
+                b"some-id",
+                FileOps {
+                    link,
+                    ..SYSTEM_FILE_OPS
+                },
+            );
+            if falls_back {
+                assert_eq!(outcome.unwrap(), Published::Created, "errno {errno}");
+                assert_eq!(std::fs::read(&path).unwrap(), b"some-id", "errno {errno}");
+            } else {
+                let error = outcome.expect_err("must be returned, not hidden by the fallback");
+                assert_eq!(error.raw_os_error(), Some(errno));
+                assert!(!path.exists(), "errno {errno}");
+            }
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "errno {errno}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// A failed fsync after the bytes were written: the final file (fallback)
+    /// stays, since another agent may already have read and used that id; a
+    /// temporary nobody has seen is removed. The error is returned either way.
+    #[cfg(unix)]
+    #[test]
+    fn an_unsynced_final_file_is_kept_and_an_unsynced_temporary_removed() {
+        let final_sync_fails = FileOps {
+            link: |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            sync_file: |path, file| {
+                if path.file_name() == Some(std::ffi::OsStr::new("host-id")) {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    file.sync_all()
+                }
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-unsynced-final");
+        let path = directory.join("host-id");
+        let error = publish_new_file(&path, b"written-id", final_sync_fails).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(std::fs::read(&path).unwrap(), b"written-id");
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let temporary_sync_fails = FileOps {
+            sync_file: |_, _| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-unsynced-temporary");
+        let path = directory.join("host-id");
+        let error = publish_new_file(&path, b"some-id", temporary_sync_fails).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(!path.exists());
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The loser syncs the directory too before using the winner's id, and a
+    /// failed directory fsync after publishing is only a warning: the file is
+    /// already there and the next start reads the same id.
+    #[test]
+    fn directory_sync_covers_the_loser_and_never_fails_a_published_file() {
+        static DIRECTORY_SYNCS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let counting = FileOps {
+            sync_dir: |directory| {
+                DIRECTORY_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sync_directory(directory)
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-loser-sync");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("host-id");
+        std::fs::write(&path, "winner-id").unwrap();
+        assert_eq!(
+            publish_new_file(&path, b"loser-id", counting).unwrap(),
+            Published::AlreadyExists
+        );
+        assert_eq!(
+            DIRECTORY_SYNCS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the loser must sync the directory before using the winner's id"
         );
         std::fs::remove_dir_all(directory).unwrap();
+
+        let failing = FileOps {
+            sync_dir: |_| Err(std::io::Error::from(std::io::ErrorKind::Other)),
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-dir-sync-fails");
+        let path = directory.join("host-id");
+        assert_eq!(
+            publish_new_file(&path, b"published-id", failing).unwrap(),
+            Published::Created
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"published-id");
+        std::fs::remove_file(&path).unwrap();
+        let id = read_or_generate_persisted_with(&path, None, failing).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// AC3, SAC2, SAC4: a persisted identity that is empty, out of the
+    /// DODO_HOST_ID rule, oversized or not UTF-8 stops startup, is left as
+    /// it was, and its content never reaches the error message.
+    #[test]
+    fn corrupt_persisted_identity_fails_without_rotating_or_echoing_it() {
+        let cases: [(&str, Vec<u8>); 7] = [
+            ("empty", Vec::new()),
+            ("blank", b" \n".to_vec()),
+            ("space", b"secret value".to_vec()),
+            ("slash", b"etc/shadow-line".to_vec()),
+            ("long", "x".repeat(129).into_bytes()),
+            ("oversized", "y".repeat(1 << 20).into_bytes()),
+            ("not-utf8", vec![0xff, 0xfe]),
+        ];
+        for (case, content) in cases {
+            let directory = fresh_directory("host-id-corrupt");
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("host-id");
+            std::fs::write(&path, &content).unwrap();
+            let error = read_or_generate_persisted(path.to_str().unwrap(), None)
+                .expect_err(case)
+                .to_string();
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{case}");
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "{case}");
+            assert!(error.contains(path.to_str().unwrap()), "{case}: {error}");
+            assert!(error.contains(HOST_ID_ENV), "{case}: {error}");
+            assert!(
+                error.contains("this host's previous id"),
+                "{case}: a new id would re-enroll as a new host: {error}"
+            );
+            assert!(!error.contains("secret"), "{case}: {error}");
+            assert!(!error.contains("shadow"), "{case}: {error}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // A directory at the new path (a container bind mount whose source
+        // did not exist creates one) says so.
+        let directory = fresh_directory("host-id-corrupt");
+        let path = directory.join("host-id");
+        std::fs::create_dir_all(&path).unwrap();
+        let error = read_or_generate_persisted(path.to_str().unwrap(), None)
+            .expect_err("directory")
+            .to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("a directory"), "{error}");
+        assert!(error.contains("bind mount"), "{error}");
+        assert!(error.contains(HOST_ID_ENV), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A file the agent cannot read says whose it is and with which mode:
+    /// the usual cause is a manual `sudo aegis-agent` that created it as
+    /// root 0600 while the service runs as its own user. Called directly:
+    /// tests may run as root, which reads it anyway.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_identity_names_owner_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = fresh_directory("host-id-unreadable");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("host-id");
+        std::fs::write(&path, "some-id").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        let error =
+            identity_io_error(&path, std::io::Error::from_raw_os_error(libc::EACCES)).to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains(&format!("uid {owner}")), "{error}");
+        assert!(error.contains("mode 0600"), "{error}");
+        assert!(error.contains("user the agent runs as"), "{error}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// In the in-place fallback, the loser can find the winner's file still
+    /// empty. That is not corruption: say so, and never suggest deleting it.
+    #[test]
+    fn a_still_empty_file_after_losing_the_race_is_not_called_corrupt() {
+        let winner_still_writing = FileOps {
+            link: |_, target| {
+                std::fs::write(target, b"")?;
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("host-id-still-empty");
+        let path = directory.join("host-id");
+        let error = read_or_generate_persisted_with(&path, None, winner_still_writing)
+            .expect_err("an empty file is not an identity")
+            .to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("another process"), "{error}");
+        assert!(!error.contains("delete"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// AC3, SAC3, SAC4: a symlink at the identity path is refused, even
+    /// when its target holds a valid id, and the target is never written.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_identity_is_refused_and_its_target_left_alone() {
+        let directory = fresh_directory("host-id-symlink");
+        std::fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("elsewhere");
+        std::fs::write(&target, "valid-looking-id").unwrap();
+        let path = directory.join("host-id");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let error = read_or_generate_persisted(path.to_str().unwrap(), None)
+            .expect_err("symlink must be refused")
+            .to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(!error.contains("valid-looking-id"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"valid-looking-id");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let missing = directory.join("missing");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&missing, &path).unwrap();
+        assert!(read_or_generate_persisted(path.to_str().unwrap(), None).is_err());
+        assert!(!missing.exists(), "a dangling symlink must not be followed");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// SAC3 on the write side: a symlink already at the destination, dangling
+    /// or not, counts as "already there". It is never followed nor replaced,
+    /// with hard links or with the in-place fallback.
+    #[cfg(unix)]
+    #[test]
+    fn publication_never_follows_a_symlink_at_the_destination() {
+        let link_refused = FileOps {
+            link: |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            ..SYSTEM_FILE_OPS
+        };
+        for (ops, label) in [(SYSTEM_FILE_OPS, "link"), (link_refused, "fallback")] {
+            for dangling in [true, false] {
+                let case = format!("{label}, dangling: {dangling}");
+                let directory = fresh_directory("publish-symlink");
+                std::fs::create_dir_all(&directory).unwrap();
+                let target = directory.join("target");
+                if !dangling {
+                    std::fs::write(&target, "untouched").unwrap();
+                }
+                let path = directory.join("host-id");
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+                assert_eq!(
+                    publish_new_file(&path, b"new-id", ops).unwrap(),
+                    Published::AlreadyExists,
+                    "{case}"
+                );
+                if dangling {
+                    assert!(!target.exists(), "{case}");
+                } else {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"untouched", "{case}");
+                }
+                assert!(
+                    std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{case}"
+                );
+                let mut rest = leftovers(&directory);
+                rest.retain(|name| name != "target");
+                assert_eq!(rest, Vec::<String>::new(), "{case}");
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+    }
+
+    /// SAC3: the create-only open never writes through a symlink and never
+    /// removes what it did not create.
+    #[cfg(unix)]
+    #[test]
+    fn private_file_creation_refuses_an_existing_symlink() {
+        for dangling in [true, false] {
+            let directory = fresh_directory("private-symlink");
+            std::fs::create_dir_all(&directory).unwrap();
+            let target = directory.join("target");
+            if !dangling {
+                std::fs::write(&target, "untouched").unwrap();
+            }
+            let path = directory.join("host-id");
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let error =
+                write_new_private_file(&path, b"new-id", sync_file, Unsynced::Remove).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            if dangling {
+                assert!(!target.exists());
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+            }
+            assert!(std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// SAC4: whatever sits at the path, no more than one byte past the limit
+    /// is consumed.
+    #[test]
+    fn identity_reads_stop_one_byte_past_the_limit() {
+        struct Endless {
+            consumed: usize,
+        }
+        impl std::io::Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let size = buffer.len().min((1 << 20) - self.consumed);
+                buffer[..size].fill(b'y');
+                self.consumed += size;
+                Ok(size)
+            }
+        }
+        let mut reader = Endless { consumed: 0 };
+        let bytes = read_bounded(&mut reader).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_IDENTITY_FILE_BYTES + 1);
+        assert!(reader.consumed as u64 <= MAX_IDENTITY_FILE_BYTES + 1);
+    }
+
+    /// A FIFO (or a device) at the identity path is refused at once instead
+    /// of blocking the open forever, at boot or in the CPU collector.
+    #[cfg(unix)]
+    #[test]
+    fn identity_path_that_is_not_a_regular_file_is_refused_without_blocking() {
+        use std::os::unix::fs::FileTypeExt;
+        let directory = fresh_directory("host-id-fifo");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("host-id");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        std::thread::spawn(move || {
+            let outcome = read_or_generate_persisted(reader_path.to_str().unwrap(), None)
+                .map_err(|error| error.to_string());
+            let _ = sender.send(outcome);
+        });
+        let Ok(outcome) = receiver.recv_timeout(std::time::Duration::from_secs(5)) else {
+            // Release the stuck open (a writer arrives) before failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&path);
+            panic!("opening a FIFO at the identity path blocked for 5 s");
+        };
+        let error = outcome.expect_err("a FIFO is not an identity");
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    const CHILD_PATH_ENV: &str = "DODO_HU287_CHILD_HOST_ID_PATH";
+    const CHILD_READY: &str = "HU287-CHILD-READY";
+    const CHILD_OK: &str = "HU287-CHILD-OK ";
+    const CHILD_ERR: &str = "HU287-CHILD-ERR ";
+
+    /// Child half of AC2, run only when re-executed by the test below: it
+    /// says it is ready, waits for the go byte on stdin and resolves.
+    #[test]
+    #[ignore = "child process of two_processes_starting_together_agree_on_the_identity"]
+    fn identity_child_process() {
+        use std::io::{Read, Write};
+        let Ok(path) = std::env::var(CHILD_PATH_ENV) else {
+            return;
+        };
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "{CHILD_READY}").unwrap();
+        stdout.flush().unwrap();
+        let mut go = [0u8; 1];
+        std::io::stdin().read_exact(&mut go).unwrap();
+        match read_or_generate_persisted(&path, None) {
+            Ok(identity) => writeln!(stdout, "{CHILD_OK}{identity}").unwrap(),
+            Err(error) => writeln!(stdout, "{CHILD_ERR}{error}").unwrap(),
+        }
+        stdout.flush().unwrap();
+    }
+
+    /// HU287 AC2: the card's scenario with real processes. Both children
+    /// report ready before either is released, so they resolve together.
+    #[test]
+    fn two_processes_starting_together_agree_on_the_identity() {
+        use std::io::{BufRead, Read, Write};
+        let executable = std::env::current_exe().unwrap();
+        for round in 0..100 {
+            let directory = fresh_directory("host-id-processes");
+            let path = directory.join("host-id");
+            let mut children: Vec<_> = (0..2)
+                .map(|_| {
+                    std::process::Command::new(&executable)
+                        .args([
+                            "--exact",
+                            "common::tests::identity_child_process",
+                            "--ignored",
+                            "--nocapture",
+                            "--test-threads=1",
+                        ])
+                        .env(CHILD_PATH_ENV, &path)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::inherit())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            let mut readers: Vec<_> = children
+                .iter_mut()
+                .map(|child| std::io::BufReader::new(child.stdout.take().unwrap()))
+                .collect();
+            for reader in &mut readers {
+                let mut seen = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(
+                        reader.read_line(&mut line).unwrap(),
+                        0,
+                        "child exited: {seen}"
+                    );
+                    seen.push_str(&line);
+                    if line.contains(CHILD_READY) {
+                        break;
+                    }
+                }
+            }
+            for child in &mut children {
+                child.stdin.take().unwrap().write_all(b"g").unwrap();
+            }
+            let reports: Vec<String> = readers
+                .iter_mut()
+                .map(|reader| {
+                    let mut rest = String::new();
+                    reader.read_to_string(&mut rest).unwrap();
+                    rest
+                })
+                .collect();
+            for child in &mut children {
+                assert!(child.wait().unwrap().success());
+            }
+            let persisted = std::fs::read_to_string(&path).unwrap();
+            for report in reports {
+                let identity = report
+                    .lines()
+                    .find_map(|line| line.split_once(CHILD_OK).map(|(_, id)| id.to_string()));
+                assert_eq!(
+                    identity.as_deref(),
+                    Some(persisted.as_str()),
+                    "round {round}: {report}"
+                );
+                assert!(!report.contains(CHILD_ERR), "round {round}: {report}");
+            }
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "round {round}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 }

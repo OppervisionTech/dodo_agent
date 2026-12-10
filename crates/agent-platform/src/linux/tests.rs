@@ -596,4 +596,17 @@ fn unreadable_or_corrupt_legacy_state_never_silently_rotates_the_host() {
     fs::write(f.platform.path(LEGACY_HOST_ID_PATH), [0xff, 0xfe]).unwrap();
     assert!(matches!(f.platform.info(), Err(PlatformError::Io(_))));
     assert!(!f.platform.path(FALLBACK_HOST_ID_PATH).exists());
+    // HU287: the legacy file follows the same rule and never follows links.
+    fs::write(f.platform.path(LEGACY_HOST_ID_PATH), "not an id\n").unwrap();
+    assert!(matches!(f.platform.info(), Err(PlatformError::Parse(_))));
+    assert!(!f.platform.path(FALLBACK_HOST_ID_PATH).exists());
+    fs::remove_file(f.platform.path(LEGACY_HOST_ID_PATH)).unwrap();
+    f.write("/srv/elsewhere", "valid-looking-id");
+    symlink(
+        f.platform.path("/srv/elsewhere"),
+        f.platform.path(LEGACY_HOST_ID_PATH),
+    )
+    .unwrap();
+    assert!(f.platform.info().is_err());
+    assert!(!f.platform.path(FALLBACK_HOST_ID_PATH).exists());
 }

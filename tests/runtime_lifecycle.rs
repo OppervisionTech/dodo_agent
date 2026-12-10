@@ -181,20 +181,24 @@ collectors:
         )
     };
     std::fs::write(&config, yaml("")).unwrap();
-    // Its own host identity: without /etc/machine-id both test agents would
-    // first-start the same persisted host-id file at once, and the loser can
-    // read it while still empty (a race older than HU280).
-    let mut process = child(&config)
-        .env("DODO_HOST_ID", "hu280-hot-reload-test-host")
-        .spawn()
-        .unwrap();
+    // Same host identity as the other test's agent: without /etc/machine-id
+    // both may create the persisted host-id at once, and both must boot (HU287).
+    let mut process = child(&config).spawn().unwrap();
     let booted = tokio::time::timeout(Duration::from_secs(20), async {
         while received.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
-    assert!(booted.is_ok(), "no heartbeat after boot");
+    if booted.is_err() {
+        let _ = process.kill().await;
+        let output = process.wait_with_output().await.unwrap();
+        panic!(
+            "no heartbeat after boot: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let heartbeat = received.lock().unwrap()[0].signal_type;
 
     std::fs::write(
