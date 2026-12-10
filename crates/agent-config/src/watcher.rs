@@ -328,13 +328,18 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
+            // The clock alone is not unique: tests start in parallel, and on
+            // a 24 MHz counter (arm64) two of them can read the same tick and
+            // share a file.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "dodo-watcher-{}-{}",
+                "dodo-watcher-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("clock")
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).expect("temp dir");
             Self(dir.join("agent.yaml"))
