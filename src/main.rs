@@ -1125,6 +1125,15 @@ Possible causes: replaced by a newer registration on the same host, agent revoke
 API key revoked or without ingest:write, organization suspended. If it was replaced and should keep \
 monitoring this host, restart it: it registers again and replaces the other registration";
 
+/// The ingestor caches entitlements per replica for 60 s and serves a stale
+/// entry while it revalidates (review I2). A probe refused after a wait this
+/// long may have met a stale entry, so it is checked again once, after
+/// [`RECHECK_AFTER`], before the wait doubles.
+const STALE_ENTRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When a probe that may have met a stale entry is checked again.
+const RECHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(65);
+
 /// Refusal mode of the transport loop (HU285 D3, D4, D5, D8). While the
 /// upstream refuses this agent, live batches are dropped without being sent,
 /// except one probe per wait of the backoff; the disk replay pauses.
@@ -1144,6 +1153,10 @@ struct Refusal {
     /// Token generation at the last refused attempt: an accepted refresh
     /// after it releases a probe at once (review I1).
     generation: u64,
+    /// When the last attempt was refused.
+    last_refused: tokio::time::Instant,
+    /// Whether the next probe is the recheck of a possibly stale refusal.
+    rechecking: bool,
 }
 
 impl TransportRefusal {
@@ -1222,10 +1235,10 @@ impl TransportRefusal {
         state
             .envelopes_refused
             .fetch_add(envelopes as u64, std::sync::atomic::Ordering::Relaxed);
-        let wait = self.backoff.next_wait();
         let generation = self.credentials.generation();
         match self.refusal.as_mut() {
             None => {
+                let wait = self.backoff.next_wait();
                 error!(
                     code = code,
                     reason = reason,
@@ -1238,13 +1251,27 @@ impl TransportRefusal {
                     wait,
                     dropped: envelopes as u64,
                     generation,
+                    last_refused: now,
+                    rechecking: false,
                 });
             }
             Some(refusal) => {
+                // Refused after a long wait: check again once before the
+                // wait doubles (review I2).
+                let stale =
+                    now.saturating_duration_since(refusal.last_refused) >= STALE_ENTRY_AFTER;
+                let wait = if stale && !refusal.rechecking {
+                    refusal.rechecking = true;
+                    RECHECK_AFTER
+                } else {
+                    refusal.rechecking = false;
+                    self.backoff.next_wait()
+                };
                 refusal.dropped += envelopes as u64;
                 refusal.next_probe = now + wait;
                 refusal.wait = wait;
                 refusal.generation = generation;
+                refusal.last_refused = now;
                 warn!(
                     code = code,
                     reason = reason,
