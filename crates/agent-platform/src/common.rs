@@ -133,16 +133,120 @@ fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<Stri
 }
 
 /// Generate or migrate identity only when its state can actually be persisted.
-/// create_new prevents concurrent first starts from overwriting the winning id.
+/// The id is published without replacing an existing file (see
+/// [`publish_new_file`]): concurrent first starts all end up with the one
+/// identity that was persisted, and none of them reads it half-written.
 fn read_or_generate_persisted(path: &str, legacy: Option<String>) -> PlatformResult<String> {
-    use std::io::Write;
-    if let Some(id) = read_persisted_identity(std::path::Path::new(path))? {
+    let path = std::path::Path::new(path);
+    if let Some(id) = read_persisted_identity(path)? {
         return Ok(id);
     }
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let id = legacy.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    match publish_new_file(path, id.as_bytes())? {
+        Published::Created => {
+            // A generated identity lives only as long as this file. In a
+            // container without a volume here, the next recreate is a "new host".
+            tracing::warn!(
+                path = %path.display(),
+                "no machine-id found: generated a host identity; persist this path (volume) or set DODO_HOST_ID so this host keeps one identity across reinstalls"
+            );
+            Ok(id)
+        }
+        Published::AlreadyExists => read_persisted_identity(path)?.ok_or_else(|| {
+            PlatformError::Parse(
+                "persisted host identity disappeared while initializing".to_string(),
+            )
+        }),
+    }
+}
+
+/// Outcome of [`publish_new_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Published {
+    /// This call created the file with the given contents.
+    Created,
+    /// The path already existed; it was left untouched.
+    AlreadyExists,
+}
+
+/// Publishes `contents` at `path` only if nothing is there yet. The bytes go
+/// to a private temporary in the same directory and are synced first; then
+/// link(2) makes them appear at `path` in one step, failing with EEXIST
+/// instead of replacing. So no reader ever sees a partial file, and no
+/// writer replaces another's (unlike rename, which replaces on every OS).
+/// The directory is synced afterwards so the new name survives a crash.
+pub(crate) fn publish_new_file(
+    path: &std::path::Path,
+    contents: &[u8],
+) -> std::io::Result<Published> {
+    publish_new_file_with(path, contents, |from, to| std::fs::hard_link(from, to))
+}
+
+fn publish_new_file_with(
+    path: &std::path::Path,
+    contents: &[u8],
+    link: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<Published> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state file path has no file name",
+        )
+    })?;
+    std::fs::create_dir_all(directory)?;
+    // Unpredictable, and create_new never follows a planted symlink.
+    let temporary = directory.join(format!(
+        ".{}.tmp-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    write_new_private_file(&temporary, contents)?;
+    let linked = link(&temporary, path);
+    // The published name keeps the data; the temporary name is not needed
+    // either way. Left behind only if this process dies right here.
+    if let Err(error) = std::fs::remove_file(&temporary) {
+        tracing::debug!(path = %temporary.display(), error = %error, "could not remove temporary state file");
+    }
+    match linked {
+        Ok(()) => {
+            sync_directory(directory)?;
+            Ok(Published::Created)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(Published::AlreadyExists)
+        }
+        Err(error) => {
+            // Filesystem without hard links: write in place, as before
+            // HU287. A concurrent reader can see the file before its bytes.
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "filesystem refused a hard link: writing the state file in place; concurrent first starts may fail to read it"
+            );
+            match write_new_private_file(path, contents) {
+                Ok(()) => {
+                    sync_directory(directory)?;
+                    Ok(Published::Created)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Ok(Published::AlreadyExists)
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+/// Creates `path` (never an existing file or symlink), owner-only from the
+/// first moment, writes and syncs it. A file this call created but could
+/// not fill is removed so it is never mistaken for a corrupt identity.
+fn write_new_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -150,26 +254,24 @@ fn read_or_generate_persisted(path: &str, legacy: Option<String>) -> PlatformRes
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return read_persisted_identity(std::path::Path::new(path))?.ok_or_else(|| {
-                PlatformError::Parse(
-                    "persisted host identity disappeared while initializing".to_string(),
-                )
-            });
-        }
-        Err(error) => return Err(error.into()),
-    };
-    file.write_all(id.as_bytes())?;
-    file.sync_all()?;
-    // A generated identity lives only as long as this file. In a container
-    // without a volume here, the next recreate is a "new host".
-    tracing::warn!(
-        path = path,
-        "no machine-id found: generated a host identity; persist this path (volume) or set DODO_HOST_ID so this host keeps one identity across reinstalls"
-    );
-    Ok(id)
+    let mut file = options.open(path)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(directory)?.sync_all()
+}
+
+// std cannot open a directory handle on Windows; NTFS journals the metadata.
+#[cfg(not(unix))]
+fn sync_directory(_directory: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// TCP state codes from /proc/net/tcp.
@@ -495,6 +597,63 @@ mod tests {
             assert_eq!(leftovers(&directory), Vec::<String>::new(), "round {round}");
             std::fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    /// SAC1, SAC5: the bytes are complete and owner-only before the name
+    /// appears, and an existing file is never replaced.
+    #[test]
+    fn publication_is_complete_private_and_never_replaces() {
+        let directory = fresh_directory("publish");
+        let path = directory.join("host-id");
+        let published = publish_new_file_with(&path, b"first-id", |temporary, target| {
+            assert_eq!(std::fs::read(temporary).unwrap(), b"first-id");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(temporary).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            assert!(!target.exists());
+            std::fs::hard_link(temporary, target)
+        })
+        .unwrap();
+        assert_eq!(published, Published::Created);
+        assert_eq!(
+            publish_new_file(&path, b"second-id").unwrap(),
+            Published::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"first-id");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// AC5: a filesystem without hard links still gets its identity, written
+    /// in place as before, and an existing file still wins.
+    #[test]
+    fn publication_falls_back_to_writing_in_place_without_hard_links() {
+        let unsupported = |_: &std::path::Path, _: &std::path::Path| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        };
+        let directory = fresh_directory("publish-fallback");
+        let path = directory.join("host-id");
+        assert_eq!(
+            publish_new_file_with(&path, b"fallback-id", unsupported).unwrap(),
+            Published::Created
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"fallback-id");
+        assert_eq!(
+            publish_new_file_with(&path, b"other-id", unsupported).unwrap(),
+            Published::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"fallback-id");
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     const CHILD_PATH_ENV: &str = "DODO_HU287_CHILD_HOST_ID_PATH";
