@@ -284,7 +284,6 @@ config_pull_interval_seconds: 1
 collectors:
   - name: heartbeat
     enabled: true
-    interval_seconds: 30
   - name: memory
     enabled: true
     interval_seconds: {memory}
@@ -314,9 +313,21 @@ collectors:
     })
     .await;
     assert!(booted.is_ok(), "no memory pass after boot");
-    // Let the boot pass flush: what arrived so far is one pass.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let per_pass = metrics();
+    // The boot pass comes in batches of 10: it is whole once two readings
+    // 300 ms apart agree (review M7: a fixed wait could cut a late batch).
+    let mut per_pass = metrics();
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let now = metrics();
+            if now == per_pass {
+                return;
+            }
+            per_pass = now;
+        }
+    })
+    .await;
+    assert!(settled.is_ok(), "the boot pass never settled");
     // AC1: past memory's own 5 s default, the 3600 s from the file holds.
     tokio::time::sleep(Duration::from_secs(6)).await;
     let after_default = metrics();
@@ -354,17 +365,25 @@ collectors:
     assert_eq!(reload["fields"]["retimed"], r#"["memory#0"]"#, "{reload}");
     assert_eq!(reload["fields"]["started"], "[]", "{reload}");
     assert_eq!(reload["fields"]["stopped"], "[]", "{reload}");
-    // D7: the new cadence is logged, with where it came from.
-    assert!(
+    // D7: each cadence is logged, with where it came from (review M2).
+    let interval_set = |key: &str, seconds: u64, source: &str| {
         events.iter().any(|event| {
             let fields = &event["fields"];
             fields["message"] == "collector interval set"
-                && fields["collector"] == "memory#0"
-                && fields["interval_s"] == 1
-                && fields["source"] == "config"
-        }),
-        "{logs}"
+                && fields["collector"] == key
+                && fields["interval_s"] == seconds
+                && fields["source"] == source
+        })
+    };
+    assert!(
+        interval_set("heartbeat#0", 30, "default"),
+        "AC2 at boot: {logs}"
     );
+    assert!(
+        interval_set("memory#0", 3600, "config"),
+        "AC1 at boot: {logs}"
+    );
+    assert!(interval_set("memory#0", 1, "config"), "AC4 retime: {logs}");
 }
 
 #[tokio::test]
