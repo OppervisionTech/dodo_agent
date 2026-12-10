@@ -30,6 +30,12 @@ pub enum Reply {
     TrailersOnly { status: u32, message: String },
     /// A plain HTTP error without `grpc-status`, as a gateway or proxy.
     Http(u16),
+    /// Nothing for `after`, then `reply`: a server that accepted the stream
+    /// and has nothing to send, until a gateway times it out.
+    Late {
+        after: std::time::Duration,
+        reply: Box<Reply>,
+    },
 }
 
 #[allow(dead_code)]
@@ -80,34 +86,36 @@ where
                                     break;
                                 }
                             }
-                            let (status, message, payload) =
-                                match handler(http::Request::from_parts(parts, data)) {
-                                    Reply::Grpc {
-                                        status,
-                                        message,
-                                        payload,
-                                    } => (status, message, payload),
-                                    Reply::TrailersOnly { status, message } => {
-                                        let mut headers = http::Response::builder()
-                                            .status(200)
-                                            .header("content-type", "application/grpc")
-                                            .header("grpc-status", status.to_string());
-                                        if !message.is_empty() {
-                                            headers = headers.header("grpc-message", message);
-                                        }
-                                        let _ =
-                                            response.send_response(headers.body(()).unwrap(), true);
-                                        return;
+                            let mut reply = handler(http::Request::from_parts(parts, data));
+                            while let Reply::Late { after, reply: next } = reply {
+                                tokio::time::sleep(after).await;
+                                reply = *next;
+                            }
+                            let (status, message, payload) = match reply {
+                                Reply::Grpc {
+                                    status,
+                                    message,
+                                    payload,
+                                } => (status, message, payload),
+                                Reply::TrailersOnly { status, message } => {
+                                    let mut headers = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header("grpc-status", status.to_string());
+                                    if !message.is_empty() {
+                                        headers = headers.header("grpc-message", message);
                                     }
-                                    Reply::Http(code) => {
-                                        let headers = http::Response::builder()
-                                            .status(code)
-                                            .body(())
-                                            .unwrap();
-                                        let _ = response.send_response(headers, true);
-                                        return;
-                                    }
-                                };
+                                    let _ = response.send_response(headers.body(()).unwrap(), true);
+                                    return;
+                                }
+                                Reply::Http(code) => {
+                                    let headers =
+                                        http::Response::builder().status(code).body(()).unwrap();
+                                    let _ = response.send_response(headers, true);
+                                    return;
+                                }
+                                Reply::Late { .. } => return,
+                            };
                             let headers = http::Response::builder()
                                 .status(200)
                                 .header("content-type", "application/grpc")

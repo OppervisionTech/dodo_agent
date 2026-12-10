@@ -270,9 +270,11 @@ mod tests {
             }
         })
         .await;
+        // As main.rs sets it for the channel: no deadline on the stream.
         let config = TransportConfig {
             endpoint_address: server.address.clone(),
             tls_enabled: false,
+            timeout_ms: 0,
             ..Default::default()
         };
         let levels = Levels::default();
@@ -293,6 +295,77 @@ mod tests {
         assert!(
             (8..=16).contains(&connections),
             "{connections} connections in an hour"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_the_server_accepted_ends_the_refusal_even_without_commands() {
+        // HU285 review I3: the ingestor sends no headers before the first
+        // command, so an accepted stream may only end, idle, when a gateway
+        // times it out. It still ends the refusal, as gRPC headers do.
+        use crate::test_network::Reply;
+        let refused = || Reply::TrailersOnly {
+            status: 7,
+            message: "agent was replaced".into(),
+        };
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = starts.clone();
+        let server = crate::test_network::grpc_reply(move |_| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(tokio::time::Instant::now());
+            match seen.len() {
+                // Accepted and idle until the gateway gives up.
+                2 => Reply::Late {
+                    after: Duration::from_secs(60),
+                    reply: Box::new(Reply::Http(504)),
+                },
+                // Accepted: gRPC headers, then a status that is not a refusal.
+                4 => Reply::Grpc {
+                    status: 14,
+                    message: "server shutting down".into(),
+                    payload: vec![],
+                },
+                _ => refused(),
+            }
+        })
+        .await;
+        // As main.rs sets it for the channel: no deadline on the stream.
+        let config = TransportConfig {
+            endpoint_address: server.address.clone(),
+            tls_enabled: false,
+            timeout_ms: 0,
+            ..Default::default()
+        };
+        let levels = Levels::default();
+        let _guard = tracing::subscriber::set_default(levels.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(CommandChannel::new("agent".into(), config).run(cancel.clone()));
+        let five = async {
+            while starts.lock().unwrap().len() < 5 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let reached = tokio::time::timeout(Duration::from_secs(3600), five).await;
+        cancel.cancel();
+        task.await.unwrap();
+        let starts = starts.lock().unwrap().clone();
+        assert!(reached.is_ok(), "{} connections in an hour", starts.len());
+        // Each acceptance reset the backoff: 1 s, not a refusal wait.
+        let idle_ended = starts[1] + Duration::from_secs(60);
+        assert!(
+            starts[2] - idle_ended <= Duration::from_secs(2),
+            "after the idle stream: {:?}",
+            starts[2] - idle_ended
+        );
+        assert!(
+            starts[4] - starts[3] <= Duration::from_secs(2),
+            "after the gRPC answer: {:?}",
+            starts[4] - starts[3]
+        );
+        assert_eq!(
+            levels.errors.load(Ordering::SeqCst),
+            3,
+            "one ERROR per refusal, and each acceptance ended one"
         );
     }
 
