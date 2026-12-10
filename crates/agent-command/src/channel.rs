@@ -239,6 +239,13 @@ mod tests {
                 }),
                 "transport",
             ),
+            (
+                Box::new(|| Reply::TrailersOnly {
+                    status: 13,
+                    message: format!("internal%0Alevel=ERROR forged{}", "x".repeat(1000)),
+                }),
+                "transport",
+            ),
         ];
         for (reply, expected) in cases {
             let server = crate::test_network::grpc_reply(move |_| reply()).await;
@@ -259,7 +266,16 @@ mod tests {
                     "refused"
                 }
                 Err(CommandError::Unauthenticated(_)) => "unauthenticated",
-                Err(CommandError::Transport(_)) => "transport",
+                Err(CommandError::Transport(text)) => {
+                    // HU285 review M2: one bounded line, as the refusals.
+                    assert!(!text.contains('\n'), "{text:?}");
+                    assert!(
+                        text.chars().count() <= agent_transport::MAX_SERVER_TEXT_CHARS + 32,
+                        "{} chars",
+                        text.chars().count()
+                    );
+                    "transport"
+                }
                 _ => "other",
             };
             assert_eq!(kind, expected, "{result:?}");

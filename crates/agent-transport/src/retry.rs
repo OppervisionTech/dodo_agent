@@ -270,6 +270,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn server_text_in_the_other_errors_is_one_bounded_line() {
+        // HU285 review M2: NotRetryable and RetryExhausted carried the
+        // server message as it came.
+        let config = RetryConfig {
+            max_retries: 0,
+            base_backoff_ms: 1,
+        };
+        let hostile = format!("bad\nlevel=ERROR forged{}", "x".repeat(1000));
+        for code in [tonic::Code::InvalidArgument, tonic::Code::Unavailable] {
+            let message = hostile.clone();
+            let result = with_retry(&config, "contract", || {
+                std::future::ready(Err(TransportError::Grpc {
+                    code,
+                    message: message.clone(),
+                }))
+            })
+            .await;
+            let text = match result {
+                Err(TransportError::NotRetryable(text)) => text,
+                Err(TransportError::RetryExhausted { last_error, .. }) => last_error,
+                other => panic!("{code:?}: {other:?}"),
+            };
+            assert!(!text.contains('\n'), "{code:?}: {text:?}");
+            assert!(
+                text.chars().count() <= crate::MAX_SERVER_TEXT_CHARS + 64,
+                "{code:?}: {} chars",
+                text.chars().count()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn permission_denied_is_a_refusal_and_the_code_decides_not_the_text() {
         // HU285 D1, D2, SAC4: PermissionDenied used to come back as
         // RetryExhausted, and the batch went to the disk buffer for good.

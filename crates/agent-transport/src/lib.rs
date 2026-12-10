@@ -190,6 +190,23 @@ mod auth_tests {
     }
 
     #[test]
+    fn upstream_text_loses_every_character_that_breaks_or_hides_a_log_line() {
+        // HU285 review M2: besides C0/C1 controls, line and paragraph
+        // separators, bidi and zero-width format characters and whitespace
+        // that is not a plain space.
+        let unsafe_chars = [
+            '\n', '\r', '\t', '\u{0B}', '\u{0C}', '\x1b', '\u{85}', '\u{A0}', '\u{2028}',
+            '\u{2029}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200B}', '\u{200F}',
+            '\u{FEFF}',
+        ];
+        for c in unsafe_chars {
+            let clean = sanitize_server_text(&format!("agent{c}replaced"));
+            assert!(!clean.contains(c), "{c:?} survived: {clean:?}");
+            assert_eq!(clean, "agent replaced", "{c:?}");
+        }
+    }
+
+    #[test]
     fn upstream_text_becomes_one_bounded_line() {
         // HU285 SAC3: a refusal message or a 403 body goes to the log; it must
         // not forge log lines or flood them.
@@ -198,7 +215,9 @@ mod auth_tests {
             "y".repeat(10 * 1024)
         );
         let clean = sanitize_server_text(&hostile);
-        assert!(!clean.chars().any(char::is_control), "{clean:?}");
+        for c in ['\r', '\n', '\x1b', '\t'] {
+            assert!(!clean.contains(c), "{c:?} in {clean:?}");
+        }
         assert!(
             clean.chars().count() <= MAX_SERVER_TEXT_CHARS,
             "{}",
