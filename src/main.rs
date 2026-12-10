@@ -1981,7 +1981,20 @@ mod tests {
             "kafka",
             "redis",
         ];
-        for name in names {
+        // Integrations a variant leaves out (lite has no database clients,
+        // HU286 review M3); every other name must build.
+        let left_out = |name: &str| match name {
+            "otel" => !cfg!(feature = "otel"),
+            "docker" => !cfg!(feature = "docker"),
+            "postgres" => !cfg!(feature = "postgres"),
+            "mongodb" => !cfg!(feature = "mongodb"),
+            "mysql" => !cfg!(feature = "mysql-collector"),
+            "redis" => !cfg!(feature = "redis-collector"),
+            "nginx" => !cfg!(feature = "nginx"),
+            "kafka" => !cfg!(feature = "kafka-collector"),
+            _ => false,
+        };
+        for name in names.into_iter().filter(|name| !left_out(name)) {
             let collector = build_collector(&entry(name, true), &ctx, &redaction)
                 .unwrap_or_else(|| panic!("{name} is not built"));
             let seconds = u32::try_from(collector.interval().as_secs()).expect("seconds");
