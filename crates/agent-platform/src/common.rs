@@ -289,7 +289,8 @@ fn sync_file(_path: &std::path::Path, file: &std::fs::File) -> std::io::Result<(
 /// link(2) makes them appear at `path` in one step, failing with EEXIST
 /// instead of replacing. So no reader ever sees a partial file, and no
 /// writer replaces another's (unlike rename, which replaces on every OS).
-/// The directory is synced afterwards so the new name survives a crash.
+/// The directory is synced afterwards, by the winner and by the loser, so
+/// the name survives a crash; a failure there only warns.
 pub(crate) fn publish_new_file(
     path: &std::path::Path,
     contents: &[u8],
@@ -320,14 +321,9 @@ pub(crate) fn publish_new_file(
     if let Err(error) = std::fs::remove_file(&temporary) {
         tracing::debug!(path = %temporary.display(), error = %error, "could not remove temporary state file");
     }
-    match linked {
-        Ok(()) => {
-            (ops.sync_dir)(directory)?;
-            Ok(Published::Created)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(Published::AlreadyExists)
-        }
+    let published = match linked {
+        Ok(()) => Published::Created,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Published::AlreadyExists,
         Err(error) if link_unsupported(&error) => {
             // No hard links here: write in place, as before HU287. A
             // concurrent reader can see the file before its bytes.
@@ -338,18 +334,26 @@ pub(crate) fn publish_new_file(
                 "link(2) refused: writing the state file in place, where a concurrent first start may read it before its contents"
             );
             match write_new_private_file(path, contents, ops.sync_file, Unsynced::Keep) {
-                Ok(()) => {
-                    (ops.sync_dir)(directory)?;
-                    Ok(Published::Created)
-                }
+                Ok(()) => Published::Created,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Ok(Published::AlreadyExists)
+                    Published::AlreadyExists
                 }
-                Err(error) => Err(error),
+                Err(error) => return Err(error),
             }
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
+    };
+    // Makes the name durable before anyone uses the id: the winner after
+    // publishing, the loser before trusting the winner's. The file is already
+    // in place and the next start reads it, so a failure here only warns.
+    if let Err(error) = (ops.sync_dir)(directory) {
+        tracing::warn!(
+            path = %directory.display(),
+            error = %error,
+            "could not sync the state directory: a power loss now could lose the new identity file"
+        );
     }
+    Ok(published)
 }
 
 /// link(2) errnos that mean "no hard links on this filesystem" (vfat,
