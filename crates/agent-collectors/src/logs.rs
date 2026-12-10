@@ -4,7 +4,8 @@
 //! log format (JSON, logfmt, syslog, plaintext). Extracts trace_id and
 //! span_id when present. Enforces rate limits and truncation.
 //!
-//! Interval: 1 second (streaming approximation via polling).
+//! Interval: 1 second by default (streaming approximation via polling). The
+//! line limit is per second of elapsed time, so it holds at any interval.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +106,24 @@ const MAX_LINE_LENGTH: usize = 16 * 1024;
 /// Default maximum lines per second (rate limit).
 const DEFAULT_MAX_LINES_PER_SEC: usize = 10_000;
 
+/// Least time a pass is budgeted for: the first pass of an instance, and
+/// passes closer than a second, get one second of lines (HU286 D4).
+const MIN_BUDGET_WINDOW: Duration = Duration::from_secs(1);
+
+/// Most time a pass is budgeted for: twice the longest logs interval, so a
+/// skipped pass is covered but a stall does not let minutes of lines through.
+const MAX_BUDGET_WINDOW: Duration = Duration::from_secs(120);
+
+/// Lines a pass may emit: `per_sec` for each second of `elapsed`, kept
+/// between [`MIN_BUDGET_WINDOW`] and [`MAX_BUDGET_WINDOW`].
+fn line_budget(per_sec: usize, elapsed: Option<Duration>) -> usize {
+    let window = elapsed
+        .unwrap_or(MIN_BUDGET_WINDOW)
+        .clamp(MIN_BUDGET_WINDOW, MAX_BUDGET_WINDOW);
+    let lines = (per_sec as u128).saturating_mul(window.as_millis()) / 1_000;
+    usize::try_from(lines).unwrap_or(usize::MAX)
+}
+
 /// Tracked state per log file.
 struct FileState {
     /// Current byte offset in the file.
@@ -129,8 +148,11 @@ pub struct LogsCollector {
     log_path_patterns: Vec<String>,
     /// Per-file offset state for tailing.
     file_states: Mutex<HashMap<String, FileState>>,
-    /// Maximum lines per collection interval.
+    /// Maximum lines per second; a pass may emit this for each second since
+    /// the previous pass (see [`line_budget`]).
     max_lines_per_sec: usize,
+    /// When the previous pass started (tokio clock, so tests can drive it).
+    last_pass: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl LogsCollector {
@@ -148,6 +170,7 @@ impl LogsCollector {
             log_path_patterns: log_paths,
             file_states: Mutex::new(HashMap::new()),
             max_lines_per_sec: max_lines_per_sec.unwrap_or(DEFAULT_MAX_LINES_PER_SEC),
+            last_pass: Mutex::new(None),
         }
     }
 
@@ -357,6 +380,13 @@ impl Collector for LogsCollector {
             let mut envelopes = Vec::new();
             let mut total_lines: usize = 0;
             let mut states = self.file_states.lock().await;
+            let budget = {
+                let now = tokio::time::Instant::now();
+                let mut last = self.last_pass.lock().await;
+                let elapsed = last.map(|at| now.saturating_duration_since(at));
+                *last = Some(now);
+                line_budget(self.max_lines_per_sec, elapsed)
+            };
 
             // Re-expand glob patterns each cycle to pick up new log files
             let resolved_paths = expand_paths(&self.log_path_patterns);
@@ -400,9 +430,10 @@ impl Collector for LogsCollector {
                 let lines: Vec<&str> = new_content.lines().collect();
 
                 for line in lines {
-                    if total_lines >= self.max_lines_per_sec {
+                    if total_lines >= budget {
                         tracing::warn!(
                             limit = self.max_lines_per_sec,
+                            budget,
                             "log rate limit reached, dropping remaining lines"
                         );
                         break;
@@ -603,6 +634,13 @@ mod tests {
         );
         assert_eq!(log.fields.get("pod").map(String::as_str), Some("api-1"));
         assert_eq!(log.fields.get("container").map(String::as_str), Some("api"));
+    }
+
+    #[test]
+    fn a_huge_rate_does_not_overflow_the_budget() {
+        let window = Some(Duration::from_secs(600));
+        assert_eq!(line_budget(usize::MAX, window), usize::MAX);
+        assert_eq!(line_budget(3, Some(Duration::from_millis(1_500))), 4);
     }
 
     /// A collector tailing one empty file in its own temp dir.
