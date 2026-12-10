@@ -1340,4 +1340,78 @@ mod tests {
         );
         supervisor.shutdown().await;
     }
+
+    /// Each pass takes `takes` and records when it started, in ms from `t0`.
+    struct Stalling {
+        takes: Duration,
+        t0: Instant,
+        starts: Arc<std::sync::Mutex<Vec<u128>>>,
+    }
+    impl Collector for Stalling {
+        fn name(&self) -> &str {
+            "stalling"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            let (takes, t0, starts) = (self.takes, self.t0, self.starts.clone());
+            Box::pin(async move {
+                starts
+                    .lock()
+                    .expect("starts")
+                    .push(t0.elapsed().as_millis());
+                tokio::time::sleep(takes).await;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retime_after_a_late_pass_waits_for_the_next_multiple() {
+        // HU286 review round 2: a 20 s pass at a 15 s interval leaves the
+        // pass due at 15 s behind. Raising the interval to 300 s during that
+        // pass used to fire a pass the moment it ended (20 s). The next pass
+        // is now the first multiple still ahead (30 s), then every 300 s.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let t0 = Instant::now();
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = starts.clone();
+        let mut build = move |_: &str| -> Result<Option<Box<dyn Collector>>, String> {
+            Ok(Some(Box::new(Stalling {
+                takes: Duration::from_secs(20),
+                t0,
+                starts: recorded.clone(),
+            })))
+        };
+        supervisor
+            .reconcile(vec![want("kubernetes#0", "a", Some(15))], &mut build)
+            .await
+            .expect("start");
+        tokio::time::sleep_until(t0 + Duration::from_secs(10)).await;
+        let retime = supervisor
+            .reconcile(vec![want("kubernetes#0", "a", Some(300))], &mut build)
+            .await
+            .expect("retime");
+        assert_eq!(retime.retimed, keys(&["kubernetes#0"]), "{retime:?}");
+        let seen = |at_ms: u64| {
+            let starts = starts.clone();
+            async move {
+                tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+                starts.lock().expect("starts").clone()
+            }
+        };
+        assert_eq!(seen(29_500).await, vec![0], "no pass before 30 s");
+        assert_eq!(seen(30_500).await, vec![0, 30_000]);
+        assert_eq!(seen(329_500).await, vec![0, 30_000], "then every 300 s");
+        assert_eq!(seen(330_500).await, vec![0, 30_000, 330_000]);
+        supervisor.shutdown().await;
+    }
 }
