@@ -281,3 +281,13 @@ No experimento, com o código de hoje, 62% das rodadas de 16 threads falharam.
   9. A story dizia que um hard link para arquivo sensível vira erro, mas o `O_NOFOLLOW` não pega hard link. D5 e T5 corrigidos, com o risco residual.
   - Para entrar nos testes, a publicação ganhou o `FileOps` (link, fsync do arquivo e fsync do diretório, trocáveis só nos testes) e o `read_or_generate_persisted_with`, num refactor sem mudança de comportamento.
   - Fora do escopo, card à parte: o chart do `dodo_helm_charts` monta `/var/lib/aegis-agent`, e o `host-id` fica em `/var/lib/aegis`.
+- **2026-12-10, validação no staging (AC7 ok):**
+  - Imagem `sha-0723c4d` no DaemonSet (dodo_gitops#66). O rollout terminou nos 3 nós em cerca de 15 s.
+  - O `/var/lib/aegis` do staging é hostPath e não há `machine-id` no container, então os 3 agents usam o `host-id` persistido, que é o caminho desta HU.
+  - Identidade conferida antes e depois na tabela `agents`, só leitura: `agent_id`, `host_id`, status e `updated_at` idênticos nos 3 agents. O `updated_at` continua o do último cadastro, de 29/11, então não houve recadastro.
+  - Logs dos 3 pods novos:
+    - "agent identity loaded" com o mesmo `agent_id` de antes;
+    - nenhum "generated a host identity" nem recadastro (as linhas de enrollment são só refresh do JWT);
+    - nenhum ERROR nem falha de envio;
+    - os únicos WARN são o rate limit do coletor de logs no boot, como antes.
+  - Em 10 minutos, 0 restarts. O ingestor processou de 126 a 127 lotes por agent, sem rejeição e sem PermissionDenied ou Unauthenticated.
