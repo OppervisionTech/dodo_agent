@@ -322,6 +322,21 @@ fn after(at: Instant, period: Duration) -> Instant {
         .unwrap_or(at)
 }
 
+/// The first `scheduled + n × period` (n ≥ 1) not before `now`: where the
+/// next pass goes after a pass longer than the interval (HU286 D3, review
+/// round 2). An overflow goes to the far future, never to a panic.
+fn next_multiple(scheduled: Instant, period: Duration, now: Instant) -> Instant {
+    let late = now.saturating_duration_since(scheduled).as_nanos();
+    let step = floor(period).as_nanos();
+    let offset = late
+        .div_ceil(step)
+        .max(1)
+        .checked_mul(step)
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .map_or(FAR_FUTURE, Duration::from_nanos);
+    after(scheduled, offset)
+}
+
 /// A ticker whose first tick is at `start`, skipping missed ticks.
 fn ticker(start: Instant, period: Duration) -> Interval {
     let mut ticker = tokio::time::interval_at(start, floor(period));
@@ -358,7 +373,8 @@ async fn stop(running: RunningCollector, grace: std::time::Duration) {
 /// Run a single collector in a loop until the cancellation token fires.
 /// `period_rx` carries the interval; a new value retimes the loop without a
 /// pass at the change: the next pass is one new interval away, but never
-/// later than the pass already due (HU286 D3, review I1).
+/// later than the pass already due (HU286 D3, review I1). After a pass longer
+/// than the interval, the pass due is the next multiple still ahead.
 async fn run_collector(
     collector: Arc<dyn Collector>,
     mut period_rx: watch::Receiver<Duration>,
@@ -449,6 +465,14 @@ async fn run_collector(
                             "collection timed out, will retry next interval"
                         );
                     }
+                }
+
+                // A pass longer than the interval leaves the due time behind:
+                // it moves to the first multiple still ahead, so a retime now
+                // does not fire a pass at once (HU286 D3, review round 2).
+                let now = Instant::now();
+                if next_due < now {
+                    next_due = next_multiple(scheduled, period, now);
                 }
             }
         }
@@ -1339,6 +1363,18 @@ mod tests {
             "passes complete at 10 s"
         );
         supervisor.shutdown().await;
+    }
+
+    #[test]
+    fn the_next_multiple_is_the_first_one_still_ahead() {
+        let t = Instant::now();
+        let p = Duration::from_secs(15);
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        assert_eq!(next_multiple(t, p, at(20_000)), at(30_000));
+        assert_eq!(next_multiple(t, p, at(30_000)), at(30_000));
+        assert_eq!(next_multiple(t, p, at(30_001)), at(45_000));
+        assert_eq!(next_multiple(t, p, t), at(15_000), "at least one period");
+        assert!(next_multiple(t, Duration::MAX, at(1)) > t, "no panic");
     }
 
     /// Each pass takes `takes` and records when it started, in ms from `t0`.
