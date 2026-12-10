@@ -275,6 +275,7 @@ async fn main() -> Result<()> {
         verify_server: config.tls.verify_server,
         api_key: std::env::var("DODO_API_KEY").ok().filter(|k| !k.is_empty()),
         agent_jwt: agent_jwt.clone(),
+        credentials: Default::default(),
     };
 
     // Periodically refresh the short-lived agent JWT (independent of cert
@@ -289,6 +290,7 @@ async fn main() -> Result<()> {
             .to_string();
         let refresh_agent_id = agent_state.agent_id.clone();
         let refresh_token = agent_jwt.clone();
+        let refresh_credentials = transport_config.credentials.clone();
         let refresh_cancel = cancel_token.clone();
         tokio::spawn(async move {
             run_token_refresh(
@@ -297,6 +299,7 @@ async fn main() -> Result<()> {
                 refresh_api_key,
                 refresh_agent_id,
                 refresh_token,
+                refresh_credentials,
                 refresh_cancel,
             )
             .await;
@@ -978,6 +981,7 @@ async fn run_token_refresh(
     api_key: String,
     agent_id: String,
     token: agent_transport::SharedToken,
+    credentials: agent_transport::SharedCredentialStatus,
     cancel: tokio_util::sync::CancellationToken,
 ) {
     if api_key.is_empty() {
@@ -996,6 +1000,7 @@ async fn run_token_refresh(
             )
         },
         &agent_id,
+        &credentials,
         cancel,
         agent_transport::retry::REFUSAL_CURVE,
         agent_transport::retry::FAILURE_CURVE,
@@ -1018,6 +1023,7 @@ keep monitoring this host, restart it: it registers again and replaces the other
 async fn refresh_loop<F, Fut>(
     mut attempt: F,
     seed: &str,
+    credentials: &agent_transport::CredentialStatus,
     cancel: tokio_util::sync::CancellationToken,
     refusal_curve: agent_transport::retry::BackoffCurve,
     failure_curve: agent_transport::retry::BackoffCurve,
@@ -1028,6 +1034,7 @@ async fn refresh_loop<F, Fut>(
     >,
 {
     use agent_transport::enrollment::RefreshError;
+    let _ = credentials;
     let mut refusals = agent_transport::retry::Backoff::new(refusal_curve, seed);
     let mut failures = agent_transport::retry::Backoff::new(failure_curve, seed);
     let mut refused = false;
@@ -1121,6 +1128,8 @@ monitoring this host, restart it: it registers again and replaces the other regi
 struct TransportRefusal {
     backoff: agent_transport::retry::Backoff,
     refusal: Option<Refusal>,
+    #[allow(dead_code)]
+    credentials: agent_transport::SharedCredentialStatus,
 }
 
 /// An ongoing refusal.
@@ -1132,10 +1141,15 @@ struct Refusal {
 }
 
 impl TransportRefusal {
-    fn new(curve: agent_transport::retry::BackoffCurve, seed: &str) -> Self {
+    fn new(
+        curve: agent_transport::retry::BackoffCurve,
+        seed: &str,
+        credentials: agent_transport::SharedCredentialStatus,
+    ) -> Self {
         Self {
             backoff: agent_transport::retry::Backoff::new(curve, seed),
             refusal: None,
+            credentials,
         }
     }
 
@@ -1273,7 +1287,11 @@ async fn run_transport_with(
     agent_state: Arc<agent_core::AgentState>,
     refusal_curve: agent_transport::retry::BackoffCurve,
 ) {
-    let mut refusal = TransportRefusal::new(refusal_curve, &agent_state.agent_id);
+    let mut refusal = TransportRefusal::new(
+        refusal_curve,
+        &agent_state.agent_id,
+        transport_config.credentials.clone(),
+    );
     let grpc_client = agent_transport::grpc_client::GrpcClient::new(transport_config);
 
     // Initialize disk buffer (for offline resilience)
@@ -2500,6 +2518,7 @@ mod tests {
             "synthetic-key".into(),
             "agent".into(),
             token.clone(),
+            Default::default(),
             cancel.clone(),
         )
         .await;
@@ -2509,6 +2528,7 @@ mod tests {
             String::new(),
             "agent".into(),
             token,
+            Default::default(),
             cancel,
         )
         .await;
@@ -2519,12 +2539,30 @@ mod tests {
     async fn refresh_gaps(
         outcomes: Vec<Result<std::time::Duration, agent_transport::enrollment::RefreshError>>,
     ) -> Vec<std::time::Duration> {
+        let attempts = refresh_attempts(outcomes, &Default::default()).await;
+        attempts
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect()
+    }
+
+    /// Runs refresh_loop over scripted outcomes with paused time and returns,
+    /// for each attempt, when it ran and the credential status (refused,
+    /// generation) it found.
+    async fn refresh_attempts(
+        outcomes: Vec<Result<std::time::Duration, agent_transport::enrollment::RefreshError>>,
+        credentials: &agent_transport::CredentialStatus,
+    ) -> Vec<(tokio::time::Instant, bool, u64)> {
         let cancel = CancellationToken::new();
         let script = std::sync::Mutex::new(std::collections::VecDeque::from(outcomes));
         let attempts = std::sync::Mutex::new(Vec::new());
         refresh_loop(
             || {
-                attempts.lock().unwrap().push(tokio::time::Instant::now());
+                attempts.lock().unwrap().push((
+                    tokio::time::Instant::now(),
+                    credentials.is_refused(),
+                    credentials.generation(),
+                ));
                 let next = script.lock().unwrap().pop_front();
                 if next.is_none() {
                     cancel.cancel();
@@ -2533,13 +2571,45 @@ mod tests {
                 async move { outcome }
             },
             "agent",
+            credentials,
             cancel.clone(),
             agent_transport::retry::REFUSAL_CURVE,
             agent_transport::retry::FAILURE_CURVE,
         )
         .await;
-        let attempts = attempts.into_inner().unwrap();
-        attempts.windows(2).map(|pair| pair[1] - pair[0]).collect()
+        attempts.into_inner().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_refresh_tells_the_transport_and_the_channel_what_it_learned() {
+        // HU285 review I1 and I4: a refused refresh marks the credentials as
+        // refused; an accepted one clears that and bumps the generation.
+        use agent_transport::enrollment::RefreshError;
+        let credentials = agent_transport::CredentialStatus::default();
+        let outcomes = vec![
+            Err(RefreshError::Refused("agent is not active".into())),
+            Err(RefreshError::Failed(anyhow::anyhow!("network down"))),
+            Ok(std::time::Duration::from_secs(60)),
+            Err(RefreshError::Refused("agent is not active".into())),
+            Ok(std::time::Duration::from_secs(60)),
+        ];
+        let seen: Vec<(bool, u64)> = refresh_attempts(outcomes, &credentials)
+            .await
+            .into_iter()
+            .map(|(_, refused, generation)| (refused, generation))
+            .collect();
+        // Before each attempt: what the previous ones left.
+        assert_eq!(
+            seen,
+            [
+                (false, 0),
+                (true, 0),
+                (true, 0),
+                (false, 1),
+                (true, 1),
+                (false, 2)
+            ]
+        );
     }
 
     /// Whether `gap` is `base` seconds +-20%.
@@ -2645,6 +2715,7 @@ mod tests {
             "synthetic-key".into(),
             "agent".into(),
             token.clone(),
+            Default::default(),
             cancel.clone(),
         ));
         tokio::time::sleep(std::time::Duration::from_secs(65 * 60)).await;
@@ -2707,6 +2778,7 @@ mod tests {
             "synthetic-key".into(),
             "agent".into(),
             token.clone(),
+            Default::default(),
             cancel.clone(),
         ));
         wait_for(|| token.read().unwrap().as_deref() == Some("refreshed-token")).await;
@@ -2857,7 +2929,11 @@ mod tests {
         // HU285 AC3 with the real curve, AC6 (same wait) and D8 (logs).
         let (logs, _guard) = capture_logs();
         let agent_state = state();
-        let mut refusal = TransportRefusal::new(agent_transport::retry::REFUSAL_CURVE, "agent");
+        let mut refusal = TransportRefusal::new(
+            agent_transport::retry::REFUSAL_CURVE,
+            "agent",
+            Default::default(),
+        );
         let start = tokio::time::Instant::now();
         assert!(refusal.admits(start) && !refusal.is_refused());
         // The next probe falls in [-20%, +20%] of `base` seconds after `now`.
@@ -2887,13 +2963,139 @@ mod tests {
         refusal.refused(now, "Unauthenticated", "token expired", 2, &agent_state);
         probe(&refusal, now, 30);
         assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 17);
+        // An accepted token refresh lets the next batch go as a probe at
+        // once; a refused one waits again (review I1).
+        let soon = now + std::time::Duration::from_secs(1);
+        assert!(!refusal.admits(soon));
+        refusal.credentials.renewed();
+        assert!(
+            refusal.admits(soon),
+            "an accepted refresh must release a probe"
+        );
+        refusal.refused(soon, "PermissionDenied", REPLACED, 0, &agent_state);
+        assert!(!refusal.admits(soon + std::time::Duration::from_secs(1)));
         let errors = logs.at("ERROR");
         assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
         assert!(errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED));
-        assert_eq!(logs.at("WARN").len(), 7, "one WARN per refused probe");
+        assert_eq!(logs.at("WARN").len(), 8, "one WARN per refused probe");
         let infos = logs.at("INFO");
         assert_eq!(infos.len(), 1, "{infos:?}");
         assert!(infos[0].contains("dropped=15"), "{infos:?}");
+    }
+
+    #[tokio::test]
+    async fn after_a_refused_refresh_unauthenticated_is_a_refusal_too() {
+        // HU285 review I4: with the refresh refused and the JWT expired, the
+        // ingestor answers Unauthenticated; outside the refusal mode that
+        // went to disk and to the replay for good.
+        let directory = test_network::Directory::new();
+        let config = buffer(&directory);
+        let ingestor = scripted(|_| test_network::Reply::Http(401)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        for _ in 0..3 {
+            tx.send(vec![envelope()]).await.unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let agent_state = state();
+        let transport_config = transport(&ingestor.server.address);
+        transport_config.credentials.mark_refused();
+        let task = tokio::spawn({
+            let (config, cancel, agent_state) =
+                (config.clone(), cancel.clone(), agent_state.clone());
+            async move {
+                run_transport_with(
+                    &mut rx,
+                    transport_config,
+                    config,
+                    cancel,
+                    agent_state,
+                    curve(30_000, 60_000),
+                )
+                .await
+            }
+        });
+        let handled = eventually(|| {
+            agent_state.envelopes_refused.load(Ordering::Relaxed)
+                + agent_state.envelopes_failed.load(Ordering::Relaxed)
+                == 3
+        })
+        .await;
+        drop(tx);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(handled, "the 3 batches were not handled");
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 3);
+        assert_eq!(agent_state.envelopes_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(ingestor.live_calls().len(), 1);
+        assert!(DiskBuffer::new(&config)
+            .unwrap()
+            .peek(10)
+            .unwrap()
+            .envelopes
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_refresh_releases_a_probe_at_once() {
+        // HU285 review I1: after a reactivation, the refresh and the probe
+        // each waited their own curve, up to twice the 15 min ceiling.
+        let directory = test_network::Directory::new();
+        let config = buffer(&directory);
+        let accepting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open = accepting.clone();
+        let ingestor = scripted(move |call| {
+            if open.load(Ordering::SeqCst) {
+                accept(call)
+            } else {
+                refuse(7)
+            }
+        })
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let cancel = CancellationToken::new();
+        let agent_state = state();
+        let transport_config = transport(&ingestor.server.address);
+        let credentials = transport_config.credentials.clone();
+        let task = tokio::spawn({
+            let (config, cancel, agent_state) =
+                (config.clone(), cancel.clone(), agent_state.clone());
+            async move {
+                run_transport_with(
+                    &mut rx,
+                    transport_config,
+                    config,
+                    cancel,
+                    agent_state,
+                    curve(30_000, 60_000),
+                )
+                .await
+            }
+        });
+        tx.send(vec![envelope()]).await.unwrap();
+        assert!(eventually(|| agent_state.envelopes_refused.load(Ordering::Relaxed) == 1).await);
+        // Refused: the next batch waits for the probe, 30 s away.
+        tx.send(vec![envelope()]).await.unwrap();
+        assert!(eventually(|| agent_state.envelopes_refused.load(Ordering::Relaxed) == 2).await);
+        assert_eq!(ingestor.live_calls().len(), 1);
+        // The agent is reactivated and the refresh is accepted.
+        accepting.store(true, Ordering::SeqCst);
+        credentials.renewed();
+        tx.send(vec![envelope()]).await.unwrap();
+        let sent = eventually(|| agent_state.envelopes_sent.load(Ordering::Relaxed) == 1).await;
+        drop(tx);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            sent,
+            "the batch after an accepted refresh waited for the probe"
+        );
+        assert_eq!(ingestor.live_calls().len(), 2);
     }
 
     #[tokio::test]

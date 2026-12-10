@@ -87,6 +87,45 @@ pub fn sanitize_server_text(text: &str) -> String {
     cut
 }
 
+/// What the token refresh learned about this agent, shared with the
+/// transport loop and the command channel through every clone of a
+/// `TransportConfig` (HU285 review I1, I4).
+#[derive(Debug, Default)]
+pub struct CredentialStatus {
+    /// Bumped by every accepted refresh: a new token.
+    generation: std::sync::atomic::AtomicU64,
+    /// The last refresh was refused (403).
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl CredentialStatus {
+    /// A refresh was accepted: a new token, and the agent is not refused.
+    pub fn renewed(&self) {
+        self.refused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A refresh was refused (403).
+    pub fn mark_refused(&self) {
+        self.refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the last refresh was refused.
+    pub fn is_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many refreshes were accepted.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+pub type SharedCredentialStatus = std::sync::Arc<CredentialStatus>;
+
 /// Shared cell holding the current agent JWT (see `enrollment::refresh_token`).
 /// Read before each gRPC call and swapped in place by the refresh task, so
 /// every clone of a `TransportConfig` (e.g. the command channel's copy) sees
@@ -156,6 +195,8 @@ pub struct TransportConfig {
     /// are configured separately; gateway mTLS enforcement requires deployment
     /// verification. `None` until successful enrollment or proof-based refresh.
     pub agent_jwt: SharedToken,
+    /// What the token refresh learned about this agent (HU285 review I1, I4).
+    pub credentials: SharedCredentialStatus,
 }
 
 impl Default for TransportConfig {
@@ -172,6 +213,7 @@ impl Default for TransportConfig {
             verify_server: true,
             api_key: None,
             agent_jwt: SharedToken::default(),
+            credentials: SharedCredentialStatus::default(),
         }
     }
 }
