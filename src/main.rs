@@ -1041,6 +1041,45 @@ const SHUTDOWN_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs
 /// main()'s 10 s shutdown (HU281).
 const SHUTDOWN_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// Refusal mode of the transport loop (HU285 D3, D4, D5, D8).
+struct TransportRefusal {
+    #[allow(dead_code)]
+    backoff: agent_transport::retry::Backoff,
+}
+
+#[allow(dead_code)]
+impl TransportRefusal {
+    fn new(curve: agent_transport::retry::BackoffCurve, seed: &str) -> Self {
+        Self {
+            backoff: agent_transport::retry::Backoff::new(curve, seed),
+        }
+    }
+
+    fn is_refused(&self) -> bool {
+        false
+    }
+
+    fn admits(&self, _now: tokio::time::Instant) -> bool {
+        true
+    }
+
+    fn drop_batch(&mut self, _envelopes: usize, _state: &agent_core::AgentState) {}
+
+    fn refused(
+        &mut self,
+        _now: tokio::time::Instant,
+        _code: &str,
+        _reason: &str,
+        _envelopes: usize,
+        _state: &agent_core::AgentState,
+    ) {
+    }
+
+    fn failed(&mut self, _now: tokio::time::Instant) {}
+
+    fn accepted(&mut self, _now: tokio::time::Instant) {}
+}
+
 async fn run_transport(
     batch_rx: &mut tokio::sync::mpsc::Receiver<Vec<agent_core::Envelope>>,
     transport_config: agent_transport::TransportConfig,
@@ -1048,6 +1087,28 @@ async fn run_transport(
     cancel_token: CancellationToken,
     agent_state: Arc<agent_core::AgentState>,
 ) {
+    run_transport_with(
+        batch_rx,
+        transport_config,
+        buffer_config,
+        cancel_token,
+        agent_state,
+        agent_transport::retry::REFUSAL_CURVE,
+    )
+    .await
+}
+
+/// The transport loop with the probe curve of a refusal (HU285 D4); tests
+/// pass a short one.
+async fn run_transport_with(
+    batch_rx: &mut tokio::sync::mpsc::Receiver<Vec<agent_core::Envelope>>,
+    transport_config: agent_transport::TransportConfig,
+    buffer_config: agent_transport::buffer::BufferConfig,
+    cancel_token: CancellationToken,
+    agent_state: Arc<agent_core::AgentState>,
+    refusal_curve: agent_transport::retry::BackoffCurve,
+) {
+    let _ = refusal_curve;
     let grpc_client = agent_transport::grpc_client::GrpcClient::new(transport_config);
 
     // Initialize disk buffer (for offline resilience)
@@ -2305,5 +2366,510 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Log lines at INFO and above, captured on this thread (HU285 D8).
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn at(&self, level: &str) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|line| line.trim_start().starts_with(level))
+                .map(String::from)
+                .collect()
+        }
+    }
+
+    fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::prelude::*;
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("info"))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(move || writer.clone()),
+            );
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// Whether `condition` holds within 10 s.
+    async fn eventually(mut condition: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !condition() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// One SubmitBatch the scripted ingestor received.
+    struct Call {
+        /// Position among the calls of its kind (live or replay), from 0.
+        index: usize,
+        /// A disk replay: its envelopes are marked buffered.
+        replay: bool,
+        envelopes: usize,
+    }
+
+    /// An ingestor that answers each SubmitBatch as its script says, and
+    /// records when each live call arrived and how many replays it got.
+    struct Scripted {
+        server: test_network::Server,
+        live: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+        replays: Arc<AtomicUsize>,
+    }
+
+    impl Scripted {
+        fn live_calls(&self) -> Vec<std::time::Instant> {
+            self.live.lock().unwrap().clone()
+        }
+    }
+
+    async fn scripted(
+        script: impl Fn(&Call) -> test_network::Reply + Send + Sync + 'static,
+    ) -> Scripted {
+        let live = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replays = Arc::new(AtomicUsize::new(0));
+        let (seen, replayed) = (live.clone(), replays.clone());
+        let server = test_network::grpc_reply(move |request| {
+            let batch = SubmitBatchRequest::decode(&request.body()[5..]).unwrap();
+            let replay = batch.envelopes.iter().any(|e| e.buffered);
+            let index = if replay {
+                replayed.fetch_add(1, Ordering::SeqCst)
+            } else {
+                let mut seen = seen.lock().unwrap();
+                seen.push(std::time::Instant::now());
+                seen.len() - 1
+            };
+            script(&Call {
+                index,
+                replay,
+                envelopes: batch.envelopes.len(),
+            })
+        })
+        .await;
+        Scripted {
+            server,
+            live,
+            replays,
+        }
+    }
+
+    const REPLACED: &str = "agent was replaced by a newer registration on the same host";
+
+    /// The ingestor's auth check failing: a status without a message body.
+    fn refuse(status: u32) -> test_network::Reply {
+        test_network::Reply::TrailersOnly {
+            status,
+            message: REPLACED.into(),
+        }
+    }
+
+    fn accept(call: &Call) -> test_network::Reply {
+        test_network::Reply::Grpc {
+            status: 0,
+            message: String::new(),
+            payload: SubmitBatchResponse {
+                accepted: call.envelopes as u32,
+                rejected: 0,
+                errors: vec![],
+            }
+            .encode_to_vec(),
+        }
+    }
+
+    /// A short probe curve, so the loop tests run in seconds. The real one
+    /// is checked in refusal_probes_follow_the_curve_and_start_over_after_acceptance.
+    fn curve(initial_ms: u64, max_ms: u64) -> agent_transport::retry::BackoffCurve {
+        agent_transport::retry::BackoffCurve {
+            initial: std::time::Duration::from_millis(initial_ms),
+            max: std::time::Duration::from_millis(max_ms),
+        }
+    }
+
+    #[test]
+    fn refusal_probes_follow_the_curve_and_start_over_after_acceptance() {
+        // HU285 AC3 with the real curve, AC6 (same wait) and D8 (logs).
+        let (logs, _guard) = capture_logs();
+        let agent_state = state();
+        let mut refusal = TransportRefusal::new(agent_transport::retry::REFUSAL_CURVE, "agent");
+        let start = tokio::time::Instant::now();
+        assert!(refusal.admits(start) && !refusal.is_refused());
+        // The next probe falls in [-20%, +20%] of `base` seconds after `now`.
+        let probe = |refusal: &TransportRefusal, now: tokio::time::Instant, base: u64| {
+            let base = std::time::Duration::from_secs(base);
+            let early = now + base.mul_f64(0.8) - std::time::Duration::from_secs(1);
+            let late = now + base.mul_f64(1.2) + std::time::Duration::from_millis(1);
+            assert!(!refusal.admits(early), "probe before {base:?} -20%");
+            assert!(refusal.admits(late), "no probe by {base:?} +20%");
+            late
+        };
+        let mut now = start;
+        refusal.refused(now, "PermissionDenied", REPLACED, 3, &agent_state);
+        assert!(refusal.is_refused());
+        for base in [30, 60, 120, 240, 480, 900, 900] {
+            now = probe(&refusal, now, base);
+            refusal.refused(now, "PermissionDenied", REPLACED, 1, &agent_state);
+        }
+        // A probe that fails for another reason keeps the wait (AC6).
+        refusal.failed(now);
+        now = probe(&refusal, now, 900);
+        refusal.drop_batch(5, &agent_state);
+        refusal.accepted(now);
+        assert!(!refusal.is_refused() && refusal.admits(now));
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 15);
+        // A new refusal starts over at 30 s.
+        refusal.refused(now, "Unauthenticated", "token expired", 2, &agent_state);
+        probe(&refusal, now, 30);
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 17);
+        let errors = logs.at("ERROR");
+        assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
+        assert!(errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED));
+        assert_eq!(logs.at("WARN").len(), 7, "one WARN per refused probe");
+        let infos = logs.at("INFO");
+        assert_eq!(infos.len(), 1, "{infos:?}");
+        assert!(infos[0].contains("dropped=15"), "{infos:?}");
+    }
+
+    #[tokio::test]
+    async fn refused_batches_are_dropped_and_logged_once_until_a_probe_is_accepted() {
+        // HU285 AC1 and AC2.
+        let (logs, _guard) = capture_logs();
+        let directory = test_network::Directory::new();
+        let config = buffer(&directory);
+        let accepting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open = accepting.clone();
+        let ingestor = scripted(move |call| {
+            if open.load(Ordering::SeqCst) {
+                accept(call)
+            } else {
+                refuse(7)
+            }
+        })
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let cancel = CancellationToken::new();
+        let agent_state = state();
+        let task = tokio::spawn({
+            let endpoint = ingestor.server.address.clone();
+            let (config, cancel, agent_state) =
+                (config.clone(), cancel.clone(), agent_state.clone());
+            async move {
+                run_transport_with(
+                    &mut rx,
+                    transport(&endpoint),
+                    config,
+                    cancel,
+                    agent_state,
+                    curve(1000, 2000),
+                )
+                .await
+            }
+        });
+        for _ in 0..20 {
+            tx.send(vec![envelope()]).await.unwrap();
+        }
+        let settled = eventually(|| {
+            tx.capacity() == tx.max_capacity()
+                && agent_state.envelopes_refused.load(Ordering::Relaxed)
+                    + agent_state.envelopes_failed.load(Ordering::Relaxed)
+                    == 20
+        })
+        .await;
+        assert!(settled, "the 20 batches were not handled");
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 20);
+        assert_eq!(agent_state.envelopes_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(agent_state.buffer_used_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            ingestor.live_calls().len(),
+            1,
+            "the other batches wait for the probe"
+        );
+        let errors = logs.at("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED),
+            "{errors:?}"
+        );
+        assert!(logs.at("WARN").is_empty(), "{:?}", logs.at("WARN"));
+
+        accepting.store(true, Ordering::SeqCst);
+        let mut resumed = false;
+        for _ in 0..50 {
+            tx.send(vec![envelope()]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if agent_state.envelopes_sent.load(Ordering::Relaxed) > 0 {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(resumed, "no probe was accepted");
+        let back: Vec<String> = logs
+            .at("INFO")
+            .into_iter()
+            .filter(|line| line.contains("accepts this agent again"))
+            .collect();
+        assert_eq!(back.len(), 1, "{back:?}");
+        assert!(back[0].contains("dropped="), "{back:?}");
+        assert_eq!(logs.at("ERROR").len(), 1);
+        assert!(logs.at("WARN").is_empty(), "{:?}", logs.at("WARN"));
+        drop(tx);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(DiskBuffer::new(&config)
+            .unwrap()
+            .peek(100)
+            .unwrap()
+            .envelopes
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn probes_back_off_and_unauthenticated_counts_as_a_refusal_only_during_one() {
+        // HU285 AC3 (short curve), AC5 and AC6.
+        let directory = test_network::Directory::new();
+        let config = buffer(&directory);
+        let ingestor = scripted(|call| {
+            if call.replay {
+                return accept(call);
+            }
+            match call.index {
+                // Kong refusing an expired JWT: HTTP 401, Unauthenticated.
+                0 | 3 => test_network::Reply::Http(401),
+                1 | 2 | 6 => refuse(7),
+                4 => test_network::Reply::Grpc {
+                    status: 14,
+                    message: String::new(),
+                    payload: vec![],
+                },
+                _ => accept(call),
+            }
+        })
+        .await;
+        let short = curve(400, 1600);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let cancel = CancellationToken::new();
+        let agent_state = state();
+        let task = tokio::spawn({
+            let endpoint = ingestor.server.address.clone();
+            let (config, cancel, agent_state) =
+                (config.clone(), cancel.clone(), agent_state.clone());
+            async move {
+                run_transport_with(
+                    &mut rx,
+                    transport(&endpoint),
+                    config,
+                    cancel,
+                    agent_state,
+                    short,
+                )
+                .await
+            }
+        });
+        let mut fed = 0u64;
+        let started = std::time::Instant::now();
+        while ingestor.live_calls().len() < 8
+            && started.elapsed() < std::time::Duration::from_secs(15)
+        {
+            tx.send(vec![envelope()]).await.unwrap();
+            fed += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(eventually(|| tx.capacity() == tx.max_capacity()).await);
+        drop(tx);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let calls = ingestor.live_calls();
+        assert!(calls.len() >= 8, "{} live calls", calls.len());
+        let mut expected = agent_transport::retry::Backoff::new(short, "agent");
+        let (first, second, third) = (
+            expected.next_wait(),
+            expected.next_wait(),
+            expected.next_wait(),
+        );
+        let now = std::time::Duration::ZERO;
+        let waits = [
+            // 401 outside a refusal: to disk, the next batch goes at once.
+            now, // PermissionDenied: refusal mode.
+            first, second,
+            // 401 during the refusal counts as a refusal: the wait doubles.
+            third, // Unavailable during the refusal: to disk, same wait.
+            third, // Accepted: out of the refusal.
+            now, // A new refusal starts over.
+            first,
+        ];
+        for (i, wait) in waits.iter().enumerate() {
+            let gap = calls[i + 1] - calls[i];
+            assert!(
+                gap + std::time::Duration::from_millis(20) >= *wait
+                    && gap <= *wait + std::time::Duration::from_millis(300),
+                "call {} came {gap:?} after call {i}, expected {wait:?}",
+                i + 1
+            );
+        }
+        assert_eq!(
+            agent_state.envelopes_failed.load(Ordering::Relaxed),
+            2,
+            "the 401 outside the refusal and the Unavailable probe go to disk"
+        );
+        let accepted = calls.len() as u64 - 6;
+        assert_eq!(
+            agent_state.envelopes_refused.load(Ordering::Relaxed),
+            fed - accepted - 2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_pauses_the_replay_and_keeps_the_disk_until_a_probe_is_accepted() {
+        // HU285 AC4.
+        let directory = test_network::Directory::new();
+        let config = buffer(&directory);
+        DiskBuffer::new(&config)
+            .unwrap()
+            .write(&[envelope()])
+            .unwrap();
+        let accepting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let (open, replayed) = (accepting.clone(), delivered.clone());
+        let ingestor = scripted(move |call| {
+            if !open.load(Ordering::SeqCst) {
+                return refuse(7);
+            }
+            if call.replay {
+                replayed.fetch_add(call.envelopes, Ordering::SeqCst);
+            }
+            accept(call)
+        })
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let cancel = CancellationToken::new();
+        let agent_state = state();
+        let task = tokio::spawn({
+            let endpoint = ingestor.server.address.clone();
+            let (config, cancel, agent_state) =
+                (config.clone(), cancel.clone(), agent_state.clone());
+            async move {
+                run_transport_with(
+                    &mut rx,
+                    transport(&endpoint),
+                    config,
+                    cancel,
+                    agent_state,
+                    curve(1000, 2000),
+                )
+                .await
+            }
+        });
+        // The replay at startup is refused; then, past the next replay tick
+        // (5 s), live batches keep coming and are refused.
+        assert!(
+            eventually(|| ingestor.replays.load(Ordering::SeqCst) == 1).await,
+            "no replay at startup"
+        );
+        let refused_at = std::time::Instant::now();
+        while refused_at.elapsed() < std::time::Duration::from_millis(5600) {
+            tx.send(vec![envelope()]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            ingestor.replays.load(Ordering::SeqCst),
+            1,
+            "the replay ran again during the refusal"
+        );
+        assert_eq!(
+            agent_state.envelopes_failed.load(Ordering::Relaxed),
+            0,
+            "a refused batch went to disk"
+        );
+        assert!(agent_state.envelopes_refused.load(Ordering::Relaxed) > 0);
+
+        accepting.store(true, Ordering::SeqCst);
+        let mut recovered = false;
+        for _ in 0..100 {
+            tx.send(vec![envelope()]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if delivered.load(Ordering::SeqCst) == 1 {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "the record on disk was not delivered after the refusal"
+        );
+        drop(tx);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(DiskBuffer::new(&config)
+            .unwrap()
+            .peek(10)
+            .unwrap()
+            .envelopes
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_drain_drops_refused_batches_without_sending_the_rest() {
+        // HU285 AC8.
+        let directory = test_network::Directory::new();
+        let config = buffer(&directory);
+        let ingestor = scripted(|_| refuse(7)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        for _ in 0..3 {
+            tx.send(vec![envelope()]).await.unwrap();
+        }
+        drop(tx);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let agent_state = state();
+        let started = std::time::Instant::now();
+        run_transport_with(
+            &mut rx,
+            transport(&ingestor.server.address),
+            config.clone(),
+            cancel,
+            agent_state.clone(),
+            curve(1000, 2000),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        assert_eq!(
+            ingestor.live_calls().len(),
+            1,
+            "batches were sent after the refusal"
+        );
+        assert_eq!(agent_state.envelopes_refused.load(Ordering::Relaxed), 3);
+        assert_eq!(agent_state.envelopes_failed.load(Ordering::Relaxed), 0);
+        assert!(DiskBuffer::new(&config)
+            .unwrap()
+            .peek(10)
+            .unwrap()
+            .envelopes
+            .is_empty());
     }
 }
