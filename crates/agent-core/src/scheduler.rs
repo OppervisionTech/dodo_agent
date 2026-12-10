@@ -694,9 +694,10 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(pacer.builds["cpu#0"], 1, "the instance is kept");
-        // Next passes at 32 and 47 s: no extra pass at the change.
+        // No extra pass at the change, and the one already due at 20 s is
+        // not pushed back (review I1): passes at 20, 35 and 50 s.
         tokio::time::sleep(Duration::from_secs(44)).await; // now 61 s
-        assert_eq!(pacer.passes("cpu#0"), 6);
+        assert_eq!(pacer.passes("cpu#0"), 7);
         assert_eq!(
             pacer.passes("logs#0"),
             13,
@@ -711,8 +712,9 @@ mod tests {
             .await
             .expect("back to the default");
         assert_eq!(report.retimed, keys(&["cpu#0"]), "{report:?}");
-        tokio::time::sleep(Duration::from_secs(11)).await; // 66 and 71 s
-        assert_eq!(pacer.passes("cpu#0"), 8);
+        // Due at 65 s on the 15 s cadence, sooner than 61 + 5: 65 and 70 s.
+        tokio::time::sleep(Duration::from_secs(11)).await; // now 72 s
+        assert_eq!(pacer.passes("cpu#0"), 9);
 
         let report = supervisor
             .reconcile(
@@ -1222,6 +1224,39 @@ mod tests {
         );
         assert!(back.started.is_empty(), "{back:?}");
         assert_eq!(pacer.builds["cpu#0"], 1);
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_interval_never_postpones_the_pass_already_due() {
+        // HU286 review I1: two writers alternate the heartbeat between 29 and
+        // 30 s every 20 s. Each retime used to move the next pass to "now +
+        // new interval", so after the boot pass none ever ran, well past the
+        // health monitor's 90 s TTL. The next pass is now never later than
+        // the one already due: one at most every 30 s.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut pacer = Pacer::every(30);
+        supervisor
+            .reconcile(vec![want("heartbeat#0", "a", Some(30))], |k| pacer.build(k))
+            .await
+            .expect("start");
+        for i in 0..15 {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let seconds = if i % 2 == 0 { 29 } else { 30 };
+            supervisor
+                .reconcile(vec![want("heartbeat#0", "a", Some(seconds))], |k| {
+                    pacer.build(k)
+                })
+                .await
+                .expect("retime");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await; // t = 301 s
+        assert!(
+            pacer.passes("heartbeat#0") >= 10,
+            "{} passes in 301 s",
+            pacer.passes("heartbeat#0")
+        );
         supervisor.shutdown().await;
     }
 }
