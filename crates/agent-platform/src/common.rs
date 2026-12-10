@@ -933,6 +933,52 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// The loser syncs the directory too before using the winner's id, and a
+    /// failed directory fsync after publishing is only a warning: the file is
+    /// already there and the next start reads the same id.
+    #[test]
+    fn directory_sync_covers_the_loser_and_never_fails_a_published_file() {
+        static DIRECTORY_SYNCS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let counting = FileOps {
+            sync_dir: |directory| {
+                DIRECTORY_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sync_directory(directory)
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-loser-sync");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("host-id");
+        std::fs::write(&path, "winner-id").unwrap();
+        assert_eq!(
+            publish_new_file(&path, b"loser-id", counting).unwrap(),
+            Published::AlreadyExists
+        );
+        assert_eq!(
+            DIRECTORY_SYNCS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the loser must sync the directory before using the winner's id"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let failing = FileOps {
+            sync_dir: |_| Err(std::io::Error::from(std::io::ErrorKind::Other)),
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("publish-dir-sync-fails");
+        let path = directory.join("host-id");
+        assert_eq!(
+            publish_new_file(&path, b"published-id", failing).unwrap(),
+            Published::Created
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"published-id");
+        std::fs::remove_file(&path).unwrap();
+        let id = read_or_generate_persisted_with(&path, None, failing).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     /// AC3, SAC2, SAC4: a persisted identity that is empty, out of the
     /// DODO_HOST_ID rule, oversized or not UTF-8 stops startup, is left as
     /// it was, and its content never reaches the error message.
