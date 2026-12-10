@@ -133,7 +133,6 @@ const MAX_IDENTITY_FILE_BYTES: u64 = 256;
 // never be mistaken for a new physical host. The file is not followed if it is
 // a symlink, and its content is never echoed: it may not be an identity at all.
 fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<String>> {
-    use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -150,10 +149,7 @@ fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<Stri
         }
         Err(error) => return Err(identity_io_error(path, error)),
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_IDENTITY_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| identity_io_error(path, error))?;
+    let bytes = read_bounded(file).map_err(|error| identity_io_error(path, error))?;
     if bytes.len() as u64 > MAX_IDENTITY_FILE_BYTES {
         return Err(identity_error(path, "too large"));
     }
@@ -175,6 +171,17 @@ fn read_persisted_identity(path: &std::path::Path) -> PlatformResult<Option<Stri
         ));
     }
     Ok(Some(id.to_string()))
+}
+
+/// Reads at most one byte past [`MAX_IDENTITY_FILE_BYTES`]: enough to tell
+/// "too large" apart without consuming the rest.
+fn read_bounded(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_IDENTITY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn identity_problem(path: &std::path::Path, problem: &str) -> String {
@@ -204,12 +211,19 @@ fn identity_io_error(path: &std::path::Path, error: std::io::Error) -> PlatformE
 /// [`publish_new_file`]): concurrent first starts all end up with the one
 /// identity that was persisted, and none of them reads it half-written.
 fn read_or_generate_persisted(path: &str, legacy: Option<String>) -> PlatformResult<String> {
-    let path = std::path::Path::new(path);
+    read_or_generate_persisted_with(std::path::Path::new(path), legacy, SYSTEM_FILE_OPS)
+}
+
+fn read_or_generate_persisted_with(
+    path: &std::path::Path,
+    legacy: Option<String>,
+    ops: FileOps,
+) -> PlatformResult<String> {
     if let Some(id) = read_persisted_identity(path)? {
         return Ok(id);
     }
     let id = legacy.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    match publish_new_file(path, id.as_bytes())? {
+    match publish_new_file(path, id.as_bytes(), ops)? {
         Published::Created => {
             // A generated identity lives only as long as this file. In a
             // container without a volume here, the next recreate is a "new host".
@@ -236,6 +250,31 @@ pub(crate) enum Published {
     AlreadyExists,
 }
 
+/// The filesystem calls behind [`publish_new_file`]. Production always uses
+/// [`SYSTEM_FILE_OPS`]; tests swap one call to reach failure branches (link
+/// refused, fsync failing) that a real filesystem does not produce on demand.
+#[derive(Clone, Copy)]
+pub(crate) struct FileOps {
+    link: fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    /// Receives the path too, so a test can fail only the final file.
+    sync_file: fn(&std::path::Path, &std::fs::File) -> std::io::Result<()>,
+    sync_dir: fn(&std::path::Path) -> std::io::Result<()>,
+}
+
+pub(crate) const SYSTEM_FILE_OPS: FileOps = FileOps {
+    link: link_file,
+    sync_file,
+    sync_dir: sync_directory,
+};
+
+fn link_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)
+}
+
+fn sync_file(_path: &std::path::Path, file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
 /// Publishes `contents` at `path` only if nothing is there yet. The bytes go
 /// to a private temporary in the same directory and are synced first; then
 /// link(2) makes them appear at `path` in one step, failing with EEXIST
@@ -245,14 +284,7 @@ pub(crate) enum Published {
 pub(crate) fn publish_new_file(
     path: &std::path::Path,
     contents: &[u8],
-) -> std::io::Result<Published> {
-    publish_new_file_with(path, contents, |from, to| std::fs::hard_link(from, to))
-}
-
-fn publish_new_file_with(
-    path: &std::path::Path,
-    contents: &[u8],
-    link: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    ops: FileOps,
 ) -> std::io::Result<Published> {
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -272,8 +304,8 @@ fn publish_new_file_with(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    write_new_private_file(&temporary, contents)?;
-    let linked = link(&temporary, path);
+    write_new_private_file(&temporary, contents, ops.sync_file)?;
+    let linked = (ops.link)(&temporary, path);
     // The published name keeps the data; the temporary name is not needed
     // either way. Left behind only if this process dies right here.
     if let Err(error) = std::fs::remove_file(&temporary) {
@@ -281,7 +313,7 @@ fn publish_new_file_with(
     }
     match linked {
         Ok(()) => {
-            sync_directory(directory)?;
+            (ops.sync_dir)(directory)?;
             Ok(Published::Created)
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -295,9 +327,9 @@ fn publish_new_file_with(
                 error = %error,
                 "filesystem refused a hard link: writing the state file in place; concurrent first starts may fail to read it"
             );
-            match write_new_private_file(path, contents) {
+            match write_new_private_file(path, contents, ops.sync_file) {
                 Ok(()) => {
-                    sync_directory(directory)?;
+                    (ops.sync_dir)(directory)?;
                     Ok(Published::Created)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -312,7 +344,11 @@ fn publish_new_file_with(
 /// Creates `path` (never an existing file or symlink), owner-only from the
 /// first moment, writes and syncs it. A file this call created but could
 /// not fill is removed so it is never mistaken for a corrupt identity.
-fn write_new_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+fn write_new_private_file(
+    path: &std::path::Path,
+    contents: &[u8],
+    sync: fn(&std::path::Path, &std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -322,7 +358,7 @@ fn write_new_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::R
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    let written = file.write_all(contents).and_then(|()| sync(path, &file));
     drop(file);
     if written.is_err() {
         let _ = std::fs::remove_file(path);
@@ -672,21 +708,24 @@ mod tests {
     fn publication_is_complete_private_and_never_replaces() {
         let directory = fresh_directory("publish");
         let path = directory.join("host-id");
-        let published = publish_new_file_with(&path, b"first-id", |temporary, target| {
-            assert_eq!(std::fs::read(temporary).unwrap(), b"first-id");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(temporary).unwrap().permissions().mode();
-                assert_eq!(mode & 0o777, 0o600);
-            }
-            assert!(!target.exists());
-            std::fs::hard_link(temporary, target)
-        })
-        .unwrap();
+        let checked_link = FileOps {
+            link: |temporary, target| {
+                assert_eq!(std::fs::read(temporary).unwrap(), b"first-id");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(temporary).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
+                assert!(!target.exists());
+                std::fs::hard_link(temporary, target)
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let published = publish_new_file(&path, b"first-id", checked_link).unwrap();
         assert_eq!(published, Published::Created);
         assert_eq!(
-            publish_new_file(&path, b"second-id").unwrap(),
+            publish_new_file(&path, b"second-id", SYSTEM_FILE_OPS).unwrap(),
             Published::AlreadyExists
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"first-id");
@@ -704,18 +743,19 @@ mod tests {
     /// in place as before, and an existing file still wins.
     #[test]
     fn publication_falls_back_to_writing_in_place_without_hard_links() {
-        let unsupported = |_: &std::path::Path, _: &std::path::Path| {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        let unsupported = FileOps {
+            link: |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+            ..SYSTEM_FILE_OPS
         };
         let directory = fresh_directory("publish-fallback");
         let path = directory.join("host-id");
         assert_eq!(
-            publish_new_file_with(&path, b"fallback-id", unsupported).unwrap(),
+            publish_new_file(&path, b"fallback-id", unsupported).unwrap(),
             Published::Created
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"fallback-id");
         assert_eq!(
-            publish_new_file_with(&path, b"other-id", unsupported).unwrap(),
+            publish_new_file(&path, b"other-id", unsupported).unwrap(),
             Published::AlreadyExists
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"fallback-id");
