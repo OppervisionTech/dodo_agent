@@ -24,23 +24,94 @@ pub struct CommandChannel {
     executor: Arc<CommandExecutor>,
 }
 
-/// The wait before the next connect (HU285 D7).
+/// Normal reconnect backoff: 1 s, doubling up to 60 s.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// What a refused CommandStream means, and what to do about it (HU285 D8).
+const REFUSAL_HELP: &str = "remote commands are unavailable until it is accepted again. \
+Possible causes: replaced by a newer registration on the same host, agent revoked/disabled/suspended, \
+API key revoked, organization suspended. If it was replaced and should keep monitoring this host, \
+restart it: it registers again and replaces the other registration";
+
+/// The wait before the next connect (HU285 D7): the refusal curve while the
+/// server refuses this agent, the normal backoff for anything else.
 struct Reconnect {
     normal: Duration,
+    refusals: agent_transport::retry::Backoff,
+    refused: bool,
 }
 
 impl Reconnect {
-    fn new(_seed: &str) -> Self {
+    fn new(seed: &str) -> Self {
         Self {
             normal: Duration::from_secs(1),
+            refusals: agent_transport::retry::Backoff::new(
+                agent_transport::retry::REFUSAL_CURVE,
+                seed,
+            ),
+            refused: false,
         }
     }
 
-    /// The wait after an attempt that ended with `outcome`.
-    fn after(&mut self, _agent_id: &str, _outcome: &Result<(), CommandError>) -> Duration {
+    /// The wait after an attempt that ended with `outcome`, which it logs:
+    /// one ERROR when a refusal starts, a WARN per attempt after that.
+    fn after(&mut self, agent_id: &str, outcome: &Result<(), CommandError>) -> Duration {
+        let refusal = match outcome {
+            Err(CommandError::Refused(reason)) => Some(("PermissionDenied", reason)),
+            // Right after a refusal, an expired JWT is the same refusal.
+            Err(CommandError::Unauthenticated(reason)) if self.refused => {
+                Some(("Unauthenticated", reason))
+            }
+            _ => None,
+        };
+        if let Some((code, reason)) = refusal {
+            let wait = self.refusals.next_wait();
+            if self.refused {
+                warn!(
+                    agent_id = %agent_id,
+                    code = code,
+                    reason = %reason,
+                    next_attempt_secs = wait.as_secs(),
+                    "CommandStream still refused"
+                );
+            } else {
+                error!(
+                    agent_id = %agent_id,
+                    code = code,
+                    reason = %reason,
+                    next_attempt_secs = wait.as_secs(),
+                    "ingestor refused this agent's CommandStream; {REFUSAL_HELP}"
+                );
+            }
+            self.refused = true;
+            return wait;
+        }
+        self.refused = false;
+        self.refusals.reset();
         let wait = self.normal;
-        self.normal = (self.normal * 2).min(Duration::from_secs(60));
+        self.normal = (self.normal * 2).min(MAX_BACKOFF);
+        if let Err(e) = outcome {
+            warn!(
+                agent_id = %agent_id,
+                error = %e,
+                backoff_s = wait.as_secs(),
+                "CommandStream error, reconnecting"
+            );
+        }
         wait
+    }
+}
+
+/// A status that ended the stream. Before the first command, PermissionDenied
+/// and Unauthenticated are about this agent's identity, so the code decides
+/// and the message only travels sanitized (HU285 D1, D7). After a command,
+/// they may be about a result, so they are ordinary transport errors.
+fn stream_error(status: &tonic::Status, delivered: bool) -> CommandError {
+    let reason = || agent_transport::sanitize_server_text(status.message());
+    match status.code() {
+        tonic::Code::PermissionDenied if !delivered => CommandError::Refused(reason()),
+        tonic::Code::Unauthenticated if !delivered => CommandError::Unauthenticated(reason()),
+        _ => CommandError::Transport(status.to_string()),
     }
 }
 
@@ -304,8 +375,7 @@ impl CommandChannel {
     /// Run the command channel loop. Reconnects automatically.
     /// Exits only when the cancellation token is triggered.
     pub async fn run(self, cancel: tokio_util::sync::CancellationToken) {
-        let mut backoff = Duration::from_secs(1);
-        const MAX_BACKOFF: Duration = Duration::from_secs(60);
+        let mut reconnect = Reconnect::new(&self.agent_id);
 
         loop {
             tokio::select! {
@@ -330,32 +400,18 @@ impl CommandChannel {
                 result = self.connect_and_run(&cancel) => result,
             };
 
-            match connect_result {
-                Ok(()) => {
-                    info!(agent_id = %self.agent_id, "CommandStream closed cleanly");
-                    if cancel.is_cancelled() {
-                        return;
-                    }
-                }
-                Err(e) => {
-                    if cancel.is_cancelled() {
-                        return;
-                    }
-                    warn!(
-                        agent_id = %self.agent_id,
-                        error = %e,
-                        backoff_s = backoff.as_secs(),
-                        "CommandStream error, reconnecting"
-                    );
-                }
+            if connect_result.is_ok() {
+                info!(agent_id = %self.agent_id, "CommandStream closed cleanly");
             }
+            if cancel.is_cancelled() {
+                return;
+            }
+            let wait = reconnect.after(&self.agent_id, &connect_result);
 
-            // Exponential backoff before reconnect
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(backoff) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
-            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
 
@@ -391,19 +447,21 @@ impl CommandChannel {
         let response = client
             .command_stream(request)
             .await
-            .map_err(|e| CommandError::Transport(e.to_string()))?;
+            .map_err(|status| stream_error(&status, false))?;
 
         let mut inbound = response.into_inner();
 
         // Reset backoff on successful connect (done by caller via Ok return)
         info!(agent_id = %self.agent_id, "CommandStream established");
 
+        let mut delivered = false;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 result = inbound.message() => {
                     match result {
                         Ok(Some(cmd)) => {
+                            delivered = true;
                             let agent_id = self.agent_id.clone();
                             let executor = self.executor.clone();
                             let tx = result_tx.clone();
@@ -438,8 +496,8 @@ impl CommandChannel {
                             info!(agent_id = %self.agent_id, "CommandStream server closed");
                             return Ok(());
                         }
-                        Err(e) => {
-                            return Err(CommandError::Transport(e.to_string()));
+                        Err(status) => {
+                            return Err(stream_error(&status, delivered));
                         }
                     }
                 }
