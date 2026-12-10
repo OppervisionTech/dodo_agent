@@ -311,6 +311,17 @@ fn floor(period: Duration) -> Duration {
     }
 }
 
+/// About 30 years: where a deadline goes when `at + period` overflows.
+const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+
+/// `at + period`, or a far-future instant when the sum overflows: no
+/// interval, however large, turns into a panic (HU286 review M4).
+fn after(at: Instant, period: Duration) -> Instant {
+    at.checked_add(period)
+        .or_else(|| at.checked_add(FAR_FUTURE))
+        .unwrap_or(at)
+}
+
 /// A ticker whose first tick is at `start`, skipping missed ticks.
 fn ticker(start: Instant, period: Duration) -> Interval {
     let mut ticker = tokio::time::interval_at(start, floor(period));
@@ -384,7 +395,7 @@ async fn run_collector(
                 let next = floor(*period_rx.borrow_and_update());
                 if next != period {
                     period = next;
-                    interval = ticker(Instant::now() + period, period);
+                    interval = ticker(after(Instant::now(), period), period);
                 }
             }
 
