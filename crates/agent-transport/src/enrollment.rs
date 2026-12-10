@@ -219,10 +219,11 @@ pub async fn enroll_if_needed(
             // registration on the host, or revoked). Enrolling again with the
             // API key and the same key pair reactivates it instead of leaving
             // the pod crash-looping; a revoked agent is still refused there.
-            Err(e) if e.to_string().contains("403") => {
-                warn!(error = %e, "token refresh refused — enrolling again");
+            // Only at boot: never while running (HU285 D9).
+            Err(RefreshError::Refused(reason)) => {
+                warn!(reason = %reason, "token refresh refused — enrolling again");
             }
-            Err(e) => return Err(e.into()),
+            Err(RefreshError::Failed(e)) => return Err(e),
         }
     }
 
@@ -300,6 +301,23 @@ pub enum RefreshError {
     /// or a local error building the proof.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
+}
+
+/// Most of a refusal body read for the log (HU285 D8).
+const MAX_REFUSAL_BODY: usize = 512;
+
+/// The start of a refusal body, at most [`MAX_REFUSAL_BODY`] bytes read,
+/// as one bounded log line.
+async fn refusal_body(mut resp: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_REFUSAL_BODY {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    body.truncate(MAX_REFUSAL_BODY);
+    crate::sanitize_server_text(&String::from_utf8_lossy(&body))
 }
 
 /// Derives the `/v1/token/refresh` URL from the `/v1/enroll` URL, since both
@@ -394,6 +412,10 @@ pub async fn refresh_token(
         .await
         .context("sending token refresh request")?;
 
+    // The status decides, never the body (HU285 D1).
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(RefreshError::Refused(refusal_body(resp).await));
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         return Err(RefreshError::Failed(anyhow::anyhow!(

@@ -1003,7 +1003,18 @@ async fn run_token_refresh(
     .await
 }
 
-/// The refresh schedule, apart from the HTTP call so tests can drive it.
+/// What a refused token refresh means, and what to do about it (HU285 D8).
+const REFRESH_REFUSAL_HELP: &str = "the agent keeps its current token until it expires; \
+after that the ingestor refuses its telemetry, which is discarded. Possible causes: replaced by a \
+newer registration on the same host, agent revoked/disabled/suspended, API key revoked or without \
+ingest:write, organization suspended, host clock more than 60 s off. If it was replaced and should \
+keep monitoring this host, restart it: it registers again and replaces the other registration";
+
+/// The refresh schedule (HU285 D6), apart from the HTTP call so tests can
+/// drive it: accepted, the next one when the server says (45 min); refused
+/// (403), the refusal curve (30 s up to 15 min); any other failure, the
+/// failure curve (30 s up to 2 min). Each curve starts over on success.
+/// Never enrolls again: that only happens at boot (HU285 D9).
 async fn refresh_loop<F, Fut>(
     mut attempt: F,
     seed: &str,
@@ -1016,15 +1027,48 @@ async fn refresh_loop<F, Fut>(
         Output = Result<std::time::Duration, agent_transport::enrollment::RefreshError>,
     >,
 {
-    let _ = (seed, refusal_curve, failure_curve);
-    const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+    use agent_transport::enrollment::RefreshError;
+    let mut refusals = agent_transport::retry::Backoff::new(refusal_curve, seed);
+    let mut failures = agent_transport::retry::Backoff::new(failure_curve, seed);
+    let mut refused = false;
 
     loop {
         let sleep_for = match attempt().await {
-            Ok(interval) => interval,
-            Err(e) => {
-                warn!(error = %e, "agent JWT refresh failed — retrying shortly");
-                RETRY_BACKOFF
+            Ok(interval) => {
+                if refused {
+                    info!("agent JWT refresh accepted again");
+                }
+                refused = false;
+                refusals.reset();
+                failures.reset();
+                interval
+            }
+            Err(RefreshError::Refused(reason)) => {
+                let wait = refusals.next_wait();
+                if refused {
+                    warn!(
+                        reason = %reason,
+                        next_attempt_secs = wait.as_secs(),
+                        "agent JWT refresh still refused (403)"
+                    );
+                } else {
+                    error!(
+                        reason = %reason,
+                        next_attempt_secs = wait.as_secs(),
+                        "agent JWT refresh refused (403); {REFRESH_REFUSAL_HELP}"
+                    );
+                }
+                refused = true;
+                wait
+            }
+            Err(RefreshError::Failed(e)) => {
+                let wait = failures.next_wait();
+                warn!(
+                    error = %e,
+                    next_attempt_secs = wait.as_secs(),
+                    "agent JWT refresh failed — retrying"
+                );
+                wait
             }
         };
 
