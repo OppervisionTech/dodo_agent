@@ -157,13 +157,15 @@ where
                 if let Some(rejection) = classify_rejection(code, message) {
                     return Err(rejection);
                 }
+                // The server text goes to the logs as one bounded line (M2).
                 if is_non_retryable_code(code) {
                     return Err(TransportError::NotRetryable(format!(
-                        "{operation_name}: {code} - {message}"
+                        "{operation_name}: {code} - {}",
+                        crate::sanitize_server_text(message)
                     )));
                 }
                 if !is_retryable(code, message) || attempt >= config.max_retries {
-                    last_error = format!("{code} - {message}");
+                    last_error = format!("{code} - {}", crate::sanitize_server_text(message));
                     break;
                 }
                 let backoff_ms = config.base_backoff_ms * 2u32.pow(attempt);

@@ -111,7 +111,8 @@ fn stream_error(status: &tonic::Status, delivered: bool) -> CommandError {
     match status.code() {
         tonic::Code::PermissionDenied if !delivered => CommandError::Refused(reason()),
         tonic::Code::Unauthenticated if !delivered => CommandError::Unauthenticated(reason()),
-        _ => CommandError::Transport(status.to_string()),
+        // Any other code: the code and the message, as one bounded line.
+        code => CommandError::Transport(format!("{code:?}: {}", reason())),
     }
 }
 

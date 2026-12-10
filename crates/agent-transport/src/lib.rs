@@ -48,14 +48,35 @@ pub type TransportResult<T> = Result<T, TransportError>;
 /// Longest upstream text kept in an error or a log line (HU285 D8).
 pub const MAX_SERVER_TEXT_CHARS: usize = 256;
 
+/// Characters that break a log line or hide what it says: C0/C1 controls
+/// (line breaks, ESC, NEL), any whitespace but a plain space (line and
+/// paragraph separators, NBSP), and the format characters that reorder or
+/// hide text (bidi embeddings, overrides and isolates, zero-width
+/// characters, the byte order mark) (HU285 review M2).
+fn breaks_a_log_line(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Makes text that came from the upstream (a gRPC status message, an HTTP
-/// body) safe for one log line (HU285 D8): control characters (line breaks,
-/// ESC) become spaces, so the text cannot forge log lines, and it is cut to
-/// [`MAX_SERVER_TEXT_CHARS`] characters, so it cannot flood the log.
+/// body) safe for one log line (HU285 D8): every character that breaks or
+/// hides a line becomes a space, so the text cannot forge log lines, and it
+/// is cut to [`MAX_SERVER_TEXT_CHARS`] characters, so it cannot flood the log.
 pub fn sanitize_server_text(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if breaks_a_log_line(c) { ' ' } else { c })
         .collect();
     let cleaned = cleaned.trim();
     if cleaned.chars().count() <= MAX_SERVER_TEXT_CHARS {
