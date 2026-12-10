@@ -825,6 +825,102 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// SAC3 on the write side: a symlink already at the destination, dangling
+    /// or not, counts as "already there". It is never followed nor replaced,
+    /// with hard links or with the in-place fallback.
+    #[cfg(unix)]
+    #[test]
+    fn publication_never_follows_a_symlink_at_the_destination() {
+        let link_refused = FileOps {
+            link: |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            ..SYSTEM_FILE_OPS
+        };
+        for (ops, label) in [(SYSTEM_FILE_OPS, "link"), (link_refused, "fallback")] {
+            for dangling in [true, false] {
+                let case = format!("{label}, dangling: {dangling}");
+                let directory = fresh_directory("publish-symlink");
+                std::fs::create_dir_all(&directory).unwrap();
+                let target = directory.join("target");
+                if !dangling {
+                    std::fs::write(&target, "untouched").unwrap();
+                }
+                let path = directory.join("host-id");
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+                assert_eq!(
+                    publish_new_file(&path, b"new-id", ops).unwrap(),
+                    Published::AlreadyExists,
+                    "{case}"
+                );
+                if dangling {
+                    assert!(!target.exists(), "{case}");
+                } else {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"untouched", "{case}");
+                }
+                assert!(
+                    std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{case}"
+                );
+                let mut rest = leftovers(&directory);
+                rest.retain(|name| name != "target");
+                assert_eq!(rest, Vec::<String>::new(), "{case}");
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+    }
+
+    /// SAC3: the create-only open never writes through a symlink and never
+    /// removes what it did not create.
+    #[cfg(unix)]
+    #[test]
+    fn private_file_creation_refuses_an_existing_symlink() {
+        for dangling in [true, false] {
+            let directory = fresh_directory("private-symlink");
+            std::fs::create_dir_all(&directory).unwrap();
+            let target = directory.join("target");
+            if !dangling {
+                std::fs::write(&target, "untouched").unwrap();
+            }
+            let path = directory.join("host-id");
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let error = write_new_private_file(&path, b"new-id", sync_file).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            if dangling {
+                assert!(!target.exists());
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+            }
+            assert!(std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// SAC4: whatever sits at the path, no more than one byte past the limit
+    /// is consumed.
+    #[test]
+    fn identity_reads_stop_one_byte_past_the_limit() {
+        struct Endless {
+            consumed: usize,
+        }
+        impl std::io::Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let size = buffer.len().min((1 << 20) - self.consumed);
+                buffer[..size].fill(b'y');
+                self.consumed += size;
+                Ok(size)
+            }
+        }
+        let mut reader = Endless { consumed: 0 };
+        let bytes = read_bounded(&mut reader).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_IDENTITY_FILE_BYTES + 1);
+        assert!(reader.consumed as u64 <= MAX_IDENTITY_FILE_BYTES + 1);
+    }
+
     const CHILD_PATH_ENV: &str = "DODO_HU287_CHILD_HOST_ID_PATH";
     const CHILD_READY: &str = "HU287-CHILD-READY";
     const CHILD_OK: &str = "HU287-CHILD-OK ";
