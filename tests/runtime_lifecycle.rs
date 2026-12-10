@@ -313,17 +313,22 @@ collectors:
     })
     .await;
     assert!(booted.is_ok(), "no memory pass after boot");
-    // The boot pass comes in batches of 10: it is whole once two readings
-    // 300 ms apart agree (review M7: a fixed wait could cut a late batch).
+    // The boot pass comes in batches of 10: it is whole once the count holds
+    // for 2.5 s (review M7 and round 2: on a slow CI two batches can land
+    // more than 300 ms apart). Memory runs every 3600 s, so the quiet is safe.
+    let quiet = Duration::from_millis(2_500);
     let mut per_pass = metrics();
-    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+    let settled = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut since = tokio::time::Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             let now = metrics();
-            if now == per_pass {
+            if now != per_pass {
+                per_pass = now;
+                since = tokio::time::Instant::now();
+            } else if since.elapsed() >= quiet {
                 return;
             }
-            per_pass = now;
         }
     })
     .await;
