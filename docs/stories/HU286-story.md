@@ -294,7 +294,7 @@ Depois, com `cpu` de 15 para 30 no ConfigMap, em até 2 polls os 3 pods registra
 - Cadência com relógio pausado do tokio (`#[tokio::test(start_paused = true)]`, `tokio::time::advance`). O logs e o kubernetes usam `tokio::time::Instant` para o teste controlar o tempo. O `test-util` já está nas dev-dependencies do `agent-core` e do `agent-collectors`.
 - Clippy nas 3 features (`--features linux`, `--no-default-features --features lite`, `--no-default-features --features windows`) com `RUSTFLAGS="-D warnings"`, e o cross Windows, como no CI.
 - Testes e build em container `rust:1` quando a máquina não tem toolchain.
-- **Sem `unwrap()` em código de produção**: `?` ou `expect()` com mensagem. Vale para o piso do intervalo e para o `watch`: erro de envio quer dizer que a task já parou, e é tratado sem pânico.
+- **Sem `unwrap()` nem `expect()` em código de produção** (regra reforçada no Gate 2): `?`, `match` ou valor padrão. Vale para o piso do intervalo e para o `watch`: erro de envio quer dizer que a task já parou, e é tratado sem pânico.
 - Mensagens de validação pela posição, nunca pelo valor (SAC2 da HU280).
 - Commits `fix(HU286): ...` com `Refs: HU286`.
 
@@ -309,12 +309,23 @@ Depois, com `cpu` de 15 para 30 no ConfigMap, em até 2 polls os 3 pods registra
 
 ## Perguntas para o Gate 2
 
+**Respondidas em 2026-12-10: Gate 2 aprovado com as recomendações** (ver Story History).
+
 1. **Hot reload do intervalo** (D3): trocar a cadência sem recriar o coletor (recomendado) ou recriar, como o card diz? Recriar faz o `logs` reler os arquivos e duplicar linhas.
 2. **Limite do logs** (D4): por segundo, pelo tempo decorrido (recomendado), ou continuar por passada? Por passada, o teto no staging cai de 500 para 100 linhas/s, com o pico medido de 5 s a 5% dele.
 3. **Fora da faixa** (D2): erro de validação (recomendado: no boot não sobe, no reload mantém a config, como o 0 hoje) ou ajustar ao limite com WARN?
 4. **Mínimos** (D2): igual ao padrão do código para kubernetes, process, certs, inventory e integrações (recomendado), ou 1 s para todos? E o `otel` fixo em 1 s (recomendado)?
 5. **Kubernetes** (D5): bloco de recursos e estado a cada 60 s pelo relógio (recomendado) ou por passada? Por passada, no staging ele passa a sair a cada 2 min.
 6. **Hash** (D1): aceitar que o `config_hash` do staging mude uma vez no upgrade (recomendado) ou serializar o campo ausente como 0?
+
+| # | Resposta do dev |
+|---|---|
+| Q1 | Trocar a cadência sem recriar o coletor (D3) |
+| Q2 | Limite do logs por segundo, pelo tempo decorrido, com teto de 120 s (D4) |
+| Q3 | Valor fora da faixa é erro de validação (D2) |
+| Q4 | Mínimo igual ao padrão do código nos coletores pesados e nas integrações; `otel` fixo em 1 s (D2) |
+| Q5 | Bloco de recursos e estado do kubernetes pelo relógio, a cada 60 s (D5) |
+| Q6 | Aceitar que o `config_hash` mude uma vez no upgrade (D1) |
 
 ---
 
@@ -324,3 +335,4 @@ Depois, com `cpu` de 15 para 30 no ConfigMap, em até 2 polls os 3 pods registra
 - **2026-12-10, SPEC e THREAT:**
   - Medição no staging, só leitura (itens 5 e 6), e testes descartáveis em container (itens 2, 6 e 8). Nada disso entrou no repo.
   - Achados além do card: entrada ligada sem o campo impede a subida (item 2); o hot reload diz que aplicou o intervalo e não aplica (item 3); o limite do logs é por passada e o excedente se perde (item 6); o bloco de recursos e estado do kubernetes conta passadas (item 7); `Duration::ZERO` causa pânico no scheduler (item 8).
+- **2026-12-10, Gate 2 aprovado** pelo dev, com as 6 recomendações (Q1 a Q6). A medição por `signal_type` no ingestor (task 9) e a validação no staging (AC7) ficam com a sessão principal depois do merge: o acesso ao cluster está bloqueado agora. Regra reforçada para a implementação: sem `unwrap()` nem `expect()` em código de produção.
