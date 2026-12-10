@@ -1180,8 +1180,8 @@ struct Refusal {
     next_probe: tokio::time::Instant,
     wait: std::time::Duration,
     dropped: u64,
-    /// Token generation at the last refused attempt: an accepted refresh
-    /// after it releases a probe at once (review I1).
+    /// The token generation of the last probe answered: a newer one, from
+    /// a refresh accepted since, releases a probe at once (review I1, N3).
     generation: u64,
     /// When the last attempt was refused.
     last_refused: tokio::time::Instant,
@@ -1274,10 +1274,12 @@ impl TransportRefusal {
 
     /// The upstream refused this agent. `envelopes` were dropped: 0 for a
     /// replay, whose records stay on disk. `reason` is already sanitized.
+    /// The refusal is about the token `sent` carried: a refresh accepted
+    /// while it was out still releases a probe (review N3).
     fn refused(
         &mut self,
         now: tokio::time::Instant,
-        _sent: Sent,
+        sent: Sent,
         code: &str,
         reason: &str,
         envelopes: usize,
@@ -1286,7 +1288,7 @@ impl TransportRefusal {
         state
             .envelopes_refused
             .fetch_add(envelopes as u64, std::sync::atomic::Ordering::Relaxed);
-        let generation = self.credentials.generation();
+        let generation = sent.generation;
         match self.refusal.as_mut() {
             None => {
                 let wait = self.backoff.next_wait();
@@ -1321,7 +1323,7 @@ impl TransportRefusal {
                 refusal.dropped += envelopes as u64;
                 refusal.next_probe = now + wait;
                 refusal.wait = wait;
-                refusal.generation = generation;
+                refusal.generation = refusal.generation.max(generation);
                 refusal.last_refused = now;
                 warn!(
                     code = code,
@@ -1335,13 +1337,16 @@ impl TransportRefusal {
     }
 
     /// A probe failed for another reason (network, Unresponsive): it says
-    /// nothing about the refusal, so the wait stays the same (AC6).
-    fn failed(&mut self, now: tokio::time::Instant, _sent: Sent) {
-        let generation = self.credentials.generation();
+    /// nothing about the refusal. The due probe waits the same interval
+    /// again (AC6); one a refresh released keeps the probe already
+    /// scheduled (review N2). Either way the release it used is spent, but
+    /// not one from a refresh accepted while it was out (review N3).
+    fn failed(&mut self, now: tokio::time::Instant, sent: Sent) {
         if let Some(refusal) = self.refusal.as_mut() {
-            refusal.next_probe = now + refusal.wait;
-            // A probe a refresh released has been used up.
-            refusal.generation = generation;
+            if sent.due {
+                refusal.next_probe = now + refusal.wait;
+            }
+            refusal.generation = refusal.generation.max(sent.generation);
         }
     }
 
