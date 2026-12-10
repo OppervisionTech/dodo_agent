@@ -1286,8 +1286,11 @@ impl TransportRefusal {
     /// A probe failed for another reason (network, Unresponsive): it says
     /// nothing about the refusal, so the wait stays the same (AC6).
     fn failed(&mut self, now: tokio::time::Instant) {
+        let generation = self.credentials.generation();
         if let Some(refusal) = self.refusal.as_mut() {
             refusal.next_probe = now + refusal.wait;
+            // A probe a refresh released has been used up.
+            refusal.generation = generation;
         }
     }
 
