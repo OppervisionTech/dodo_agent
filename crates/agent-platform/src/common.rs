@@ -656,6 +656,70 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// AC3, SAC2, SAC4: a persisted identity that is empty, out of the
+    /// DODO_HOST_ID rule, oversized or not UTF-8 stops startup, is left as
+    /// it was, and its content never reaches the error message.
+    #[test]
+    fn corrupt_persisted_identity_fails_without_rotating_or_echoing_it() {
+        let cases: [(&str, Vec<u8>); 7] = [
+            ("empty", Vec::new()),
+            ("blank", b" \n".to_vec()),
+            ("space", b"secret value".to_vec()),
+            ("slash", b"etc/shadow-line".to_vec()),
+            ("long", "x".repeat(129).into_bytes()),
+            ("oversized", "y".repeat(1 << 20).into_bytes()),
+            ("not-utf8", vec![0xff, 0xfe]),
+        ];
+        for (case, content) in cases {
+            let directory = fresh_directory("host-id-corrupt");
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("host-id");
+            std::fs::write(&path, &content).unwrap();
+            let error = read_or_generate_persisted(path.to_str().unwrap(), None)
+                .expect_err(case)
+                .to_string();
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{case}");
+            assert_eq!(leftovers(&directory), Vec::<String>::new(), "{case}");
+            if case != "not-utf8" {
+                assert!(error.contains(path.to_str().unwrap()), "{case}: {error}");
+                assert!(error.contains(HOST_ID_ENV), "{case}: {error}");
+            }
+            assert!(!error.contains("secret"), "{case}: {error}");
+            assert!(!error.contains("shadow"), "{case}: {error}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// AC3, SAC3, SAC4: a symlink at the identity path is refused, even
+    /// when its target holds a valid id, and the target is never written.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_identity_is_refused_and_its_target_left_alone() {
+        let directory = fresh_directory("host-id-symlink");
+        std::fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("elsewhere");
+        std::fs::write(&target, "valid-looking-id").unwrap();
+        let path = directory.join("host-id");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let error = read_or_generate_persisted(path.to_str().unwrap(), None)
+            .expect_err("symlink must be refused")
+            .to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(!error.contains("valid-looking-id"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"valid-looking-id");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let missing = directory.join("missing");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&missing, &path).unwrap();
+        assert!(read_or_generate_persisted(path.to_str().unwrap(), None).is_err());
+        assert!(!missing.exists(), "a dangling symlink must not be followed");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     const CHILD_PATH_ENV: &str = "DODO_HU287_CHILD_HOST_ID_PATH";
     const CHILD_READY: &str = "HU287-CHILD-READY";
     const CHILD_OK: &str = "HU287-CHILD-OK ";
