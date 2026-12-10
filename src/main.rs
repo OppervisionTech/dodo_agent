@@ -1039,6 +1039,7 @@ async fn refresh_loop<F, Fut>(
     let mut refusals = agent_transport::retry::Backoff::new(refusal_curve, seed);
     let mut failures = agent_transport::retry::Backoff::new(failure_curve, seed);
     let mut refused = false;
+    let mut skewed = false;
 
     loop {
         let sleep_for = match attempt().await {
@@ -1046,6 +1047,10 @@ async fn refresh_loop<F, Fut>(
                 if refused {
                     info!("agent JWT refresh accepted again");
                 }
+                if skewed {
+                    info!("host clock back within the ingestor's window; agent JWT refreshed");
+                }
+                skewed = false;
                 // A new token: the transport may probe at once (review I1).
                 credentials.renewed();
                 refused = false;
@@ -1056,6 +1061,7 @@ async fn refresh_loop<F, Fut>(
             Err(RefreshError::Refused(reason)) => {
                 // Unauthenticated now means this refusal (review I4).
                 credentials.mark_refused();
+                skewed = false;
                 let wait = refusals.next_wait();
                 if refused {
                     warn!(
@@ -1082,13 +1088,24 @@ async fn refresh_loop<F, Fut>(
                 );
                 wait
             }
-            Err(error @ RefreshError::ClockSkew(_)) => {
+            // Not a refusal: the credentials stay as they are, so an expired
+            // token still buffers to disk until the clock is fixed (review N1).
+            Err(error @ RefreshError::ClockSkew(offset)) => {
                 let wait = failures.next_wait();
-                warn!(
-                    error = %error,
-                    next_attempt_secs = wait.as_secs(),
-                    "agent JWT refresh failed — retrying"
-                );
+                if skewed {
+                    warn!(
+                        host_clock_offset_secs = offset,
+                        next_attempt_secs = wait.as_secs(),
+                        "agent JWT refresh still rejected for the host clock"
+                    );
+                } else {
+                    error!(
+                        host_clock_offset_secs = offset,
+                        next_attempt_secs = wait.as_secs(),
+                        "agent JWT refresh rejected: {error}"
+                    );
+                }
+                skewed = true;
                 wait
             }
         };

@@ -221,7 +221,7 @@ pub async fn enroll_if_needed(
             // the pod crash-looping; a revoked agent is still refused there.
             // Only at boot: never while running (HU285 D9).
             Err(error) if enrolls_again(&error) => {
-                warn!(error = %error, "token refresh refused — enrolling again");
+                warn!(error = %error, "boot token refresh rejected — enrolling again");
             }
             Err(RefreshError::Failed(e)) => return Err(e),
             Err(error) => return Err(error.into()),
@@ -313,10 +313,29 @@ pub enum RefreshError {
     ClockSkew(i64),
 }
 
-/// Whether a boot refresh that failed with `error` enrolls again: only a
+/// Whether a boot refresh that failed with `error` enrolls again: a
 /// refusal, decided by the status, never by the text (HU285 D6, D9, AC11).
+/// Also a host clock off: enrolling needs no proof, so the agent starts and
+/// buffers until the clock is fixed, as it did before (review N1).
 fn enrolls_again(error: &RefreshError) -> bool {
-    matches!(error, RefreshError::Refused(_))
+    matches!(error, RefreshError::Refused(_) | RefreshError::ClockSkew(_))
+}
+
+/// A 403 with a `Date` further than this from the host clock is the clock,
+/// not a refusal: the ingestor's proof window is ±60 s (review N1).
+const MAX_CLOCK_SKEW_SECS: u64 = 50;
+
+/// The host clock's offset from the server's `Date` header, in seconds
+/// (positive: the host is ahead). `None` without a `Date` that parses.
+fn clock_offset(headers: &reqwest::header::HeaderMap, now: SystemTime) -> Option<i64> {
+    let date = headers.get(reqwest::header::DATE)?.to_str().ok()?;
+    let server = httpdate::parse_http_date(date).ok()?;
+    match now.duration_since(server) {
+        Ok(ahead) => i64::try_from(ahead.as_secs()).ok(),
+        Err(behind) => i64::try_from(behind.duration().as_secs())
+            .ok()
+            .map(|secs| -secs),
+    }
 }
 
 /// Most of a refusal body read for the log (HU285 D8).
@@ -430,6 +449,14 @@ pub async fn refresh_token(
 
     // The status decides, never the body (HU285 D1).
     if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        // The ingestor rejects a proof timestamp outside its window with
+        // this same 403. With the server's clock that far from ours, the
+        // clock is the cause; without a usable Date, it stays a refusal.
+        if let Some(offset) = clock_offset(resp.headers(), SystemTime::now()) {
+            if offset.unsigned_abs() > MAX_CLOCK_SKEW_SECS {
+                return Err(RefreshError::ClockSkew(offset));
+            }
+        }
         return Err(RefreshError::Refused(refusal_body(resp).await));
     }
     if !resp.status().is_success() {
