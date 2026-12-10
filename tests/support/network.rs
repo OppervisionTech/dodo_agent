@@ -15,10 +15,49 @@ impl Drop for Server {
     }
 }
 
+/// How a test gRPC server answers one request.
+#[allow(dead_code)]
+pub enum Reply {
+    /// Headers, the message when `status` is 0 or a payload is given, then
+    /// trailers with `grpc-status` and, when not empty, `grpc-message`.
+    Grpc {
+        status: u32,
+        message: String,
+        payload: Vec<u8>,
+    },
+    /// One header block with `grpc-status` and nothing else, as a gRPC server
+    /// that fails before answering (the ingestor's auth check).
+    TrailersOnly { status: u32, message: String },
+    /// A plain HTTP error without `grpc-status`, as a gateway or proxy.
+    Http(u16),
+    /// Nothing for `after`, then `reply`: a server that accepted the stream
+    /// and has nothing to send, until a gateway times it out.
+    Late {
+        after: std::time::Duration,
+        reply: Box<Reply>,
+    },
+}
+
 #[allow(dead_code)]
 pub async fn grpc<F>(handler: F) -> Server
 where
     F: Fn(http::Request<Vec<u8>>) -> (u32, Vec<u8>) + Send + Sync + 'static,
+{
+    grpc_reply(move |request| {
+        let (status, payload) = handler(request);
+        Reply::Grpc {
+            status,
+            message: String::new(),
+            payload,
+        }
+    })
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn grpc_reply<F>(handler: F) -> Server
+where
+    F: Fn(http::Request<Vec<u8>>) -> Reply + Send + Sync + 'static,
 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -47,7 +86,36 @@ where
                                     break;
                                 }
                             }
-                            let (status, payload) = handler(http::Request::from_parts(parts, data));
+                            let mut reply = handler(http::Request::from_parts(parts, data));
+                            while let Reply::Late { after, reply: next } = reply {
+                                tokio::time::sleep(after).await;
+                                reply = *next;
+                            }
+                            let (status, message, payload) = match reply {
+                                Reply::Grpc {
+                                    status,
+                                    message,
+                                    payload,
+                                } => (status, message, payload),
+                                Reply::TrailersOnly { status, message } => {
+                                    let mut headers = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header("grpc-status", status.to_string());
+                                    if !message.is_empty() {
+                                        headers = headers.header("grpc-message", message);
+                                    }
+                                    let _ = response.send_response(headers.body(()).unwrap(), true);
+                                    return;
+                                }
+                                Reply::Http(code) => {
+                                    let headers =
+                                        http::Response::builder().status(code).body(()).unwrap();
+                                    let _ = response.send_response(headers, true);
+                                    return;
+                                }
+                                Reply::Late { .. } => return,
+                            };
                             let headers = http::Response::builder()
                                 .status(200)
                                 .header("content-type", "application/grpc")
@@ -56,7 +124,7 @@ where
                             let Ok(mut stream) = response.send_response(headers, false) else {
                                 return;
                             };
-                            if status == 0 {
+                            if status == 0 || !payload.is_empty() {
                                 let mut frame = vec![0];
                                 frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
                                 frame.extend_from_slice(&payload);
@@ -66,6 +134,9 @@ where
                             }
                             let mut trailers = http::HeaderMap::new();
                             trailers.insert("grpc-status", status.to_string().parse().unwrap());
+                            if !message.is_empty() {
+                                trailers.insert("grpc-message", message.parse().unwrap());
+                            }
                             let _ = stream.send_trailers(trailers);
                         });
                     }

@@ -247,6 +247,10 @@ pub struct AgentState {
     /// Total envelopes that failed to send (after retries exhausted).
     pub envelopes_failed: Arc<AtomicU64>,
 
+    /// Total envelopes dropped because the upstream refused this agent
+    /// (HU285): refused or not sent during a refusal, never buffered.
+    pub envelopes_refused: Arc<AtomicU64>,
+
     /// Total collector-level errors observed.
     pub collector_errors: Arc<AtomicU64>,
 
@@ -287,6 +291,7 @@ impl AgentState {
             start_time: Instant::now(),
             envelopes_sent: Arc::new(AtomicU64::new(0)),
             envelopes_failed: Arc::new(AtomicU64::new(0)),
+            envelopes_refused: Arc::new(AtomicU64::new(0)),
             collector_errors: Arc::new(AtomicU64::new(0)),
             redactions_total: Arc::new(AtomicU64::new(0)),
             buffer_used_bytes: Arc::new(AtomicU64::new(0)),

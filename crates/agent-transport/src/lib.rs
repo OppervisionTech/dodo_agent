@@ -29,9 +29,116 @@ pub enum TransportError {
     /// (HU281). Not retried: the batch goes to the disk buffer instead.
     #[error("upstream did not answer in time: {0}")]
     Unresponsive(String),
+    /// The upstream refused this agent (PermissionDenied): the agent is
+    /// revoked, disabled, suspended or replaced, its key or organization is
+    /// refused, or a gateway answered 403. Repeating does not help, so it is
+    /// not retried and the batch is dropped, not buffered (HU285 D1, D2).
+    /// Carries the server text, sanitized.
+    #[error("refused by upstream: {0}")]
+    Refused(String),
+    /// The upstream did not accept the credentials (Unauthenticated). Not
+    /// retried; the batch is buffered unless the transport is already in
+    /// refusal mode (HU285 D5). Carries the server text, sanitized.
+    #[error("not authenticated by upstream: {0}")]
+    Unauthenticated(String),
 }
 
 pub type TransportResult<T> = Result<T, TransportError>;
+
+/// Longest upstream text kept in an error or a log line (HU285 D8).
+pub const MAX_SERVER_TEXT_CHARS: usize = 256;
+
+/// Characters that break a log line or hide what it says: C0/C1 controls
+/// (line breaks, ESC, NEL), any whitespace but a plain space (line and
+/// paragraph separators, NBSP), and the format characters that reorder or
+/// hide text (bidi embeddings, overrides and isolates, zero-width
+/// characters, the byte order mark) (HU285 review M2).
+fn breaks_a_log_line(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Makes text that came from the upstream (a gRPC status message, an HTTP
+/// body) safe for one log line (HU285 D8): every character that breaks or
+/// hides a line becomes a space, so the text cannot forge log lines, and it
+/// is cut to [`MAX_SERVER_TEXT_CHARS`] characters, so it cannot flood the log.
+pub fn sanitize_server_text(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if breaks_a_log_line(c) { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.chars().count() <= MAX_SERVER_TEXT_CHARS {
+        return cleaned.to_string();
+    }
+    let mut cut: String = cleaned.chars().take(MAX_SERVER_TEXT_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// What the token refresh learned about this agent, shared with the
+/// transport loop and the command channel through every clone of a
+/// `TransportConfig` (HU285 review I1, I4).
+#[derive(Debug, Default)]
+pub struct CredentialStatus {
+    /// Bumped by every accepted refresh: a new token.
+    generation: std::sync::atomic::AtomicU64,
+    /// The last refresh was refused (403).
+    refused: std::sync::atomic::AtomicBool,
+    /// The transport loop is in its refusal mode (review Q5a).
+    transport_refused: std::sync::atomic::AtomicBool,
+}
+
+impl CredentialStatus {
+    /// A refresh was accepted: a new token, and the agent is not refused.
+    pub fn renewed(&self) {
+        self.refused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A refresh was refused (403).
+    pub fn mark_refused(&self) {
+        self.refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the last refresh was refused.
+    pub fn is_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many refreshes were accepted.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The transport loop entered (`true`) or left its refusal mode.
+    pub fn set_transport_refused(&self, refused: bool) {
+        self.transport_refused
+            .store(refused, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the transport loop is in its refusal mode.
+    pub fn is_transport_refused(&self) -> bool {
+        self.transport_refused
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+pub type SharedCredentialStatus = std::sync::Arc<CredentialStatus>;
 
 /// Shared cell holding the current agent JWT (see `enrollment::refresh_token`).
 /// Read before each gRPC call and swapped in place by the refresh task, so
@@ -102,6 +209,8 @@ pub struct TransportConfig {
     /// are configured separately; gateway mTLS enforcement requires deployment
     /// verification. `None` until successful enrollment or proof-based refresh.
     pub agent_jwt: SharedToken,
+    /// What the token refresh learned about this agent (HU285 review I1, I4).
+    pub credentials: SharedCredentialStatus,
 }
 
 impl Default for TransportConfig {
@@ -118,6 +227,7 @@ impl Default for TransportConfig {
             verify_server: true,
             api_key: None,
             agent_jwt: SharedToken::default(),
+            credentials: SharedCredentialStatus::default(),
         }
     }
 }
@@ -153,6 +263,51 @@ mod auth_tests {
         assert_eq!(
             request.metadata().get("authorization").unwrap(),
             "Bearer refreshed-token"
+        );
+    }
+
+    #[test]
+    fn upstream_text_loses_every_character_that_breaks_or_hides_a_log_line() {
+        // HU285 review M2: besides C0/C1 controls, line and paragraph
+        // separators, bidi and zero-width format characters and whitespace
+        // that is not a plain space.
+        let unsafe_chars = [
+            '\n', '\r', '\t', '\u{0B}', '\u{0C}', '\x1b', '\u{85}', '\u{A0}', '\u{2028}',
+            '\u{2029}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200B}', '\u{200F}',
+            '\u{FEFF}',
+        ];
+        for c in unsafe_chars {
+            let clean = sanitize_server_text(&format!("agent{c}replaced"));
+            assert!(!clean.contains(c), "{c:?} survived: {clean:?}");
+            assert_eq!(clean, "agent replaced", "{c:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_text_becomes_one_bounded_line() {
+        // HU285 SAC3: a refusal message or a 403 body goes to the log; it must
+        // not forge log lines or flood them.
+        let hostile = format!(
+            "agent was replaced\r\nlevel=ERROR forged\x1b[31m\t{}",
+            "y".repeat(10 * 1024)
+        );
+        let clean = sanitize_server_text(&hostile);
+        for c in ['\r', '\n', '\x1b', '\t'] {
+            assert!(!clean.contains(c), "{c:?} in {clean:?}");
+        }
+        assert!(
+            clean.chars().count() <= MAX_SERVER_TEXT_CHARS,
+            "{}",
+            clean.len()
+        );
+        assert!(clean.starts_with("agent was replaced  level=ERROR forged"));
+        assert_eq!(sanitize_server_text("  short \n"), "short");
+        let unicode = "organization is suspended — contact support";
+        assert_eq!(sanitize_server_text(unicode), unicode);
+        let long_unicode = "é".repeat(1000);
+        assert_eq!(
+            sanitize_server_text(&long_unicode).chars().count(),
+            MAX_SERVER_TEXT_CHARS
         );
     }
 

@@ -219,10 +219,12 @@ pub async fn enroll_if_needed(
             // registration on the host, or revoked). Enrolling again with the
             // API key and the same key pair reactivates it instead of leaving
             // the pod crash-looping; a revoked agent is still refused there.
-            Err(e) if e.to_string().contains("403") => {
-                warn!(error = %e, "token refresh refused — enrolling again");
+            // Only at boot: never while running (HU285 D9).
+            Err(error) if enrolls_again(&error) => {
+                warn!(error = %error, "boot token refresh rejected — enrolling again");
             }
-            Err(e) => return Err(e),
+            Err(RefreshError::Failed(e)) => return Err(e),
+            Err(error) => return Err(error.into()),
         }
     }
 
@@ -287,6 +289,70 @@ pub async fn enroll_if_needed(
     }
 
     Ok(())
+}
+
+/// Why a token refresh produced no JWT (HU285 D6).
+#[derive(Debug, thiserror::Error)]
+pub enum RefreshError {
+    /// HTTP 403: the server no longer accepts this agent. Carries the start
+    /// of the response body, sanitized for the log.
+    #[error("token refresh refused (403 Forbidden): {0}")]
+    Refused(String),
+    /// Anything else: network, timeout, 401, 429, 5xx, a malformed response
+    /// or a local error building the proof.
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
+    /// HTTP 403 with a `Date` too far from the local clock: the ingestor
+    /// rejects the proof's timestamp (±60 s), which says nothing about this
+    /// agent (review N1). The host clock's offset in seconds, positive when
+    /// it is ahead.
+    #[error(
+        "host clock differs from the ingestor by ~{}s; token refresh proofs are rejected until the clock is fixed (NTP)",
+        .0.unsigned_abs()
+    )]
+    ClockSkew(i64),
+}
+
+/// Whether a boot refresh that failed with `error` enrolls again: a
+/// refusal, decided by the status, never by the text (HU285 D6, D9, AC11).
+/// Also a host clock off: enrolling needs no proof, so the agent starts and
+/// buffers until the clock is fixed, as it did before (review N1).
+fn enrolls_again(error: &RefreshError) -> bool {
+    matches!(error, RefreshError::Refused(_) | RefreshError::ClockSkew(_))
+}
+
+/// A 403 with a `Date` further than this from the host clock is the clock,
+/// not a refusal: the ingestor's proof window is ±60 s (review N1).
+const MAX_CLOCK_SKEW_SECS: u64 = 50;
+
+/// The host clock's offset from the server's `Date` header, in seconds
+/// (positive: the host is ahead). `None` without a `Date` that parses.
+fn clock_offset(headers: &reqwest::header::HeaderMap, now: SystemTime) -> Option<i64> {
+    let date = headers.get(reqwest::header::DATE)?.to_str().ok()?;
+    let server = httpdate::parse_http_date(date).ok()?;
+    match now.duration_since(server) {
+        Ok(ahead) => i64::try_from(ahead.as_secs()).ok(),
+        Err(behind) => i64::try_from(behind.duration().as_secs())
+            .ok()
+            .map(|secs| -secs),
+    }
+}
+
+/// Most of a refusal body read for the log (HU285 D8).
+const MAX_REFUSAL_BODY: usize = 512;
+
+/// The start of a refusal body, at most [`MAX_REFUSAL_BODY`] bytes read,
+/// as one bounded log line.
+async fn refusal_body(mut resp: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_REFUSAL_BODY {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    body.truncate(MAX_REFUSAL_BODY);
+    crate::sanitize_server_text(&String::from_utf8_lossy(&body))
 }
 
 /// Derives the `/v1/token/refresh` URL from the `/v1/enroll` URL, since both
@@ -356,7 +422,7 @@ pub async fn refresh_token(
     agent_id: &str,
     certs_dir: &str,
     token: &crate::SharedToken,
-) -> Result<Duration> {
+) -> std::result::Result<Duration, RefreshError> {
     let client = http_client(configured_ca_file().as_deref())?;
 
     #[derive(serde::Serialize)]
@@ -381,9 +447,23 @@ pub async fn refresh_token(
         .await
         .context("sending token refresh request")?;
 
+    // The status decides, never the body (HU285 D1).
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        // The ingestor rejects a proof timestamp outside its window with
+        // this same 403. With the server's clock that far from ours, the
+        // clock is the cause; without a usable Date, it stays a refusal.
+        if let Some(offset) = clock_offset(resp.headers(), SystemTime::now()) {
+            if offset.unsigned_abs() > MAX_CLOCK_SKEW_SECS {
+                return Err(RefreshError::ClockSkew(offset));
+            }
+        }
+        return Err(RefreshError::Refused(refusal_body(resp).await));
+    }
     if !resp.status().is_success() {
         let status = resp.status();
-        bail!("token refresh endpoint returned {status}");
+        return Err(RefreshError::Failed(anyhow::anyhow!(
+            "token refresh endpoint returned {status}"
+        )));
     }
 
     let refreshed: RefreshResponse = resp.json().await.context("decoding refresh response")?;
@@ -490,6 +570,266 @@ mod tests {
             ["/v1/enroll", "/v1/token/refresh", "/v1/enroll"]
         );
         assert_eq!(token.read().unwrap().as_deref(), Some("enrolled-token"));
+    }
+
+    #[tokio::test]
+    async fn refresh_refusal_is_typed_by_the_status_and_its_body_is_bounded() {
+        // HU285 D6 and SAC3: a 403 is a refusal whatever its body says, and
+        // the body reaches the log as one bounded line. Other statuses fail.
+        let hostile = format!(
+            "agent is not active\n level=ERROR forged\r\x1b[2J{}",
+            "x".repeat(10 * 1024)
+        );
+        let directory = crate::test_network::Directory::new();
+        let certs = directory.0.to_str().unwrap();
+        let (key, _) = generate_csr("agent", None).unwrap();
+        write_private_file(
+            directory.0.join("agent-key.pem").to_str().unwrap(),
+            key.as_bytes(),
+        )
+        .unwrap();
+        for status in [403u16, 401, 429, 500, 503] {
+            let body = hostile.clone();
+            let server =
+                crate::test_network::http(move |_| (status, body.as_bytes().to_vec())).await;
+            let endpoint = format!("http://{}/v1/enroll", server.address);
+            let token = crate::SharedToken::default();
+            match (
+                status,
+                refresh_token(&endpoint, "synthetic-key", "agent", certs, &token).await,
+            ) {
+                (403, Err(RefreshError::Refused(reason))) => {
+                    assert!(!reason.chars().any(char::is_control), "{reason:?}");
+                    assert!(reason.chars().count() <= crate::MAX_SERVER_TEXT_CHARS);
+                    assert!(reason.starts_with("agent is not active"), "{reason:?}");
+                }
+                (403, other) => panic!("a 403 is a refusal, got {other:?}"),
+                (_, Err(RefreshError::Failed(_))) => {}
+                (status, other) => panic!("{status} is not a refusal, got {other:?}"),
+            }
+            assert!(token.read().unwrap().is_none());
+        }
+    }
+
+    /// Reads one HTTP request: headers, then Content-Length bytes.
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut data = Vec::new();
+        loop {
+            let mut bytes = [0; 4096];
+            let count = socket.read(&mut bytes).await.unwrap();
+            assert!(count > 0, "request cut short");
+            data.extend_from_slice(&bytes[..count]);
+            let text = String::from_utf8_lossy(&data).to_ascii_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length: usize = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                if data.len() >= end + 4 + length {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_refresh_far_from_the_ingestor_clock_is_not_a_refusal() {
+        // HU285 review N1: the ingestor answers a proof timestamp outside
+        // ±60 s with the same 403 as a refusal. With the response's Date more
+        // than 50 s from the host clock, it is the clock: no refusal, so
+        // telemetry is buffered, not discarded, until NTP fixes it. Without a
+        // Date, or with one that does not parse, it stays a refusal.
+        use tokio::io::AsyncWriteExt;
+        let directory = crate::test_network::Directory::new();
+        let certs = directory.0.to_str().unwrap();
+        let (key, _) = generate_csr("agent", None).unwrap();
+        write_private_file(
+            directory.0.join("agent-key.pem").to_str().unwrap(),
+            key.as_bytes(),
+        )
+        .unwrap();
+        let at = |offset: i64| {
+            let now = SystemTime::now();
+            let date = if offset >= 0 {
+                now + Duration::from_secs(offset as u64)
+            } else {
+                now - Duration::from_secs(offset.unsigned_abs())
+            };
+            Some(httpdate::fmt_http_date(date))
+        };
+        for (date, clock) in [
+            (at(120), Some(-120)),
+            (at(-90), Some(90)),
+            (at(30), None),
+            (None, None),
+            (Some("yesterday".to_string()), None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let header = date.clone();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                let body = "agent identity not authorized";
+                let date = header.map_or(String::new(), |date| format!("Date: {date}\r\n"));
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let endpoint = format!("http://{address}/v1/enroll");
+            let token = crate::SharedToken::default();
+            let outcome = refresh_token(&endpoint, "synthetic-key", "agent", certs, &token).await;
+            server.abort();
+            match (clock, &outcome) {
+                (Some(expected), Err(RefreshError::ClockSkew(offset))) => {
+                    assert!((offset - expected).abs() <= 3, "{date:?}: {offset}");
+                    let text = outcome.as_ref().unwrap_err().to_string();
+                    assert!(
+                        text.contains(&format!("~{}s", offset.unsigned_abs())),
+                        "{text}"
+                    );
+                    assert!(text.contains("NTP"), "{text}");
+                }
+                (None, Err(RefreshError::Refused(reason))) => {
+                    assert!(reason.starts_with("agent identity"), "{reason:?}");
+                }
+                _ => panic!("{date:?}: expected clock {clock:?}, got {outcome:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reads_at_most_its_first_bytes_of_a_slow_endless_body() {
+        // HU285 D8 and review M6(b): a refusal body announced as 10 MB that
+        // stalls after 600 bytes. Reading it whole would hold the refresh
+        // until the client timeout (30 s); the refusal needs 512 bytes.
+        use tokio::io::AsyncWriteExt;
+        let directory = crate::test_network::Directory::new();
+        let certs = directory.0.to_str().unwrap();
+        let (key, _) = generate_csr("agent", None).unwrap();
+        write_private_file(
+            directory.0.join("agent-key.pem").to_str().unwrap(),
+            key.as_bytes(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10000000\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(&[b'a'; 600]).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let endpoint = format!("http://{address}/v1/enroll");
+        let token = crate::SharedToken::default();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh_token(&endpoint, "synthetic-key", "agent", certs, &token),
+        )
+        .await
+        .expect("a refusal must not wait for the rest of the body");
+        server.abort();
+        let Err(RefreshError::Refused(reason)) = outcome else {
+            panic!("a 403 is a refusal, got {outcome:?}");
+        };
+        assert!(reason.starts_with("aaaa"), "{reason:?}");
+        assert!(reason.chars().count() <= crate::MAX_SERVER_TEXT_CHARS);
+    }
+
+    #[test]
+    fn only_a_refusal_enrolls_again_whatever_the_text_says() {
+        // HU285 AC11 and D6: the type decides. A failure whose text has
+        // "403" (a proxy page, a URL with that port) is not a refusal.
+        assert!(enrolls_again(&RefreshError::Refused(String::new())));
+        // The host clock is off (review N1): a boot enrolls again, which
+        // needs no proof, so the agent still starts and buffers until NTP.
+        assert!(enrolls_again(&RefreshError::ClockSkew(-120)));
+        for text in [
+            "token refresh endpoint returned 403 Forbidden",
+            "sending token refresh request: error sending request for url (http://127.0.0.1:403/v1/token/refresh)",
+        ] {
+            assert!(
+                !enrolls_again(&RefreshError::Failed(anyhow::anyhow!(text.to_string()))),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_boot_refresh_enrolls_again() {
+        // HU285 AC11: 401, 500 and a network error on the boot refresh
+        // return the error without enrolling again (the 403 case is
+        // refused_refresh_enrolls_again_with_the_same_key).
+        for status in [Some(401u16), Some(500), None] {
+            let directory = crate::test_network::Directory::new();
+            let cert = Certificate::from_params(CertificateParams::default())
+                .unwrap()
+                .serialize_pem()
+                .unwrap();
+            let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = paths.clone();
+            let server = crate::test_network::http(move |request| {
+                let path = request.uri().path().to_string();
+                captured.lock().unwrap().push(path.clone());
+                if path == "/v1/enroll" {
+                    let body = serde_json::json!({"ca_cert_pem":cert,
+                        "agent_cert_pem":cert, "expires_at":"future",
+                        "agent_jwt":"enrolled-token"});
+                    (200, serde_json::to_vec(&body).unwrap())
+                } else {
+                    (status.unwrap_or(200), b"{}".to_vec())
+                }
+            })
+            .await;
+            let endpoint = format!("http://{}/v1/enroll", server.address);
+            let path = directory.0.join("certs/agent.pem");
+            let certs = directory.0.join("certs");
+            let token = crate::SharedToken::default();
+            let boot = |endpoint: String| {
+                let (path, certs, token) = (path.clone(), certs.clone(), token.clone());
+                async move {
+                    enroll_if_needed(
+                        &endpoint,
+                        "synthetic-key",
+                        "agent",
+                        "host",
+                        path.to_str().unwrap(),
+                        certs.to_str().unwrap(),
+                        &token,
+                    )
+                    .await
+                }
+            };
+            boot(endpoint.clone()).await.unwrap();
+            let second = match status {
+                Some(_) => endpoint,
+                // Nothing listens there any more: connection refused.
+                None => {
+                    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let address = closed.local_addr().unwrap();
+                    drop(closed);
+                    format!("http://{address}/v1/enroll")
+                }
+            };
+            let error = boot(second).await.expect_err("the boot refresh failed");
+            assert!(
+                format!("{error:#}").contains("token refresh"),
+                "{status:?}: {error:#}"
+            );
+            let expected: &[&str] = match status {
+                Some(_) => &["/v1/enroll", "/v1/token/refresh"],
+                None => &["/v1/enroll"],
+            };
+            assert_eq!(*paths.lock().unwrap(), expected, "{status:?}");
+        }
     }
 
     #[tokio::test]
