@@ -4,10 +4,11 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::registry::CollectorRegistry;
@@ -55,6 +56,8 @@ pub async fn run(
     );
 
     let mut join_set: JoinSet<()> = JoinSet::new();
+    // Each task runs at its collector's own interval; nothing retimes them.
+    let mut periods = Vec::with_capacity(collectors.len());
 
     for collector in collectors {
         let tx = envelope_tx.clone();
@@ -64,8 +67,10 @@ pub async fn run(
         // Arc the collector so we can share it across tick iterations
         // within the same task.
         let collector: Arc<dyn Collector> = Arc::from(collector);
+        let (period_tx, period_rx) = watch::channel(collector.interval());
+        periods.push(period_tx);
 
-        join_set.spawn(run_collector(collector, tx, token, state));
+        join_set.spawn(run_collector(collector, period_rx, tx, token, state));
     }
 
     // Drop our copy so that when all tasks finish the channel closes.
@@ -112,6 +117,12 @@ pub struct Reconciled {
 struct RunningCollector {
     fingerprint: String,
     name: String,
+    /// The instance, kept to resolve its default interval on a reload.
+    collector: Arc<dyn Collector>,
+    /// The interval asked for (config or default), before the floor.
+    period: Duration,
+    /// Retimes the running task without rebuilding the collector (HU286 D3).
+    period_tx: watch::Sender<Duration>,
     token: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -158,14 +169,24 @@ impl Supervisor {
             .filter(|want| seen.insert(want.key.clone()))
             .collect();
 
-        // 1. Build every new, changed or dead collector before stopping anything.
+        // 1. Build every new, changed or dead collector before stopping
+        // anything. A new interval alone keeps the instance; it is applied
+        // only once every build succeeded (HU286 SAC3).
         let mut built = Vec::new();
+        let mut retimes = Vec::new();
         for want in &desired {
             match self.running.get(&want.key) {
                 Some(running)
                     if running.fingerprint == want.fingerprint && !running.handle.is_finished() =>
                 {
-                    report.kept.push(want.key.clone());
+                    let period = want
+                        .interval
+                        .unwrap_or_else(|| running.collector.interval());
+                    if period == running.period {
+                        report.kept.push(want.key.clone());
+                    } else {
+                        retimes.push((want.key.clone(), period, want.interval.is_some()));
+                    }
                 }
                 _ => built.push((want.clone(), build(&want.key)?)),
             }
@@ -200,9 +221,21 @@ impl Supervisor {
             }
         }
 
+        // 4. Retime the kept collectors whose interval changed.
+        for (key, period, from_config) in retimes {
+            if let Some(running) = self.running.get_mut(&key) {
+                running.period = period;
+                // Never fails: send_replace works without receivers too.
+                running.period_tx.send_replace(period);
+                log_interval(&key, period, from_config);
+                report.retimed.push(key);
+            }
+        }
+
         report.started.sort();
         report.stopped.sort();
         report.kept.sort();
+        report.retimed.sort();
         self.publish_active();
         Ok(report)
     }
@@ -210,8 +243,13 @@ impl Supervisor {
     fn start(&mut self, want: DesiredCollector, collector: Box<dyn Collector>) {
         let token = self.cancel_token.child_token();
         let name = collector.name().to_owned();
+        let collector: Arc<dyn Collector> = Arc::from(collector);
+        let period = want.interval.unwrap_or_else(|| collector.interval());
+        let (period_tx, period_rx) = watch::channel(period);
+        log_interval(&want.key, period, want.interval.is_some());
         let handle = tokio::spawn(run_collector(
-            Arc::from(collector),
+            collector.clone(),
+            period_rx,
             self.envelope_tx.clone(),
             token.clone(),
             self.agent_state.clone(),
@@ -221,6 +259,9 @@ impl Supervisor {
             RunningCollector {
                 fingerprint: want.fingerprint,
                 name,
+                collector,
+                period,
+                period_tx,
                 token,
                 handle,
             },
@@ -252,6 +293,38 @@ impl Supervisor {
 /// the pass it is in (for example, envelopes waiting on a full channel).
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What a zero interval becomes: `tokio::time::interval` panics on zero, and
+/// a zero must never reach it, whatever its source (HU286 D6). Intervals
+/// from the config are whole seconds, so 1 s is their floor.
+const ZERO_INTERVAL_FLOOR: Duration = Duration::from_secs(1);
+
+fn floor(period: Duration) -> Duration {
+    if period.is_zero() {
+        ZERO_INTERVAL_FLOOR
+    } else {
+        period
+    }
+}
+
+/// A ticker whose first tick is at `start`, skipping missed ticks.
+fn ticker(start: Instant, period: Duration) -> Interval {
+    let mut ticker = tokio::time::interval_at(start, floor(period));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ticker
+}
+
+/// The cadence each collector task runs at (HU286 D7). The key is built from
+/// a known collector name, and the interval is a validated number: neither
+/// is a secret.
+fn log_interval(key: &str, period: Duration, from_config: bool) {
+    tracing::info!(
+        collector = %key,
+        interval_s = floor(period).as_secs(),
+        source = if from_config { "config" } else { "default" },
+        "collector interval set"
+    );
+}
+
 /// Cancel a collector task, give it `grace` to finish its current pass, then
 /// abort it: a pass can take up to twice the interval (hours for inventory)
 /// before it would see the cancellation. Shutdown uses no grace.
@@ -267,25 +340,24 @@ async fn stop(running: RunningCollector, grace: std::time::Duration) {
 }
 
 /// Run a single collector in a loop until the cancellation token fires.
+/// `period_rx` carries the interval; a new value retimes the loop without a
+/// pass at the change: the next pass is one new interval away (HU286 D3).
 async fn run_collector(
     collector: Arc<dyn Collector>,
+    mut period_rx: watch::Receiver<Duration>,
     envelope_tx: mpsc::Sender<Envelope>,
     cancel_token: CancellationToken,
     agent_state: AgentState,
 ) {
     let name = collector.name().to_owned();
-    let interval_dur = collector.interval();
-
-    // Timeout per collection is 2x the interval.
-    let timeout_dur = interval_dur.saturating_mul(2);
-
-    let mut interval = tokio::time::interval(interval_dur);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut period = floor(*period_rx.borrow_and_update());
+    // The first pass runs at once.
+    let mut interval = ticker(Instant::now(), period);
+    let mut listening = true;
 
     tracing::debug!(
         collector = %name,
-        interval_ms = interval_dur.as_millis() as u64,
-        timeout_ms = timeout_dur.as_millis() as u64,
+        interval_ms = period.as_millis() as u64,
         "collector task started"
     );
 
@@ -298,7 +370,22 @@ async fn run_collector(
                 return;
             }
 
+            changed = period_rx.changed(), if listening => {
+                if changed.is_err() {
+                    // The sender is gone: nothing retimes this task any more.
+                    listening = false;
+                    continue;
+                }
+                let next = floor(*period_rx.borrow_and_update());
+                if next != period {
+                    period = next;
+                    interval = ticker(Instant::now() + period, period);
+                }
+            }
+
             _ = interval.tick() => {
+                // Timeout per collection is 2x the interval.
+                let timeout_dur = period.saturating_mul(2);
                 let result = tokio::time::timeout(timeout_dur, collector.collect()).await;
 
                 match result {
