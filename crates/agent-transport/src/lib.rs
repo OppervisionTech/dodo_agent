@@ -96,6 +96,8 @@ pub struct CredentialStatus {
     generation: std::sync::atomic::AtomicU64,
     /// The last refresh was refused (403).
     refused: std::sync::atomic::AtomicBool,
+    /// The transport loop is in its refusal mode (review Q5a).
+    transport_refused: std::sync::atomic::AtomicBool,
 }
 
 impl CredentialStatus {
@@ -121,6 +123,18 @@ impl CredentialStatus {
     /// How many refreshes were accepted.
     pub fn generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The transport loop entered (`true`) or left its refusal mode.
+    pub fn set_transport_refused(&self, refused: bool) {
+        self.transport_refused
+            .store(refused, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the transport loop is in its refusal mode.
+    pub fn is_transport_refused(&self) -> bool {
+        self.transport_refused
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

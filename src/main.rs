@@ -3199,6 +3199,40 @@ mod tests {
         assert!(infos[0].contains("dropped=19"), "{infos:?}");
     }
 
+    #[test]
+    fn the_transport_tells_the_channel_while_it_is_refused() {
+        // HU285 review Q5a: a revoked API key answers 401 on the refresh, so
+        // the refresh never marks the credentials. The transport is refused
+        // by PermissionDenied; the command channel must know it.
+        let agent_state = state();
+        let mut refusal = TransportRefusal::new(
+            agent_transport::retry::REFUSAL_CURVE,
+            "agent",
+            Default::default(),
+        );
+        let credentials = refusal.credentials.clone();
+        let now = tokio::time::Instant::now();
+        assert!(!credentials.is_transport_refused());
+        refusal.refused(
+            now,
+            refusal.outgoing(now),
+            "PermissionDenied",
+            "API key revoked",
+            1,
+            &agent_state,
+        );
+        assert!(credentials.is_transport_refused(), "refusal not shared");
+        let due = refusal.refusal.as_ref().unwrap().next_probe;
+        refusal.failed(due, refusal.outgoing(due));
+        assert!(
+            credentials.is_transport_refused(),
+            "a failed probe ended it"
+        );
+        refusal.accepted(due);
+        assert!(!credentials.is_transport_refused(), "acceptance not shared");
+        assert!(!credentials.is_refused(), "the refresh's flag is its own");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_released_probe_that_fails_keeps_the_probe_already_scheduled() {
         // HU285 review N2: at the ceiling, a refresh accepted a minute before

@@ -278,6 +278,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unauthenticated_while_the_transport_is_refused_is_a_refusal() {
+        // HU285 review Q5a: a revoked API key answers 401 on the refresh,
+        // which marks nothing, and the transport is refused by
+        // PermissionDenied. An idle stream outlives the JWT; when it opens
+        // again, Unauthenticated took the normal backoff: a WARN every 60 s,
+        // for good. With the transport refused, it is a refusal.
+        let around = |wait: Duration, base: u64| {
+            let base = Duration::from_secs(base);
+            wait >= base.mul_f64(0.8) && wait <= base.mul_f64(1.2) + Duration::from_millis(1)
+        };
+        let unauthenticated = || Err(CommandError::Unauthenticated("token expired".into()));
+        let levels = Levels::default();
+        let credentials = agent_transport::SharedCredentialStatus::default();
+        credentials.set_transport_refused(true);
+        tracing::subscriber::with_default(levels.clone(), || {
+            let mut reconnect = Reconnect::new("agent", credentials.clone());
+            for base in [30, 60, 120, 240, 480, 900] {
+                let wait = reconnect.after("agent", false, &unauthenticated());
+                assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
+            }
+        });
+        assert_eq!(levels.errors.load(Ordering::SeqCst), 1);
+        assert_eq!(levels.warnings.load(Ordering::SeqCst), 5);
+        // The transport accepted: an expired JWT, the normal backoff.
+        credentials.set_transport_refused(false);
+        let mut reconnect = Reconnect::new("agent", credentials.clone());
+        assert_eq!(
+            reconnect.after("agent", false, &unauthenticated()),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            reconnect.after("agent", false, &unauthenticated()),
+            Duration::from_secs(2)
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn gateway_errors_between_refusals_keep_one_refusal() {
         // HU285 review I3 and M6(c), through run(): a gateway answers 503
