@@ -365,7 +365,7 @@ mod tests {
         crate::CollectorLocalConfig {
             name: name.into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         }
     }
@@ -490,6 +490,27 @@ mod tests {
             assert!(change.applied.is_empty(), "{label}: {:?}", change.applied);
             assert_eq!(change.effective.collectors, current.collectors, "{label}");
         }
+    }
+
+    #[test]
+    fn an_interval_change_applies_except_on_security() {
+        // HU286 D3, D8: an interval change is a runtime change for every
+        // collector but security, which keeps needing a restart (HU280 D10).
+        let current = base();
+        let mut candidate = current.clone();
+        candidate.collectors[0].interval_seconds = Some(30);
+        candidate.collectors[1].interval_seconds = Some(5);
+        let change = classify(&current, &candidate).expect("classify");
+        assert_eq!(change.applied, ["collectors"]);
+        assert!(change.needs_restart.is_empty());
+        assert_eq!(change.effective.collectors, candidate.collectors);
+
+        let mut candidate = current.clone();
+        candidate.collectors[2].interval_seconds = Some(60);
+        let change = classify(&current, &candidate).expect("classify");
+        assert_eq!(change.needs_restart, ["collectors.security#0"]);
+        assert!(change.applied.is_empty());
+        assert_eq!(change.effective.collectors, current.collectors);
     }
 
     #[test]

@@ -1776,7 +1776,7 @@ mod tests {
             .map(|name| agent_config::CollectorLocalConfig {
                 name: (*name).into(),
                 enabled: true,
-                interval_seconds: 1,
+                interval_seconds: None,
                 parameters: [
                     ("monitored_files", "/fixture/one,/fixture/two"),
                     ("scan_paths", "/fixture/certs"),
@@ -1795,13 +1795,13 @@ mod tests {
         config.collectors.push(agent_config::CollectorLocalConfig {
             name: "ignored".into(),
             enabled: true,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         });
         config.collectors.push(agent_config::CollectorLocalConfig {
             name: "cpu".into(),
             enabled: false,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         });
         let mut registry = agent_core::CollectorRegistry::new();
@@ -1826,7 +1826,7 @@ mod tests {
         agent_config::CollectorLocalConfig {
             name: name.into(),
             enabled,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         }
     }
@@ -1890,7 +1890,7 @@ mod tests {
         assert_ne!(changed[0], redacted[0]);
         // interval_seconds is not used (card PDYcGLqz): changing it must not
         // recreate the collector (logs would re-read every file).
-        config.collectors[1].interval_seconds = 99;
+        config.collectors[1].interval_seconds = Some(99);
         let interval = keys(&config);
         assert_eq!(interval[1], changed[1]);
         assert_eq!(changed[1], redacted[1]);

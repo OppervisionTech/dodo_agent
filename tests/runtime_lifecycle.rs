@@ -66,7 +66,7 @@ config_pull_interval_seconds: 1
 collectors:
   - name: heartbeat
     enabled: true
-    interval_seconds: 1
+    interval_seconds: 30
 "#,
             server.address,
             directory.0.join("buffer").display(),
@@ -173,7 +173,7 @@ config_pull_interval_seconds: 1
 collectors:
   - name: heartbeat
     enabled: true
-    interval_seconds: 1
+    interval_seconds: 30
 {extra}"#,
             server.address,
             directory.0.join("buffer").display(),

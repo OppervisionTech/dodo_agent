@@ -209,15 +209,8 @@ pub fn validate(config: &LocalAgentConfig) -> ConfigResult<()> {
             }
         }
     }
-    // Validate collector intervals. Messages name entries by position, never
-    // by value: they are logged on every rejected reload (HU280 SAC2).
-    for (i, c) in config.collectors.iter().enumerate() {
-        if c.enabled && c.interval_seconds == 0 {
-            return Err(ConfigError::Validation(format!(
-                "collectors[{i}] has interval_seconds=0, must be >= 1"
-            )));
-        }
-    }
+    // Collector intervals: range per collector, errors by position (HU286 D2).
+    crate::intervals::validate_intervals(&config.collectors)?;
 
     // Validate buffer
     if config.buffer.max_size_bytes < 1024 * 1024 {
@@ -306,7 +299,7 @@ mod tests {
         let mut config = LocalAgentConfig::default();
         config.collectors[0].name = "s3cr3t-name".into();
         config.collectors[0].enabled = true;
-        config.collectors[0].interval_seconds = 0;
+        config.collectors[0].interval_seconds = Some(0);
         let message = validate(&config).expect_err("zero interval").to_string();
         assert!(!message.contains("s3cr3t"), "{message}");
         assert!(message.contains("collectors[0]"), "{message}");
@@ -335,7 +328,7 @@ mod tests {
                 c.tls.client_key_path = "relative/key.pem".into();
             }),
             ("zero enabled collector interval", |c| {
-                c.collectors[0].interval_seconds = 0
+                c.collectors[0].interval_seconds = Some(0)
             }),
             ("undersized buffer", |c| c.buffer.max_size_bytes = 1),
             ("zero flush interval", |c| c.buffer.flush_interval_ms = 0),
@@ -399,11 +392,13 @@ mod tests {
     fn config_hash_of_the_staging_config_is_pinned() {
         // Golden value: a change to the hash format shows up here. Keys are
         // sorted, so it holds with and without serde_json's preserve_order.
+        // HU286 D1 changed it on purpose: entries without interval_seconds
+        // no longer serialize a 0.
         let config = parse_yaml(include_str!("../tests/fixtures/staging-agent.yaml"))
             .expect("staging config");
         assert_eq!(
             config_hash(&config).expect("hash"),
-            "90a2163393eb15248a405c4ef47318f2aeb8f18680b0c54d68daa1cef1d6685e"
+            "943a7420543f65a887c8ab7013530a5819a9a96c02accac39ebd5cfbb005870f"
         );
     }
     #[test]
@@ -540,7 +535,10 @@ mod tests {
             let config = parse_yaml(&one_collector("cpu", interval)).expect("parse");
             validate(&config).expect("absent interval is the default");
             let entry = serde_json::to_value(&config.collectors[1]).expect("json");
-            assert!(entry.get("interval_seconds").is_none(), "{interval:?}: {entry}");
+            assert!(
+                entry.get("interval_seconds").is_none(),
+                "{interval:?}: {entry}"
+            );
         }
         // The built-in defaults (no config file) follow the code too.
         let defaults = serde_json::to_value(LocalAgentConfig::default().collectors).expect("json");
@@ -590,7 +588,10 @@ mod tests {
                     .expect_err(&format!("{name} {bad} must be rejected"))
                     .to_string();
                 assert!(message.contains("collectors[1]"), "{name}: {message}");
-                assert!(message.contains(&format!("[{min}, {max}]")), "{name}: {message}");
+                assert!(
+                    message.contains(&format!("[{min}, {max}]")),
+                    "{name}: {message}"
+                );
                 assert!(!message.contains(name), "{name}: {message}");
                 assert!(!message.contains("s3cr3t"), "{name}: {message}");
                 if bad > 1 && !format!("[{min}, {max}]").contains(&bad.to_string()) {

@@ -59,7 +59,7 @@ mod tests {
             collectors: vec![crate::CollectorLocalConfig {
                 name: "cpu".to_string(),
                 enabled: true,
-                interval_seconds: 10,
+                interval_seconds: Some(10),
                 parameters: Default::default(),
             }],
             ..Default::default()
@@ -67,7 +67,7 @@ mod tests {
 
         let merged = merge(&local, &remote);
         assert_eq!(merged.collectors.len(), 1);
-        assert_eq!(merged.collectors[0].interval_seconds, 10);
+        assert_eq!(merged.collectors[0].interval_seconds, Some(10));
     }
 
     #[test]
