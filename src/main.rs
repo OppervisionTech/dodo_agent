@@ -754,7 +754,11 @@ fn desired_collectors(
             agent_config::loader::hash_value(&settings)?
         };
         desired.push((
-            agent_core::scheduler::DesiredCollector { key, fingerprint },
+            agent_core::scheduler::DesiredCollector {
+                key,
+                fingerprint,
+                interval: None,
+            },
             cc.clone(),
         ));
     }

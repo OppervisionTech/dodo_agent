@@ -93,6 +93,10 @@ pub async fn run(
 pub struct DesiredCollector {
     pub key: String,
     pub fingerprint: String,
+    /// Time between passes from the config; `None` means the collector's
+    /// own `interval()` (HU286 D1). Not part of the fingerprint: a new
+    /// interval retimes the running task instead of rebuilding it (D3).
+    pub interval: Option<std::time::Duration>,
 }
 
 /// What one reconcile pass did, by collector key (sorted).
@@ -101,6 +105,8 @@ pub struct Reconciled {
     pub started: Vec<String>,
     pub stopped: Vec<String>,
     pub kept: Vec<String>,
+    /// Kept with the same instance, at a new interval (HU286 D3).
+    pub retimed: Vec<String>,
 }
 
 struct RunningCollector {
@@ -458,8 +464,217 @@ mod tests {
             .map(|(key, fingerprint)| DesiredCollector {
                 key: key.to_string(),
                 fingerprint: fingerprint.to_string(),
+                interval: None,
             })
             .collect()
+    }
+
+    /// One desired collector with an optional interval in seconds.
+    fn want(key: &str, fingerprint: &str, seconds: Option<u64>) -> DesiredCollector {
+        DesiredCollector {
+            key: key.to_string(),
+            fingerprint: fingerprint.to_string(),
+            interval: seconds.map(Duration::from_secs),
+        }
+    }
+
+    /// Counts its passes; `interval()` is its code default.
+    struct Paced {
+        every: Duration,
+        passes: Arc<AtomicU64>,
+    }
+    impl Collector for Paced {
+        fn name(&self) -> &str {
+            "paced"
+        }
+        fn signal_type(&self) -> SignalType {
+            SignalType::Metric
+        }
+        fn interval(&self) -> Duration {
+            self.every
+        }
+        fn collect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>>
+        {
+            let passes = self.passes.clone();
+            Box::pin(async move {
+                passes.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// Builds `Paced` collectors with a default of `every`, one pass counter
+    /// and one build counter per key.
+    #[derive(Default)]
+    struct Pacer {
+        every: Duration,
+        builds: std::collections::HashMap<String, u32>,
+        passes: std::collections::HashMap<String, Arc<AtomicU64>>,
+    }
+    impl Pacer {
+        fn every(seconds: u64) -> Self {
+            Self {
+                every: Duration::from_secs(seconds),
+                ..Default::default()
+            }
+        }
+        fn build(&mut self, key: &str) -> Result<Option<Box<dyn Collector>>, String> {
+            if key.starts_with("broken") {
+                return Err(format!("cannot build {key}"));
+            }
+            *self.builds.entry(key.to_string()).or_default() += 1;
+            let passes = Arc::new(AtomicU64::new(0));
+            self.passes.insert(key.to_string(), passes.clone());
+            Ok(Some(Box::new(Paced {
+                every: self.every,
+                passes,
+            })))
+        }
+        fn passes(&self, key: &str) -> u64 {
+            self.passes[key].load(Ordering::Relaxed)
+        }
+    }
+
+    // The cadence tests run on a paused clock: a sleep jumps straight to the
+    // next timer, so pass counts are exact. Sleeps end between ticks.
+
+    #[tokio::test(start_paused = true)]
+    async fn the_config_interval_sets_the_cadence_and_absent_uses_the_default() {
+        // HU286 AC1, AC2.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut pacer = Pacer::every(5);
+        supervisor
+            .reconcile(
+                vec![want("cpu#0", "a", Some(15)), want("memory#0", "a", None)],
+                |k| pacer.build(k),
+            )
+            .await
+            .expect("start");
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert_eq!(pacer.passes("cpu#0"), 4, "0, 15, 30 and 45 s");
+        assert_eq!(pacer.passes("memory#0"), 12, "every 5 s, the default");
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_only_the_interval_retimes_the_same_instance() {
+        // HU286 AC4, D3: no rebuild (the logs collector would re-read its
+        // files), the other collectors are kept, and removing the interval
+        // goes back to the default.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut pacer = Pacer::every(5);
+        supervisor
+            .reconcile(
+                vec![want("cpu#0", "a", Some(5)), want("logs#0", "a", None)],
+                |k| pacer.build(k),
+            )
+            .await
+            .expect("start");
+        tokio::time::sleep(Duration::from_secs(17)).await; // passes at 0, 5, 10, 15
+        assert_eq!(pacer.passes("cpu#0"), 4);
+
+        let report = supervisor
+            .reconcile(
+                vec![want("cpu#0", "a", Some(15)), want("logs#0", "a", None)],
+                |k| pacer.build(k),
+            )
+            .await
+            .expect("retime");
+        assert_eq!(report.retimed, keys(&["cpu#0"]), "{report:?}");
+        assert_eq!(report.kept, keys(&["logs#0"]), "{report:?}");
+        assert!(
+            report.started.is_empty() && report.stopped.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(pacer.builds["cpu#0"], 1, "the instance is kept");
+        // Next passes at 32 and 47 s: no extra pass at the change.
+        tokio::time::sleep(Duration::from_secs(44)).await; // now 61 s
+        assert_eq!(pacer.passes("cpu#0"), 6);
+        assert_eq!(
+            pacer.passes("logs#0"),
+            13,
+            "logs untouched: 0..=60 every 5 s"
+        );
+
+        let report = supervisor
+            .reconcile(
+                vec![want("cpu#0", "a", None), want("logs#0", "a", None)],
+                |k| pacer.build(k),
+            )
+            .await
+            .expect("back to the default");
+        assert_eq!(report.retimed, keys(&["cpu#0"]), "{report:?}");
+        tokio::time::sleep(Duration::from_secs(11)).await; // 66 and 71 s
+        assert_eq!(pacer.passes("cpu#0"), 8);
+
+        let report = supervisor
+            .reconcile(
+                vec![want("cpu#0", "a", None), want("logs#0", "a", None)],
+                |k| pacer.build(k),
+            )
+            .await
+            .expect("unchanged");
+        assert!(report.retimed.is_empty(), "{report:?}");
+        assert_eq!(report.kept, keys(&["cpu#0", "logs#0"]));
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_interval_runs_every_second_without_panicking() {
+        // HU286 SAC1, D6: tokio::time::interval panics on zero; whatever
+        // reaches the scheduler, the task runs at the 1 s floor.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut pacer = Pacer::every(5);
+        supervisor
+            .reconcile(
+                vec![DesiredCollector {
+                    key: "cpu#0".into(),
+                    fingerprint: "a".into(),
+                    interval: Some(Duration::ZERO),
+                }],
+                |k| pacer.build(k),
+            )
+            .await
+            .expect("start");
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        assert_eq!(pacer.passes("cpu#0"), 11, "0..=10 s");
+        let report = supervisor
+            .reconcile(vec![want("cpu#0", "a", Some(5))], |k| pacer.build(k))
+            .await
+            .expect("alive");
+        assert_eq!(
+            report.retimed,
+            keys(&["cpu#0"]),
+            "the task is alive: {report:?}"
+        );
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_reconcile_does_not_retime() {
+        // HU286 SAC3: nothing changes unless every new collector was built.
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut supervisor = Supervisor::new(tx, CancellationToken::new(), test_state());
+        let mut pacer = Pacer::every(3);
+        supervisor
+            .reconcile(vec![want("cpu#0", "a", Some(5))], |k| pacer.build(k))
+            .await
+            .expect("start");
+        let result = supervisor
+            .reconcile(
+                vec![want("cpu#0", "a", Some(15)), want("broken#0", "a", None)],
+                |k| pacer.build(k),
+            )
+            .await;
+        assert!(result.is_err());
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        assert_eq!(pacer.passes("cpu#0"), 4, "still every 5 s: 0, 5, 10, 15");
+        supervisor.shutdown().await;
     }
 
     fn keys(list: &[&str]) -> Vec<String> {
