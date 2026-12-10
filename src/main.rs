@@ -3270,9 +3270,12 @@ mod tests {
 
     #[tokio::test]
     async fn probes_back_off_and_unauthenticated_counts_as_a_refusal_only_during_one() {
-        // HU285 AC3 (short curve), AC5 and AC6.
+        // HU285 AC3 (short curve), AC5 and AC6. No usable disk buffer: the
+        // gaps measure the probes, not fsync or a replay (review M6d).
         let directory = test_network::Directory::new();
-        let config = buffer(&directory);
+        let mut config = buffer(&directory);
+        std::fs::write(directory.0.join("blocked"), "file").unwrap();
+        config.path = directory.0.join("blocked/buffer").to_str().unwrap().into();
         let ingestor = scripted(|call| {
             if call.replay {
                 return accept(call);
@@ -3290,7 +3293,7 @@ mod tests {
             }
         })
         .await;
-        let short = curve(400, 1600);
+        let short = curve(1000, 4000);
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
         let cancel = CancellationToken::new();
         let agent_state = state();
@@ -3313,7 +3316,7 @@ mod tests {
         let mut fed = 0u64;
         let started = std::time::Instant::now();
         while ingestor.live_calls().len() < 8
-            && started.elapsed() < std::time::Duration::from_secs(15)
+            && started.elapsed() < std::time::Duration::from_secs(30)
         {
             tx.send(vec![envelope()]).await.unwrap();
             fed += 1;
@@ -3334,22 +3337,35 @@ mod tests {
             expected.next_wait(),
             expected.next_wait(),
         );
-        let now = std::time::Duration::ZERO;
+        // None: the next batch goes at once. Some: the wait of the probe.
         let waits = [
-            // 401 outside a refusal: to disk, the next batch goes at once.
-            now, // PermissionDenied: refusal mode.
-            first, second,
-            // 401 during the refusal counts as a refusal: the wait doubles.
-            third, // Unavailable during the refusal: to disk, same wait.
-            third, // Accepted: out of the refusal.
-            now,   // A new refusal starts over.
-            first,
+            // 401 outside a refusal: to disk, no refusal.
+            None,
+            // PermissionDenied: refusal mode.
+            Some(first),
+            Some(second),
+            // 401 during the refusal is a refusal: the wait doubles.
+            Some(third),
+            // Unavailable during the refusal: to disk, same wait.
+            Some(third),
+            // Accepted: out of the refusal.
+            None,
+            // A new refusal starts over.
+            Some(first),
         ];
         for (i, wait) in waits.iter().enumerate() {
             let gap = calls[i + 1] - calls[i];
+            // The floor shows no probe went early; the ceiling, only that
+            // none was lost (review M6d).
+            let expected = match wait {
+                None => gap < std::time::Duration::from_millis(700),
+                Some(wait) => {
+                    gap + std::time::Duration::from_millis(20) >= *wait
+                        && gap <= *wait + std::time::Duration::from_secs(1)
+                }
+            };
             assert!(
-                gap + std::time::Duration::from_millis(20) >= *wait
-                    && gap <= *wait + std::time::Duration::from_millis(300),
+                expected,
                 "call {} came {gap:?} after call {i}, expected {wait:?}",
                 i + 1
             );
