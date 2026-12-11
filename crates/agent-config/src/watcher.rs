@@ -737,6 +737,26 @@ mod tests {
         assert!(!rx.has_changed().expect("channel"));
     }
 
+    #[test]
+    fn capture_keeps_events_another_thread_logged_first() {
+        // HU292: tracing caches whether a callsite is enabled when its first
+        // event is logged, on whatever thread that is. Tests run in parallel
+        // and most capture nothing, so a capture must still get the events of
+        // its own thread, and only those, after another test logged there.
+        fn log() {
+            tracing::warn!("logged first on another thread");
+        }
+        let (logs, _guard) = capture();
+        std::thread::spawn(log).join().expect("other thread");
+        log();
+        let text = logs.text();
+        assert_eq!(
+            text.matches("logged first on another thread").count(),
+            1,
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn reload_logs_never_carry_config_values() {
         // SAC2: parameters can hold secrets; reload logs carry field names and
