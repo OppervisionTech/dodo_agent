@@ -439,3 +439,17 @@ Continua sem passada extra na troca.
   - Branch rebaseada sobre a `develop` em `42f70c3` (HU285).
   - Os revisores fecharam os achados da rodada 1 e apontaram 7 menores, todos tratados; detalhes na seção "Review adversarial", em "Rodada 2".
   - Rodados de novo, em container `rust:1` arm64: fmt, contratos do instalador e do release, clippy nas 3 variantes e no cross Windows com `-D warnings` e `cargo test --features linux --all` (409 passaram, 0 falhas, 6 ignorados).
+- **2026-12-10, validação no staging (AC7 ok):**
+  - Imagem `sha-0e08c6d` no DaemonSet (dodo_gitops#68), nos 3 nós. Medição de 60 min depois do rollout, comparada com os 40 min anteriores, com a mesma consulta nos dois lados: a taxa do contador `agent.envelopes.sent_total` de cada agent.
+  - Envelopes por minuto, somando os 3 pods: de 2.583 para 1.800 (−30,3%), dentro do previsto no item 5 (cerca de 30%). Por pod, a queda foi de −34%, −53% e −4%:
+    - a diferença entre os pods é o bloco de estado do cluster do kubernetes (item 7), que só o reporter envia;
+    - o reporter é o pod pronto com o menor nome (`kubernetes_state::is_reporter`), e com os nomes novos do rollout ele mudou de nó;
+    - descontado o bloco, cada pod caiu cerca de 250 envelopes por minuto, o que bate com o cpu e o memory saindo de 15 para 30 s.
+  - Heartbeat a cada 30 s (118 leituras em 59 min por agent) e 0 restarts.
+  - O WARN "log rate limit reached" só aparece no boot, já com o campo `cap`. Fora do boot, nenhum WARN nem ERROR nos 3 pods.
+  - O INFO "collector interval set" de cada task mostra o intervalo do ConfigMap com `source: config`.
+  - **Hot reload:** feito num pod temporário com ConfigMap próprio, sem TLS e com endpoint local, para não cadastrar agent nem mexer nos agents do DaemonSet. Só o `cpu` estava ligado.
+    - De 15 para 30 s: 63 s depois do apply, "config reload applied" com `retimed: ["cpu#0"]` e `started`, `stopped` e `kept` vazios. O intervalo entre lotes passou de 15,0 s para 30,0 s, com 17 envelopes por passada.
+    - De 30 para 15 s: 58 s depois do apply, o mesmo `retimed: ["cpu#0"]`. O intervalo voltou para 14,8 s em média.
+    - 0 restarts. O pod e o ConfigMap foram removidos no fim.
+  - A leitura do `/metrics` do ingestor por `signal_type` (task 9) não foi repetida: o contador por agent já mostra o volume, e nenhum dos 3 agents registrou falha de envio no período (nenhum WARN fora do boot).
