@@ -375,7 +375,7 @@ mod tests {
         }
     }
 
-    /// Captures everything the watcher logs while `f` runs.
+    /// What one test thread logged while its capture was on.
     #[derive(Clone, Default)]
     struct Logs(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Logs {
@@ -387,25 +387,59 @@ mod tests {
             Ok(())
         }
     }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
-        type Writer = Logs;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
     impl Logs {
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().expect("logs")).into_owned()
         }
     }
-    fn capture() -> (Logs, tracing::subscriber::DefaultGuard) {
+
+    thread_local! {
+        static CAPTURE: std::cell::RefCell<Option<Logs>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Writes each event to the capture of the thread that logs it; events of
+    /// threads without one are dropped.
+    struct ThreadCapture;
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadCapture {
+        type Writer = tracing_subscriber::fmt::writer::OptionalWriter<Logs>;
+        fn make_writer(&'a self) -> Self::Writer {
+            CAPTURE.with(|capture| capture.borrow().clone()).into()
+        }
+    }
+
+    /// Ends the capture of its thread when dropped.
+    struct Capturing(Option<Logs>);
+    impl Drop for Capturing {
+        fn drop(&mut self) {
+            let prior = self.0.take();
+            CAPTURE.with(|capture| *capture.borrow_mut() = prior);
+        }
+    }
+
+    /// Captures what this thread logs until the guard is dropped.
+    ///
+    /// HU292: one subscriber, the global default of the test binary, serves
+    /// every capture. With a per-test `set_default` events got lost: tracing
+    /// decides once per process whether a callsite is enabled, asking the
+    /// subscriber of the thread that logs there first; a test running in
+    /// parallel without a capture has none, and the callsite then stays
+    /// disabled on every thread.
+    fn capture() -> (Logs, Capturing) {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(ThreadCapture)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).expect("global subscriber");
+            // A callsite first reached while the subscriber was registered
+            // but not yet the default was decided without it.
+            tracing::callsite::rebuild_interest_cache();
+        });
         let logs = Logs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        let prior = CAPTURE.with(|capture| capture.replace(Some(logs.clone())));
+        (logs, Capturing(prior))
     }
 
     /// Waits for the next published config; fails instead of hanging.
@@ -735,6 +769,26 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(watcher.effective().clone());
         watcher.check_for_changes(&tx).await;
         assert!(!rx.has_changed().expect("channel"));
+    }
+
+    #[test]
+    fn capture_keeps_events_another_thread_logged_first() {
+        // HU292: tracing caches whether a callsite is enabled when its first
+        // event is logged, on whatever thread that is. Tests run in parallel
+        // and most capture nothing, so a capture must still get the events of
+        // its own thread, and only those, after another test logged there.
+        fn log() {
+            tracing::warn!("logged first on another thread");
+        }
+        let (logs, _guard) = capture();
+        std::thread::spawn(log).join().expect("other thread");
+        log();
+        let text = logs.text();
+        assert_eq!(
+            text.matches("logged first on another thread").count(),
+            1,
+            "{text}"
+        );
     }
 
     #[tokio::test]
