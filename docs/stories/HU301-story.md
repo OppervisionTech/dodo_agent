@@ -1,0 +1,295 @@
+# HU301 — A identidade do host é resolvida uma vez por processo
+
+## Contexto
+
+| Campo | Valor |
+|-------|-------|
+| Card | Trello, board Dodo Monitoring: [US] Identidade do host resolvida uma vez por processo no dodo_agent (https://trello.com/c/F4gCr5P4) |
+| Track | **Security-Critical** (obrigatório neste repo; aprovado no Gate 1). Mexe na identidade do host que o servidor usa para deduplicar hosts, contar vagas do plano (HU284) e decidir um recadastro, num arquivo de estado gravado como root ou como o usuário do serviço |
+| Repo | `dodo_agent`. Validação com a tag da imagem no DaemonSet do staging (repo de GitOps), feita pelo dev |
+| Branch | `fix/HU301-host-identity-once`, a partir de `develop` (`04f0e13`). O repo trabalha na `develop`; desvio do main-first já registrado na HU264 |
+| Referências | HU287 (`0723c4d`: identidade persistida em `/var/lib/aegis/host-id`, `O_NOFOLLOW`, falha fechada); HU290 no `dodo_helm_charts` (`52b914c`: o chart persiste o `host-id` por nó); HU284 (vagas por host) |
+| Card vizinho | UemTrhgz (gravação atômica do `agent_id`, dos certificados e do `seen_ports`) mexe no `publish_new_file` do mesmo `common.rs` (D7) |
+
+---
+
+## User Story
+
+**Como** time de plataforma que conta hosts pela identidade informada pelo agent
+**Quero** que o agent resolva a identidade do host uma vez no boot e use o mesmo valor até o fim do processo
+**Para** que um arquivo `host-id` apagado com o agent rodando não gere uma identidade nova, que vira host novo no próximo boot
+
+### Deve
+- Resolver a identidade no boot e manter em memória.
+- Se o arquivo sumir ou mudar com o agent rodando, logar WARN e não gravar outro valor.
+- Ter teste.
+
+### Não faz parte desta HU
+- O `publish_new_file` e o resto da gravação em `common.rs`. O card UemTrhgz vai mexer neles (D7).
+- O `agent_id`, os certificados e o `seen_ports` (UemTrhgz).
+- Fechar o diretório da identidade em 0700 (card mFDVq41C) e o uid dedicado do chart (HU293).
+- Guardar em memória os outros campos do `info()`. Hostname, versão do SO, contagem de CPUs, memória e boot time mudam com o host rodando (troca de hostname, upgrade, hotplug de CPU e memória) e continuam lidos a cada chamada.
+- A identidade no Windows, que segue como stub até a V2 (`windows/mod.rs:30`).
+- O servidor comparar o `host_id` do envelope com o do cadastro (card QQIi2kVb, no `dodo_ingestor`).
+- Config ou variável de ambiente nova, ou mudança no caminho do `host-id` (HU287, "NÃO fazer").
+
+---
+
+## Situação atual (lida no código em 2026-12-14, `develop` em `04f0e13`, sem rodar cargo)
+
+1. **Uma instância da plataforma por processo.** O `main` cria a plataforma uma vez (`src/main.rs:95`), resolve a identidade no boot com `platform.info()?` (`:96`) e guarda o `machine_id` no `AgentState` como `host_id` (`:108-116`). Depois compartilha a mesma instância com os coletores por `Arc` (`:149`).
+2. **Cada `info()` refaz a resolução inteira:**
+   - Linux: `crates/agent-platform/src/linux/mod.rs:200`, com a resolução em `:237-246`;
+   - Lite: `crates/agent-platform/src/lite/mod.rs:803-805` chama `build_platform_info` (`:695`), que chama `resolve_machine_id` (`:722`);
+   - a resolução (`crates/agent-platform/src/common.rs:98-119`) relê o `DODO_HOST_ID` (`:103`), `/etc/machine-id`, `/var/lib/dbus/machine-id`, o `host-id` persistido e o legado;
+   - sem nenhum deles, chega ao `read_or_generate_persisted` (`:256-293`), que **gera um UUID novo e o publica** (`publish_new_file`, `:340`). O único aviso é o WARN de identidade gerada (`:270-277`).
+3. **Quem chama `info()` com o agent rodando:**
+   - o coletor de CPU, a cada 5 s (`crates/agent-collectors/src/cpu.rs:49`, `:176`), só para obter a contagem de CPUs;
+   - o inventário, a cada hora por padrão (`inventory.rs:39`; faixa de 1 h a 24 h pela HU286, `crates/agent-config/src/intervals.rs:49`). Ele chama `info()?` (`:53`) e manda o `machine_id` no envelope `host` (`:62`).
+4. **O que acontece se o `host-id` some com o agent rodando**, num host sem machine-id (containers, edge, o DaemonSet do staging pela HU290):
+   - em até 5 s, o coletor de CPU gera uma identidade nova e a grava no `host-id`;
+   - o processo atual continua mandando o `host_id` antigo nos envelopes (`AgentState`), mas o inventário passa a mandar o novo como `machine_id`. São duas identidades no mesmo processo;
+   - no próximo boot, a nova vale. O enrollment vê que o `host_id` mudou desde o último cadastro e cadastra de novo (`crates/agent-transport/src/enrollment.rs:206-212`): host novo no servidor, vaga a mais e histórico partido.
+5. **Arquivo corrompido, ilegível ou trocado por symlink com o agent rodando.** A leitura endurecida da HU287 devolve erro:
+   - o coletor de CPU loga um WARN a cada 5 s (`cpu.rs:192`) e perde as métricas `cpu.count.*`;
+   - o inventário falha a passada inteira (`?` em `inventory.rs:53`).
+6. **Arquivo trocado por outro id válido com o agent rodando.** O `info()` seguinte devolve o id novo, e o inventário passa a reportá-lo. Os envelopes continuam com o do boot.
+7. **Custo do `info()` a cada 5 s:** relê hostname, `osrelease`, `/etc/os-release`, `/proc/cpuinfo`, `/proc/meminfo` e `/proc/stat`. Em kernels sem `/proc/sys/kernel/arch`, também executa `uname -m` (`linux/mod.rs:228-235`).
+8. **Testes atuais** chamam `info()` várias vezes na mesma instância e mudam os arquivos de identidade entre as chamadas, esperando a resolução nova a cada vez (`linux/tests.rs:125-141`, `:559-583`, `:586-612`). O fixture monta o `LinuxPlatform` pelos campos (`:22-25`). Os testes dos coletores usam o `MockPlatform` (`common.rs:526`).
+9. **A HU287 deixou este ponto fora de propósito** e o registrou como card próprio ("Não faz parte" e Story History da `HU287-story.md`).
+
+---
+
+## Decisões Técnicas
+
+| # | Decisão | Justificativa | Referência |
+|---|---------|---------------|------------|
+| D1 | **Resolver uma vez por instância da plataforma.** `LinuxPlatform` e `LitePlatform` ganham um `std::sync::OnceLock` com a identidade resolvida (valor e origem, D2). O primeiro `info()` resolve, e os seguintes devolvem o valor guardado. Uma falha não fica guardada: o boot sai com erro, como hoje. Como o `OnceLock::get_or_try_init` é instável, o código faz `get()`; se estiver vazio, resolve e chama `set()`. Se duas threads resolverem juntas, as duas chegam ao mesmo id (a HU287 publica sem sobrescrever), e o `set` que perde é descartado | Em produção há uma instância por processo (item 1), então "uma vez por instância" é "uma vez por processo". O `OnceLock` existe desde o Rust 1.70 (o MSRV é 1.75). Alternativas rejeitadas: `Mutex<Option<_>>` (lock e envenenamento, sem ganho); um `static` do processo (vazaria entre instâncias nos testes, que usam raízes diferentes); resolver no `new()` (é infalível e usado sem raiz pelos coletores e testes) | `linux/mod.rs:21-32`, `lite/mod.rs:38-44` |
+| D2 | **A origem fica guardada junto com o valor:** `DODO_HOST_ID`, arquivo do sistema (`/etc/machine-id` ou `/var/lib/dbus/machine-id`, com o caminho) ou arquivo persistido (`host-id`, também quando foi gerado ou migrado do legado agora). A resolução passa a devolver valor e origem numa função `resolve_*` nova. Ela recebe o valor do `DODO_HOST_ID` como parâmetro, para os testes não mexerem no ambiente do processo. `resolve_machine_id` continua público, com a mesma assinatura | A verificação (D3) só relê a origem que valeu no boot | `common.rs:53-62`, `:98-119` |
+| D3 | **Verificação sem geração.** Método novo no trait, `verify_host_identity()`, com implementação padrão "não verificado" (o Windows e o `MockPlatform` não mudam). No Linux e na Lite, uma função ao lado das `resolve_*` relê só a origem, sem gerar nada:<br>• `DODO_HOST_ID`: nada a verificar;<br>• arquivo do sistema igual: ok; ausente ou diferente: WARN, sem gravar;<br>• `host-id` igual: ok;<br>• `host-id` com outro id válido, inválido, ilegível, symlink ou diretório: WARN, sem gravar, e o processo segue com o id do boot;<br>• `host-id` ausente: ver Q1 (recomendado: republicar o id do boot com o `publish_new_file` de hoje, sem sobrescrever; se outro processo criou o arquivo antes com outro valor, WARN).<br>O resultado é um enum (Inalterado, Restaurado, Ausente, Diferente, Ilegível, Não verificado), que os testes conferem | O "Deve" pede WARN e nenhum valor novo gravado. A leitura do `host-id` é a da HU287 (`read_persisted_identity`: `O_NOFOLLOW`, limite de bytes, regra de formato), chamada sem mudança. Os testes conferem o enum, porque o `agent-platform` não tem captura de log nos testes (HU287) | `common.rs:121-126`, `:135` |
+| D4 | **Mensagem do WARN:** caminho, tipo da divergência e efeito no próximo início. Por exemplo: "this process keeps the identity it started with; the next start reads the file again". **Nunca** leva o id do boot nem o conteúdo do arquivo. É montada por uma função pura, testável (SAC4) | O systemd trata o machine-id como confidencial, e a HU287 proíbe ecoar o conteúdo de um arquivo de identidade rejeitado | HU287 D5 e D8 |
+| D5 | **Quem verifica: o inventário**, a cada passada, antes do envelope `host` (1 h por padrão, faixa de 1 h a 24 h). Uma falha na verificação vira WARN e não derruba a passada. Com o inventário desligado na config, não há verificação (registrado no PR). Rejeitados: verificar dentro do `info()` (um getter que grava, e a cada 5 s se a CPU continuar chamando); tarefa própria no `main.rs` (mais fiação para o mesmo efeito) | O inventário é o coletor que reporta a identidade, e a cadência dele basta para um arquivo que só muda por intervenção externa (Q3) | `inventory.rs:53` |
+| D6 | **O inventário reporta a identidade guardada.** O `machine_id` do envelope `host` passa a ser sempre o do boot, igual ao `host_id` do `AgentState` e ao do enrollment | Hoje, depois do item 4, o mesmo processo manda duas identidades | `src/main.rs:114`; `inventory.rs:62` |
+| D7 | **Fronteira com o UemTrhgz em `common.rs`.** Esta HU só mexe na resolução: as funções `resolve_*`, o código novo de verificação ao lado delas e os testes dessas funções. **Não mexe** em `publish_new_file`, `write_new_private_file`, `FileOps`, `read_or_generate_persisted*` nem `read_persisted_identity`: só os chama como estão. O UemTrhgz, por sua vez, não mexe nas funções `resolve_*`. A ordem recomendada é mergear esta HU primeiro (é menor) e o UemTrhgz rebasear; se ele mover ou renomear o `publish_new_file`, ajusta a chamada da republicação | Evita conflito de merge e decisões cruzadas no mesmo trecho | Gate 1, "Ordem recomendada" |
+| D8 | **CPU sem `info()`** (Q2). Método novo no trait, `cpu_counts()`, com implementação padrão que usa o `info()` (Windows e `MockPlatform` não mudam). Linux e Lite leem só `/proc/cpuinfo`, com as mesmas funções de contagem do `info()`. O `cpu.rs` passa a chamar `cpu_counts()` | Tira o coletor de 5 s do caminho da identidade, mesmo com o cache. Para de reler `os-release`, hostname, `meminfo` e `stat` e de executar `uname -m` a cada 5 s. Uma falha ao ler o hostname deixa de derrubar as métricas `cpu.count.*` | `cpu.rs:176`; `linux/mod.rs:162`, `:248-253`; `lite/mod.rs:738-758` |
+| D9 | **Testes que simulam um novo início usam uma instância nova** sobre a mesma raiz (por exemplo, `Fixture::restart()`). Os testes do item 8 continuam verificando o mesmo comportamento de boot: ordem de resolução, migração do legado, 0600 e falha fechada. Só passam a pedir uma instância nova a cada "início". O literal do fixture ganha o campo novo | Com o D1, uma mesma instância não resolve de novo; isso é o que a HU quer | `linux/tests.rs:22-25` |
+| D10 | **Testes dos coletores com uma plataforma de teste** que delega ao `MockPlatform` e conta as chamadas de `info()`, `cpu_counts()` e `verify_host_identity()`. Fica num módulo só de teste do `agent-collectors` (`test_platform.rs`), sem mexer no `MockPlatform` | O `MockPlatform` fica em `common.rs`, fora da fronteira do D7 | `common.rs:526` |
+| D11 | **Windows:** compila sem mudança de comportamento, porque os dois métodos novos têm implementação padrão. O clippy cruzado continua no CI | — | `windows/mod.rs:30` |
+| D12 | **Validação no staging** (dev, só leitura): tag nova no DaemonSet. Conferir que cada agent manda o mesmo `host_id` de antes, sem WARN de identidade, sem recadastro e com o mesmo `machine_id` no inventário. **Não apagar** o `host-id` no staging: isso criaria um host novo se algo der errado. O caminho de remoção e troca é provado pelos testes | O staging usa o `host-id` persistido no nó (HU290), que é o caminho desta HU | HU287 D13 |
+
+---
+
+## Threat Assessment (STRIDE)
+
+| # | Ameaça | Cenário | Risco | Mitigação |
+|---|--------|---------|-------|-----------|
+| T1 | Spoofing / Tampering | O `host-id` some com o agent rodando, e o coletor de CPU gera e grava uma identidade nova. No próximo boot o host vira outro: recadastro, vaga a mais e histórico partido | **Médio** (situação atual, item 4) | D1, D3, Q1. AC1, AC2, SAC1 |
+| T2 | Repudiation | No mesmo processo, o inventário reporta um `machine_id` diferente do `host_id` dos envelopes e do cadastro, e não dá para dizer de qual host veio um dado | Médio | D6. AC6 |
+| T3 | Tampering | Com o agent rodando, o `host-id` é trocado por outro id válido, por symlink ou por FIFO, e o agent passa a reportar o conteúdo novo ou segue o link | Baixo (o diretório é do root ou do usuário do agent) | D3: nada é adotado com o processo rodando; a leitura da HU287 (`O_NOFOLLOW`, `O_NONBLOCK`, fstat, limite). AC3, AC4, SAC2 |
+| T4 | Tampering / Elevation of Privilege | A republicação (Q1) grava como root no diretório de estado, e um symlink plantado no `host-id` ou no temporário faz o agent gravar num arquivo do sistema | Baixo | `publish_new_file` da HU287 sem mudança: temporário com `create_new` e nome aleatório, `link` que não segue o destino, 0600 desde a criação. SAC3 |
+| T5 | Information Disclosure | O WARN de divergência loga o id do boot ou o conteúdo do arquivo | Baixo | D4. SAC4 |
+| T6 | Denial of Service | A verificação ou a republicação falham (disco cheio, sistema de arquivos só leitura, EIO) e derrubam o inventário ou o processo | Baixo | Falha vira WARN; o inventário segue com o id da memória. SAC5 |
+| T7 | Spoofing (operacional) | A republicação desfaz um `host-id` apagado de propósito com o agent rodando, por exemplo ao preparar uma imagem para clonar. Os clones nascem com a mesma identidade | Baixo a médio, se a Q1 for "republicar" | O WARN diz que o arquivo foi restaurado. A documentação diz para parar o agent antes de apagar o `host-id`, como a mensagem da HU287 já orienta ("delete it only if this host never reported"). Q1 |
+
+---
+
+## Acceptance Criteria
+
+### AC1 — Arquivo apagado com o agent rodando
+**DADO** um `LinuxPlatform` com raiz de teste, sem machine-id, que já resolveu a identidade pelo `host-id`
+**QUANDO** o `host-id` é apagado e `info()` e `cpu_counts()` são chamados 100 vezes
+**ENTÃO** todas as chamadas devolvem o id do boot e nenhuma delas cria o `host-id`.
+- RED: hoje o segundo `info()` gera um UUID novo e o grava.
+
+### AC2 — Verificação com o arquivo ausente
+**DADO** o cenário do AC1
+**QUANDO** `verify_host_identity()` roda
+**ENTÃO**, com a Q1 recomendada:
+- o `host-id` volta com o id do boot, em modo 0600, e o resultado é "Restaurado";
+- uma instância nova sobre a mesma raiz (novo início) lê esse mesmo id.
+
+Se a Q1 for "só WARN": o resultado é "Ausente" e nenhum arquivo é criado.
+
+### AC3 — Arquivo trocado por outro id válido
+**DADO** uma plataforma que resolveu a identidade pelo `host-id`
+**QUANDO** o arquivo passa a ter outro id válido e `verify_host_identity()` e `info()` rodam
+**ENTÃO**:
+- o resultado é "Diferente";
+- o arquivo fica intacto;
+- o `info()` segue com o id do boot;
+- uma instância nova lê o id do arquivo. A regra do boot não muda.
+
+### AC4 — Arquivo inválido, vazio, ilegível ou trocado
+**DADO** o `host-id` vazio, fora da regra da HU287, sem permissão de leitura, como diretório, como FIFO ou como symlink para um arquivo com um id válido
+**QUANDO** `verify_host_identity()` e `info()` rodam
+**ENTÃO**:
+- o resultado é "Ilegível", sem panic e sem travar;
+- nada é gravado e o alvo do symlink fica intacto;
+- o `info()` segue com o id do boot.
+
+### AC5 — Outras origens
+**DADO** a identidade resolvida pelo `/etc/machine-id` (e, em outro caso, pelo `DODO_HOST_ID` passado à função)
+**QUANDO** o machine-id muda ou some e a verificação roda
+**ENTÃO**:
+- com o machine-id, o resultado é "Diferente" ou "Ausente" e nenhum arquivo é criado ou alterado;
+- com o `DODO_HOST_ID`, o resultado é "Não verificado".
+
+### AC6 — Inventário
+**DADO** a plataforma de teste do D10
+**QUANDO** o inventário coleta 3 vezes
+**ENTÃO**:
+- a verificação é chamada uma vez por passada;
+- o envelope `host` traz o `machine_id` do `info()`;
+- uma verificação que devolve erro não impede o envelope `host` nem os outros.
+
+### AC7 — CPU sem `info()`
+**DADO** a plataforma de teste do D10, com um `info()` que falha
+**QUANDO** o coletor de CPU coleta 10 vezes
+**ENTÃO**:
+- `info()` é chamado 0 vezes e `cpu_counts()`, 10;
+- as métricas `cpu.count.logical` e `cpu.count.physical` saem com os mesmos valores de hoje.
+
+No Linux, com o fixture: `cpu_counts()` funciona sem hostname nem `os-release` e devolve a mesma contagem que o `info()` (`linux/tests.rs:74`).
+- RED: hoje, com `info()` falhando, as métricas `cpu.count.*` não saem.
+
+### AC8 — Boot inalterado
+**DADO** os testes de identidade atuais de `common.rs` e `linux/tests.rs`: ordem de resolução, legado e migração, 0600, diretório sem gravação, corrompido, symlink, FIFO, concorrência em threads e em processos
+**QUANDO** rodam com uma instância nova a cada início (D9)
+**ENTÃO** passam verificando o mesmo de hoje
+
+### AC9 — Staging sem mudança de identidade
+**DADO** a imagem nova no DaemonSet do staging
+**QUANDO** o rollout termina
+**ENTÃO**, em 10 minutos:
+- cada agent manda o mesmo `host_id` de antes, sem WARN de identidade e sem recadastro;
+- 0 restarts.
+
+Na primeira passada do inventário, o `machine_id` é o mesmo `host_id`.
+
+### AC10 — CI verde
+**DADO** o PR
+**QUANDO** o CI roda
+**ENTÃO** todos os jobs passam, inclusive o clippy nas 3 features e o build cruzado para Windows
+
+---
+
+## Security Acceptance Criteria
+
+### SAC1 — Nenhuma identidade nova depois do boot
+**DADO** qualquer sequência de remoção, troca ou corrupção do `host-id` com o processo rodando
+**QUANDO** `info()`, `cpu_counts()` e `verify_host_identity()` rodam
+**ENTÃO**:
+- nenhum UUID novo é gerado;
+- o único valor que pode ser gravado é o id do boot (Q1), sempre sem sobrescrever um arquivo que existe.
+
+### SAC2 — Conteúdo novo não é adotado com o processo rodando
+**DADO** o `host-id` trocado por outro id, por symlink ou por FIFO
+**QUANDO** o agent continua rodando
+**ENTÃO** o `info()`, o inventário e os envelopes continuam com o id do boot
+
+### SAC3 — A republicação não segue symlink
+**DADO** um symlink plantado no `host-id`, pendente ou para um arquivo que existe
+**QUANDO** a verificação tenta republicar
+**ENTÃO** o alvo não é criado nem alterado, e o resultado não é "Restaurado"
+
+### SAC4 — WARN sem identidade
+**DADO** cada tipo de divergência
+**QUANDO** a mensagem do WARN é montada
+**ENTÃO** ela contém o caminho e o tipo, e não contém o id do boot nem o conteúdo do arquivo
+
+### SAC5 — Falha na verificação não derruba nada
+**DADO** um diretório de estado só leitura (ou um erro de IO injetado)
+**QUANDO** a verificação roda pelo inventário
+**ENTÃO** o resultado é um erro, logado como WARN, o processo não entra em panic e a passada do inventário termina
+
+---
+
+## Tasks
+
+1. **Testes RED**, num commit `test(HU301): ...`, que compilam com o código de hoje: AC1 e a parte do `info()` do AC3 e do AC4 em `linux/tests.rs`; AC7 no `cpu.rs`, com a plataforma de teste do D10 usando só os métodos que o trait já tem. → AC1, AC3, AC4, AC7
+2. **D1 e D2**: identidade guardada com a origem no Linux e na Lite; função `resolve_*` com origem e o `DODO_HOST_ID` como parâmetro. → AC1, SAC1, SAC2
+3. **D9**: os testes do item 8 com uma instância nova por início. → AC8
+4. **D3 e D4**: verificação ao lado das `resolve_*`, método no trait com implementação padrão, ligação no Linux e na Lite, mensagem testável. → AC2 a AC5, SAC1 a SAC5
+5. **D8**: `cpu_counts()` no trait, no Linux e na Lite; o `cpu.rs` passa a usá-lo. → AC7
+6. **D5 e D6**: o inventário chama a verificação a cada passada. → AC6
+7. **Checagens locais** no container `rust:1` (root, sem `/etc/machine-id`): `cargo fmt --all -- --check`; clippy com `-D warnings` nas 3 features e cruzado para Windows; `cargo test --features linux --all`. Mutações de controle: tirar o cache derruba o AC1; gravar no caso "Diferente" derruba o AC3; montar o WARN com o id derruba o SAC4. → AC8, AC10
+8. **Review adversarial** (2 revisores, checklist de segurança), CI e merge na `develop`, com aprovação. → AC10
+9. **Staging** (D12), pelo dev: tag nova no DaemonSet; conferir `host_id`, recadastro, inventário e restarts por 10 minutos. → AC9
+10. **Fechar**: card no Trello, resultado na story e aviso ao card UemTrhgz para rebasear (D7).
+
+---
+
+## Arquivos Envolvidos
+
+**dodo_agent** (lista fechada)
+- `docs/stories/HU301-story.md` (este arquivo)
+- `crates/agent-platform/src/lib.rs` (os dois métodos novos do trait, com implementação padrão; o enum da verificação; o tipo da contagem de CPUs)
+- `crates/agent-platform/src/common.rs` (só as `resolve_*`, a verificação ao lado delas e os testes dessas funções; D7)
+- `crates/agent-platform/src/linux/mod.rs` (cache, `cpu_counts`, verificação)
+- `crates/agent-platform/src/linux/tests.rs` (AC1 a AC5, AC7 e os ajustes do D9)
+- `crates/agent-platform/src/lite/mod.rs` (cache, `cpu_counts`, verificação)
+- `crates/agent-collectors/src/cpu.rs` (`cpu_counts()` e teste)
+- `crates/agent-collectors/src/inventory.rs` (verificação por passada e teste)
+- `crates/agent-collectors/src/lib.rs` (só o `#[cfg(test)] mod test_platform`)
+- `crates/agent-collectors/src/test_platform.rs` (novo, só teste; D10)
+
+**Validação** (pelo dev): a tag da imagem no DaemonSet do staging, no repo de GitOps.
+
+---
+
+## Dev Notes
+
+### Padrões a seguir
+- **Sem `unwrap()`, `expect()` nem `unsafe` em código de produção.** Só `?` e tratamento explícito. O `OnceLock` e o `publish_new_file` não precisam de `unsafe`. Se algum lock aparecer, o envenenamento segue o padrão do código: `unwrap_or_else(|e| e.into_inner())`.
+- **MSRV 1.75:** `OnceLock::get`/`set` sim; `get_or_try_init` não (instável).
+- **`cargo` não roda fora do container de build.** A fase de SPEC não rodou nada, porque o cargo baixa crates. Na implementação, tudo no container `rust:1` com `CARGO_INCREMENTAL=0`. Nesse container não há `/etc/machine-id`, então os testes de `tests/runtime_lifecycle.rs` usam o `/var/lib/aegis` do próprio container (HU287).
+- **Fronteira com o UemTrhgz (D7):** em `common.rs`, só as funções `resolve_*`, o código de verificação ao lado delas e os testes dessas funções. O `publish_new_file` só é chamado, nunca alterado.
+- Os testes não usam `std::env::set_var` (o ambiente é do processo inteiro e os testes rodam em paralelo). O `DODO_HOST_ID` entra como parâmetro (D2).
+- A Lite lê caminhos absolutos, sem raiz de teste. A lógica fica toda na função comum, testada em `common.rs` com diretório temporário; a Lite só a liga.
+- `linux/tests.rs` usa o `SERIAL` e o `Fixture` atuais. Um "novo início" é uma instância nova sobre a mesma raiz.
+- O enum da verificação é o que os testes conferem. O WARN é uma linha por verificação divergente (no máximo uma por passada do inventário), com a mensagem do D4.
+- Commits com `Refs: HU301`.
+
+### NÃO fazer (anti-patterns)
+- Gerar identidade depois do boot, em qualquer caminho (`info()`, `cpu_counts()`, verificação).
+- Sobrescrever ou truncar o `host-id`, ou gravar nele outro valor que não o id do boot.
+- Adotar o conteúdo novo do arquivo com o processo rodando.
+- Logar o id ou o conteúdo de um arquivo de identidade.
+- Guardar em memória os outros campos do `info()`.
+- Mexer no `publish_new_file`, no `write_new_private_file`, no `FileOps` ou no `read_or_generate_persisted*` (D7).
+- `static` global com a identidade (D1), variável de ambiente ou config nova.
+- Apagar o `host-id` no staging para testar (D12).
+
+---
+
+## Plano de validação
+
+- **Local** (implementação): Task 7, no container `rust:1`, com os resultados por AC e as mutações no PR. Um teste ponta a ponta com o binário exigiria esperar a passada do inventário (no mínimo 1 h); fica opcional e, se for feito, só num container descartável.
+- **Staging** (dev ou orquestrador, só leitura, depois do merge): AC9. Conferir antes e depois, na tabela de agents, `agent_id`, `host_id`, status e `updated_at`, e os logs dos pods novos (nenhum "generated a host identity", nenhum WARN de identidade, nenhum recadastro). Na primeira passada do inventário, o `machine_id` é o `host_id` de antes.
+
+---
+
+## Perguntas para o Gate 2
+
+- **Q1. Quando o `host-id` some com o agent rodando: republicar o id do boot ou só logar WARN?**
+  - Só WARN cumpre a letra do card ("não gravar outro valor"), mas o próximo boot não acha o arquivo, gera outro id e vira host novo. É o que o "Para" do card quer evitar.
+  - Republicar grava o **mesmo** valor, pelo `publish_new_file` da HU287 (sem sobrescrever, 0600, sem seguir symlink). O custo é o T7: um `host-id` apagado de propósito com o agent rodando volta na próxima passada do inventário.
+  - **Recomendação: republicar, com um WARN que diz que o arquivo foi restaurado**, e documentar que se para o agent antes de apagar o `host-id`.
+- **Q2. Tirar o coletor de CPU do `info()` (D8, método `cpu_counts()`)?**
+  - Com o D1, a correção não depende disso: o `info()` a cada 5 s já não geraria identidade.
+  - O D8 tira o coletor de 5 s do caminho da identidade, para de executar `uname -m` e de reler seis arquivos a cada 5 s, e separa as métricas de CPU de falhas que não têm a ver com elas.
+  - **Recomendação: sim, nesta HU.** São dois métodos com implementação padrão e um teste.
+- **Q3. A verificação fica no inventário (D5)?**
+  - Com o inventário desligado na config, não há verificação. Com intervalo de 24 h, um arquivo apagado pode ficar até 24 h sem voltar, e um restart nesse meio gera host novo.
+  - **Recomendação: sim, no inventário.** A alternativa é uma tarefa própria com cadência fixa no `main.rs`, que fica para depois se o caso aparecer.
+
+---
+
+## Story History
+
+- **2026-12-10, HU287 (`0723c4d`):** a identidade persistida passou a ser publicada sem sobrescrever (`publish_new_file`) e lida com `O_NOFOLLOW`, limite de bytes e regra de formato; identidade ruim falha fechada no boot. A resolução repetida a cada `info()` ficou fora e virou este card.
+- **2026-12-10, HU290 (`dodo_helm_charts`, `52b914c`):** o chart do agent passou a persistir o `host-id` por nó. Nos nós sem machine-id, como no staging, a identidade vem desse arquivo, que é o caminho desta HU.
+- **HU284 (`dodo_ingestor`):** as vagas do plano são contadas por host, então uma identidade nova é uma vaga a mais.
+- **HU286:** o intervalo do inventário passou a vir da config, de 1 h a 24 h.
+- **2026-12-13, Gate 1:** situação confirmada no código. Track Security-Critical (identidade do host e regra do repo), aprovado pelo dev. Fronteira com o UemTrhgz em `common.rs` combinada: esta HU não mexe no `publish_new_file`, e o UemTrhgz não mexe nas funções `resolve_*`. Ordem recomendada: esta HU antes do UemTrhgz.
+- **2026-12-14, SPEC e THREAT:** situação lida na `develop` (`04f0e13`), sem rodar cargo. Decisões D1 a D12; perguntas Q1 a Q3.
