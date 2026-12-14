@@ -2170,10 +2170,13 @@ mod tests {
     #[tokio::test]
     async fn apply_sets_the_log_level_through_the_handle() {
         // HU280 AC2 at the runtime: apply() must use the handle it was given.
+        // HU300 D5: the reload rebuilds the interest of every callsite, so
+        // the subscriber it reloads is installed, after the global one.
         use tracing_subscriber::prelude::*;
+        test_logs::install();
         let (filter, handle) =
             tracing_subscriber::reload::Layer::new(tracing_subscriber::EnvFilter::new("info"));
-        let _subscriber = tracing_subscriber::registry().with(filter);
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(filter));
         let agent_state = state();
         let (tx, _rx) = tokio::sync::mpsc::channel(1000);
         let mut config = agent_config::LocalAgentConfig {
@@ -2198,8 +2201,9 @@ mod tests {
 
     #[test]
     fn log_level_reloads_through_the_handle() {
-        // HU280 AC2.
+        // HU280 AC2. HU300 D5: the global subscriber first.
         use tracing_subscriber::prelude::*;
+        test_logs::install();
         #[derive(Clone, Default)]
         struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Logs {
@@ -2822,7 +2826,7 @@ mod tests {
         // still buffers to disk; the refresh retries on the failure curve
         // and logs one ERROR until it is accepted again.
         use agent_transport::enrollment::RefreshError;
-        let (logs, _guard) = capture_logs();
+        let (logs, _guard) = test_logs::capture();
         let credentials = agent_transport::CredentialStatus::default();
         let outcomes = vec![
             Err(RefreshError::ClockSkew(-120)),
@@ -2891,7 +2895,7 @@ mod tests {
     async fn a_refused_refresh_backs_off_to_fifteen_minutes_and_starts_over_after_acceptance() {
         // HU285 AC9.
         use agent_transport::enrollment::RefreshError;
-        let (logs, _guard) = capture_logs();
+        let (logs, _guard) = test_logs::capture();
         let refused = || Err(RefreshError::Refused("agent is not active".into()));
         let mut outcomes: Vec<_> = (0..8).map(|_| refused()).collect();
         outcomes.push(Ok(std::time::Duration::from_secs(45 * 60)));
@@ -2919,7 +2923,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_refresh_backs_off_to_two_minutes() {
         // HU285 AC10.
-        let (logs, _guard) = capture_logs();
+        let (logs, _guard) = test_logs::capture();
         let outcomes = (0..5)
             .map(|_| {
                 Err(agent_transport::enrollment::RefreshError::Failed(
@@ -2966,7 +2970,7 @@ mod tests {
                 Err(RefreshError::Refused("agent is not active".into())),
             ]
         }
-        let (logs, _guard) = capture_logs();
+        let (logs, _guard) = test_logs::capture();
         std::thread::spawn(|| refresh_on_this_thread(refused_twice()))
             .join()
             .expect("other thread");
@@ -2991,7 +2995,7 @@ mod tests {
                 })
                 .collect()
         }
-        let (logs, _guard) = capture_logs();
+        let (logs, _guard) = test_logs::capture();
         refresh_on_this_thread(failed());
         assert_eq!(logs.at("WARN").len(), 5, "{:?}", logs.at("WARN"));
         std::thread::spawn(|| {
@@ -3125,45 +3129,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Log lines at INFO and above, captured on this thread (HU285 D8).
-    #[derive(Clone, Default)]
-    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Captured {
-        fn at(&self, level: &str) -> Vec<String> {
-            String::from_utf8_lossy(&self.0.lock().unwrap())
-                .lines()
-                .filter(|line| line.trim_start().starts_with(level))
-                .map(String::from)
-                .collect()
-        }
-    }
-
-    fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
-        use tracing_subscriber::prelude::*;
-        let logs = Captured::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::new("info"))
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .without_time()
-                    .with_writer(move || writer.clone()),
-            );
-        (logs, tracing::subscriber::set_default(subscriber))
-    }
-
     /// Whether `condition` holds within 10 s.
     async fn eventually(mut condition: impl FnMut() -> bool) -> bool {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -3263,7 +3228,7 @@ mod tests {
     #[test]
     fn refusal_probes_follow_the_curve_and_start_over_after_acceptance() {
         // HU285 AC3 with the real curve, AC6 (same wait) and D8 (logs).
-        let (logs, _guard) = capture_logs();
+        let (logs, _guard) = test_logs::capture();
         let agent_state = state();
         let mut refusal = TransportRefusal::new(
             agent_transport::retry::REFUSAL_CURVE,
@@ -3641,7 +3606,7 @@ mod tests {
     #[tokio::test]
     async fn refused_batches_are_dropped_and_logged_once_until_a_probe_is_accepted() {
         // HU285 AC1 and AC2.
-        let (logs, _guard) = capture_logs();
+        let (logs, _guard) = test_logs::capture();
         let directory = test_network::Directory::new();
         let config = buffer(&directory);
         let accepting = Arc::new(std::sync::atomic::AtomicBool::new(false));
