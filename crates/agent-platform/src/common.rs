@@ -172,6 +172,9 @@ pub(crate) enum HostIdentitySource {
 pub(crate) struct HostIdentity {
     id: String,
     source: HostIdentitySource,
+    /// The machine-id files that come before `source` and had no identity
+    /// at boot: one that gets one makes the next start another host.
+    preceding: Vec<std::path::PathBuf>,
 }
 
 /// Shows where the identity came from, never the identity (HU301 SAC4).
@@ -180,6 +183,7 @@ impl std::fmt::Debug for HostIdentity {
         f.debug_struct("HostIdentity")
             .field("id", &"<redacted>")
             .field("source", &self.source)
+            .field("preceding", &self.preceding)
             .finish()
     }
 }
@@ -241,21 +245,26 @@ pub(crate) fn resolve_identity_from_paths(
         return Ok(HostIdentity {
             id,
             source: HostIdentitySource::Override,
+            preceding: Vec::new(),
         });
     }
+    let mut preceding = Vec::new();
     for path in paths {
         if let Some(id) = read_identity(&path) {
             return Ok(HostIdentity {
                 id,
                 source: HostIdentitySource::System(path),
+                preceding,
             });
         }
+        preceding.push(path);
     }
     let persisted = std::path::PathBuf::from(fallback_path);
     if let Some(id) = read_persisted_identity(&persisted)? {
         return Ok(HostIdentity {
             id,
             source: HostIdentitySource::Persisted(persisted),
+            preceding,
         });
     }
     let legacy = match legacy_path {
@@ -266,6 +275,7 @@ pub(crate) fn resolve_identity_from_paths(
     Ok(HostIdentity {
         id,
         source: HostIdentitySource::Persisted(persisted),
+        preceding,
     })
 }
 
@@ -286,8 +296,26 @@ fn check_host_identity(boot: &HostIdentity, ops: FileOps) -> PlatformResult<Host
     inspect_host_identity(boot, ops).map(|(check, _)| check)
 }
 
-/// What the check found, and the file it is about.
+/// What the check found, and the file it is about: the source of the boot
+/// or, when that one is unchanged, a machine-id that comes before it and
+/// now holds another identity, which the next start would use.
 fn inspect_host_identity(
+    boot: &HostIdentity,
+    ops: FileOps,
+) -> PlatformResult<(HostIdentityCheck, Option<&std::path::Path>)> {
+    let found = inspect_source(boot, ops)?;
+    if found.0 != HostIdentityCheck::Unchanged {
+        return Ok(found);
+    }
+    for path in &boot.preceding {
+        if read_identity(path).is_some_and(|id| id != boot.id) {
+            return Ok((HostIdentityCheck::Superseded, Some(path.as_path())));
+        }
+    }
+    Ok(found)
+}
+
+fn inspect_source(
     boot: &HostIdentity,
     ops: FileOps,
 ) -> PlatformResult<(HostIdentityCheck, Option<&std::path::Path>)> {
