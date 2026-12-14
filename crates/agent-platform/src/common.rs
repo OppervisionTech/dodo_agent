@@ -308,8 +308,12 @@ fn inspect_host_identity(
         return Ok(found);
     }
     for path in &boot.preceding {
-        if read_identity(path).is_some_and(|id| id != boot.id) {
-            return Ok((HostIdentityCheck::Superseded, Some(path.as_path())));
+        // A file the next start would skip supersedes nothing, and a failed
+        // read here does not fail the check of the source of the boot.
+        if let Ok(SystemFile::Identity(id)) = read_system_identity(path) {
+            if id != boot.id {
+                return Ok((HostIdentityCheck::Superseded, Some(path.as_path())));
+            }
         }
     }
     Ok(found)
@@ -322,7 +326,7 @@ fn inspect_source(
     Ok(match &boot.source {
         HostIdentitySource::Override => (HostIdentityCheck::NotVerified, None),
         HostIdentitySource::System(path) => {
-            (check_system_identity(path, &boot.id), Some(path.as_path()))
+            (check_system_identity(path, &boot.id)?, Some(path.as_path()))
         }
         HostIdentitySource::Persisted(path) => {
             let check = check_persisted_identity(path, &boot.id, ops)?;
@@ -331,15 +335,79 @@ fn inspect_source(
     })
 }
 
-/// Reads a machine-id file as the boot does: a file the boot would skip
-/// (gone or blank) counts as missing.
-fn check_system_identity(path: &std::path::Path, boot_id: &str) -> HostIdentityCheck {
-    match std::fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => HostIdentityCheck::Missing,
-        Ok(text) => same_identity(text.trim(), boot_id),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostIdentityCheck::Missing,
-        Err(_) => HostIdentityCheck::Unreadable,
+/// Compares a machine-id file with the identity of the boot. A file the
+/// boot would skip (gone or blank) counts as missing.
+fn check_system_identity(
+    path: &std::path::Path,
+    boot_id: &str,
+) -> PlatformResult<HostIdentityCheck> {
+    Ok(match read_system_identity(path)? {
+        SystemFile::Missing => HostIdentityCheck::Missing,
+        SystemFile::Identity(id) => same_identity(&id, boot_id),
+        SystemFile::Invalid => HostIdentityCheck::Invalid,
+        SystemFile::Unreadable => HostIdentityCheck::Unreadable,
+    })
+}
+
+/// What the check finds at a machine-id file.
+enum SystemFile {
+    /// Gone or blank: the boot skips it.
+    Missing,
+    Identity(String),
+    /// Not a regular file, too large or not UTF-8.
+    Invalid,
+    /// The user the agent runs as may not read it.
+    Unreadable,
+}
+
+/// Reads a machine-id file for the check, once per pass: at most
+/// [`MAX_IDENTITY_FILE_BYTES`] of a regular file, and never blocking on a
+/// FIFO. A symbolic link is followed, as at boot: `/var/lib/dbus/machine-id`
+/// is often one to `/etc/machine-id`. Any other failed read is an error of
+/// this pass.
+fn read_system_identity(path: &std::path::Path) -> PlatformResult<SystemFile> {
+    let failed = |error: std::io::Error| {
+        PlatformError::Io(std::io::Error::new(
+            error.kind(),
+            format!("reading machine-id {}: {error}", path.display()),
+        ))
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: opening a FIFO without a writer would block the pass.
+        options.custom_flags(libc::O_NONBLOCK);
     }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SystemFile::Missing);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(SystemFile::Unreadable);
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    // fstat on the open descriptor: a FIFO or a device (`/dev/zero`) is
+    // never read.
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Ok(SystemFile::Invalid);
+    }
+    let bytes = read_bounded(file).map_err(failed)?;
+    if bytes.len() as u64 > MAX_IDENTITY_FILE_BYTES {
+        return Ok(SystemFile::Invalid);
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(SystemFile::Invalid);
+    };
+    let id = text.trim();
+    Ok(if id.is_empty() {
+        SystemFile::Missing
+    } else {
+        SystemFile::Identity(id.to_string())
+    })
 }
 
 /// Reads the persisted `host-id` as the boot does (HU287: no symlink, no
