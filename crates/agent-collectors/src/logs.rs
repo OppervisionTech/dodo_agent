@@ -782,63 +782,13 @@ mod tests {
         assert_eq!(late, 100_000);
     }
 
-    /// Records the `cap` field of every "log rate limit reached" WARN.
-    #[derive(Clone, Default)]
-    struct Cuts(Arc<std::sync::Mutex<Vec<String>>>);
-    impl tracing::Subscriber for Cuts {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            #[derive(Default)]
-            struct Fields {
-                message: String,
-                cap: String,
-            }
-            impl tracing::field::Visit for Fields {
-                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    if field.name() == "cap" {
-                        self.cap = value.to_owned();
-                    }
-                }
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        self.message = format!("{value:?}");
-                    }
-                }
-            }
-            let mut fields = Fields::default();
-            event.record(&mut fields);
-            if fields.message.starts_with("log rate limit reached") {
-                self.0.lock().expect("cuts").push(fields.cap);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn the_warn_says_which_limit_cut_the_pass() {
         // HU286 review round 2: the WARN tells the per-second limit from the
         // per-pass cap, which drops lines below max_lines_per_sec once the
         // interval passes 100,000 / max_lines_per_sec seconds.
-        // tracing caches a callsite's interest for all threads. With a single
-        // dispatcher registered, a test on another thread that reaches the
-        // WARN first caches it from its own empty default, and the WARN never
-        // gets here; with two registered, every one of them is asked.
-        let _second = tracing::Dispatch::new(Cuts::default());
-        let cuts = Cuts::default();
-        let _guard = tracing::subscriber::set_default(cuts.clone());
+        let (logs, _guard) = crate::test_logs::capture();
         let (dir, collector) = tail_collector("cut-per-sec", 500);
         append_lines(&dir, 3_000);
         collector.collect().await.unwrap();
@@ -849,7 +799,10 @@ mod tests {
         append_lines(&dir, 150_000);
         collector.collect().await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(*cuts.0.lock().unwrap(), ["per_sec", "per_pass"]);
+        let cuts = logs.lines_with("log rate limit reached");
+        assert_eq!(cuts.len(), 2, "{cuts:?}");
+        assert!(cuts[0].ends_with(" cap=\"per_sec\""), "{cuts:?}");
+        assert!(cuts[1].ends_with(" cap=\"per_pass\""), "{cuts:?}");
     }
 
     #[cfg(target_os = "linux")]
