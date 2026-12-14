@@ -610,3 +610,91 @@ fn unreadable_or_corrupt_legacy_state_never_silently_rotates_the_host() {
     assert!(f.platform.info().is_err());
     assert!(!f.platform.path(FALLBACK_HOST_ID_PATH).exists());
 }
+
+/// HU301: a host without machine-id whose identity came from the persisted
+/// `host-id` at boot.
+fn booted_from_the_persisted_identity(f: &Fixture) -> PathBuf {
+    f.host();
+    fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
+    f.write(FALLBACK_HOST_ID_PATH, "boot-host-id\n");
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    f.platform.path(FALLBACK_HOST_ID_PATH)
+}
+
+/// HU301 AC1, SAC1: a `host-id` deleted while the agent runs is never
+/// generated again by the calls that run every few seconds.
+#[test]
+fn a_host_id_deleted_while_running_keeps_the_boot_identity_and_writes_nothing() {
+    let f = Fixture::new();
+    let state = booted_from_the_persisted_identity(&f);
+    fs::remove_file(&state).unwrap();
+    for _ in 0..100 {
+        assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    }
+    assert!(!state.exists(), "no identity may be written after boot");
+}
+
+/// HU301 AC3, SAC2: another valid id in the file is not adopted while the
+/// process runs.
+#[test]
+fn a_host_id_replaced_while_running_is_not_adopted() {
+    let f = Fixture::new();
+    let state = booted_from_the_persisted_identity(&f);
+    fs::write(&state, "other-host-id\n").unwrap();
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    assert_eq!(fs::read_to_string(&state).unwrap(), "other-host-id\n");
+}
+
+/// HU301 AC4, SAC2: whatever replaces the file while the process runs, the
+/// boot identity stays, nothing is written and a symlink target is left
+/// alone.
+#[test]
+fn a_host_id_broken_while_running_keeps_the_boot_identity() {
+    for case in [
+        "empty",
+        "invalid",
+        "unreadable",
+        "directory",
+        "fifo",
+        "symlink",
+    ] {
+        let f = Fixture::new();
+        let state = booted_from_the_persisted_identity(&f);
+        let target = f.platform.path("/srv/elsewhere");
+        match case {
+            "empty" => fs::write(&state, "").unwrap(),
+            "invalid" => fs::write(&state, "not an id\n").unwrap(),
+            "unreadable" => {
+                fs::set_permissions(&state, fs::Permissions::from_mode(0o000)).unwrap();
+                if fs::read(&state).is_ok() {
+                    // Root reads it anyway (the build container): the case
+                    // only means something for the service user, as in CI.
+                    continue;
+                }
+            }
+            "directory" => {
+                fs::remove_file(&state).unwrap();
+                fs::create_dir(&state).unwrap();
+            }
+            "fifo" => {
+                fs::remove_file(&state).unwrap();
+                let made = Command::new("mkfifo").arg(&state).status().unwrap();
+                assert!(made.success());
+            }
+            _ => {
+                f.write("/srv/elsewhere", "valid-looking-id");
+                fs::remove_file(&state).unwrap();
+                symlink(&target, &state).unwrap();
+            }
+        }
+        assert_eq!(
+            f.platform.info().map(|info| info.machine_id).ok().as_deref(),
+            Some("boot-host-id"),
+            "{case}"
+        );
+        if case == "symlink" {
+            assert_eq!(fs::read_to_string(&target).unwrap(), "valid-looking-id");
+            assert!(fs::symlink_metadata(&state).unwrap().file_type().is_symlink());
+        }
+    }
+}
