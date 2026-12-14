@@ -66,7 +66,7 @@
 |---|---------|---------------|------------|
 | D1 | **Resolver uma vez por instância da plataforma.** `LinuxPlatform` e `LitePlatform` ganham um `std::sync::OnceLock` com a identidade resolvida (valor e origem, D2). O primeiro `info()` resolve, e os seguintes devolvem o valor guardado. Uma falha não fica guardada: o boot sai com erro, como hoje. Como o `OnceLock::get_or_try_init` é instável, o código faz `get()`; se estiver vazio, resolve e chama `set()`. Se duas threads resolverem juntas, as duas chegam ao mesmo id (a HU287 publica sem sobrescrever), e o `set` que perde é descartado | Em produção há uma instância por processo (item 1), então "uma vez por instância" é "uma vez por processo". O `OnceLock` existe desde o Rust 1.70 (o MSRV é 1.75). Alternativas rejeitadas: `Mutex<Option<_>>` (lock e envenenamento, sem ganho); um `static` do processo (vazaria entre instâncias nos testes, que usam raízes diferentes); resolver no `new()` (é infalível e usado sem raiz pelos coletores e testes) | `linux/mod.rs:21-32`, `lite/mod.rs:38-44` |
 | D2 | **A origem fica guardada junto com o valor:** `DODO_HOST_ID`, arquivo do sistema (`/etc/machine-id` ou `/var/lib/dbus/machine-id`, com o caminho) ou arquivo persistido (`host-id`, também quando foi gerado ou migrado do legado agora). A resolução passa a devolver valor e origem numa função `resolve_*` nova. Ela recebe o valor do `DODO_HOST_ID` como parâmetro, para os testes não mexerem no ambiente do processo. `resolve_machine_id` continua público, com a mesma assinatura | A verificação (D3) só relê a origem que valeu no boot | `common.rs:53-62`, `:98-119` |
-| D3 | **Verificação sem geração.** Método novo no trait, `verify_host_identity()`, com implementação padrão "não verificado" (o Windows e o `MockPlatform` não mudam). No Linux e na Lite, uma função ao lado das `resolve_*` relê só a origem, sem gerar nada:<br>• `DODO_HOST_ID`: nada a verificar;<br>• arquivo do sistema igual: ok; ausente ou diferente: WARN, sem gravar;<br>• `host-id` igual: ok;<br>• `host-id` com outro id válido, inválido, ilegível, symlink ou diretório: WARN, sem gravar, e o processo segue com o id do boot;<br>• `host-id` ausente: ver Q1 (recomendado: republicar o id do boot com o `publish_new_file` de hoje, sem sobrescrever; se outro processo criou o arquivo antes com outro valor, WARN).<br>O resultado é um enum (Inalterado, Restaurado, Ausente, Diferente, Ilegível, Não verificado), que os testes conferem | O "Deve" pede WARN e nenhum valor novo gravado. A leitura do `host-id` é a da HU287 (`read_persisted_identity`: `O_NOFOLLOW`, limite de bytes, regra de formato), chamada sem mudança. Os testes conferem o enum, porque o `agent-platform` não tem captura de log nos testes (HU287) | `common.rs:121-126`, `:135` |
+| D3 | **Verificação sem geração.** Método novo no trait, `verify_host_identity()`, com implementação padrão "não verificado" (o Windows e o `MockPlatform` não mudam). No Linux e na Lite, uma função ao lado das `resolve_*` relê só a origem, sem gerar nada:<br>• `DODO_HOST_ID`: nada a verificar;<br>• arquivo do sistema igual: ok; ausente ou diferente: WARN, sem gravar;<br>• `host-id` igual: ok;<br>• `host-id` com outro id válido, inválido, ilegível, symlink ou diretório: WARN, sem gravar, e o processo segue com o id do boot;<br>• `host-id` ausente: republicar o id do boot com o `publish_new_file` de hoje, sem sobrescrever, e logar WARN de arquivo restaurado (Q1); se outro processo criou o arquivo antes com outro valor, WARN.<br>O resultado é um enum (Inalterado, Restaurado, Ausente, Diferente, Ilegível, Não verificado), que os testes conferem | O "Deve" pede WARN e nenhum valor novo gravado. A leitura do `host-id` é a da HU287 (`read_persisted_identity`: `O_NOFOLLOW`, limite de bytes, regra de formato), chamada sem mudança. Os testes conferem o enum, porque o `agent-platform` não tem captura de log nos testes (HU287) | `common.rs:121-126`, `:135` |
 | D4 | **Mensagem do WARN:** caminho, tipo da divergência e efeito no próximo início. Por exemplo: "this process keeps the identity it started with; the next start reads the file again". **Nunca** leva o id do boot nem o conteúdo do arquivo. É montada por uma função pura, testável (SAC4) | O systemd trata o machine-id como confidencial, e a HU287 proíbe ecoar o conteúdo de um arquivo de identidade rejeitado | HU287 D5 e D8 |
 | D5 | **Quem verifica: o inventário**, a cada passada, antes do envelope `host` (1 h por padrão, faixa de 1 h a 24 h). Uma falha na verificação vira WARN e não derruba a passada. Com o inventário desligado na config, não há verificação (registrado no PR). Rejeitados: verificar dentro do `info()` (um getter que grava, e a cada 5 s se a CPU continuar chamando); tarefa própria no `main.rs` (mais fiação para o mesmo efeito) | O inventário é o coletor que reporta a identidade, e a cadência dele basta para um arquivo que só muda por intervenção externa (Q3) | `inventory.rs:53` |
 | D6 | **O inventário reporta a identidade guardada.** O `machine_id` do envelope `host` passa a ser sempre o do boot, igual ao `host_id` do `AgentState` e ao do enrollment | Hoje, depois do item 4, o mesmo processo manda duas identidades | `src/main.rs:114`; `inventory.rs:62` |
@@ -89,7 +89,7 @@
 | T4 | Tampering / Elevation of Privilege | A republicação (Q1) grava como root no diretório de estado, e um symlink plantado no `host-id` ou no temporário faz o agent gravar num arquivo do sistema | Baixo | `publish_new_file` da HU287 sem mudança: temporário com `create_new` e nome aleatório, `link` que não segue o destino, 0600 desde a criação. SAC3 |
 | T5 | Information Disclosure | O WARN de divergência loga o id do boot ou o conteúdo do arquivo | Baixo | D4. SAC4 |
 | T6 | Denial of Service | A verificação ou a republicação falham (disco cheio, sistema de arquivos só leitura, EIO) e derrubam o inventário ou o processo | Baixo | Falha vira WARN; o inventário segue com o id da memória. SAC5 |
-| T7 | Spoofing (operacional) | A republicação desfaz um `host-id` apagado de propósito com o agent rodando, por exemplo ao preparar uma imagem para clonar. Os clones nascem com a mesma identidade | Baixo a médio, se a Q1 for "republicar" | O WARN diz que o arquivo foi restaurado. A documentação diz para parar o agent antes de apagar o `host-id`, como a mensagem da HU287 já orienta ("delete it only if this host never reported"). Q1 |
+| T7 | Spoofing (operacional) | A republicação desfaz um `host-id` apagado de propósito com o agent rodando, por exemplo ao preparar uma imagem para clonar. Os clones nascem com a mesma identidade | Baixo a médio (Q1: republicar) | O WARN diz que o arquivo foi restaurado. A documentação diz para parar o agent antes de apagar o `host-id`, como a mensagem da HU287 já orienta ("delete it only if this host never reported"). Q1 |
 
 ---
 
@@ -104,11 +104,9 @@
 ### AC2 — Verificação com o arquivo ausente
 **DADO** o cenário do AC1
 **QUANDO** `verify_host_identity()` roda
-**ENTÃO**, com a Q1 recomendada:
+**ENTÃO** (Q1: republicar):
 - o `host-id` volta com o id do boot, em modo 0600, e o resultado é "Restaurado";
 - uma instância nova sobre a mesma raiz (novo início) lê esse mesmo id.
-
-Se a Q1 for "só WARN": o resultado é "Ausente" e nenhum arquivo é criado.
 
 ### AC3 — Arquivo trocado por outro id válido
 **DADO** uma plataforma que resolveu a identidade pelo `host-id`
@@ -269,19 +267,19 @@ Na primeira passada do inventário, o `machine_id` é o mesmo `host_id`.
 
 ---
 
-## Perguntas para o Gate 2
+## Perguntas para o Gate 2 (decididas em 2026-12-14, com as recomendações)
 
 - **Q1. Quando o `host-id` some com o agent rodando: republicar o id do boot ou só logar WARN?**
   - Só WARN cumpre a letra do card ("não gravar outro valor"), mas o próximo boot não acha o arquivo, gera outro id e vira host novo. É o que o "Para" do card quer evitar.
   - Republicar grava o **mesmo** valor, pelo `publish_new_file` da HU287 (sem sobrescrever, 0600, sem seguir symlink). O custo é o T7: um `host-id` apagado de propósito com o agent rodando volta na próxima passada do inventário.
-  - **Recomendação: republicar, com um WARN que diz que o arquivo foi restaurado**, e documentar que se para o agent antes de apagar o `host-id`.
+  - **Decisão: republicar, com um WARN que diz que o arquivo foi restaurado**, e documentar que se para o agent antes de apagar o `host-id`.
 - **Q2. Tirar o coletor de CPU do `info()` (D8, método `cpu_counts()`)?**
   - Com o D1, a correção não depende disso: o `info()` a cada 5 s já não geraria identidade.
   - O D8 tira o coletor de 5 s do caminho da identidade, para de executar `uname -m` e de reler seis arquivos a cada 5 s, e separa as métricas de CPU de falhas que não têm a ver com elas.
-  - **Recomendação: sim, nesta HU.** São dois métodos com implementação padrão e um teste.
+  - **Decisão: sim, nesta HU.** São dois métodos com implementação padrão e um teste.
 - **Q3. A verificação fica no inventário (D5)?**
   - Com o inventário desligado na config, não há verificação. Com intervalo de 24 h, um arquivo apagado pode ficar até 24 h sem voltar, e um restart nesse meio gera host novo.
-  - **Recomendação: sim, no inventário.** A alternativa é uma tarefa própria com cadência fixa no `main.rs`, que fica para depois se o caso aparecer.
+  - **Decisão: sim, no inventário.** A alternativa, uma tarefa própria com cadência fixa no `main.rs`, fica para depois se o caso aparecer.
 
 ---
 
@@ -293,3 +291,4 @@ Na primeira passada do inventário, o `machine_id` é o mesmo `host_id`.
 - **HU286:** o intervalo do inventário passou a vir da config, de 1 h a 24 h.
 - **2026-12-13, Gate 1:** situação confirmada no código. Track Security-Critical (identidade do host e regra do repo), aprovado pelo dev. Fronteira com o UemTrhgz em `common.rs` combinada: esta HU não mexe no `publish_new_file`, e o UemTrhgz não mexe nas funções `resolve_*`. Ordem recomendada: esta HU antes do UemTrhgz.
 - **2026-12-14, SPEC e THREAT:** situação lida na `develop` (`04f0e13`), sem rodar cargo. Decisões D1 a D12; perguntas Q1 a Q3.
+- **2026-12-14, Gate 2:** aprovado pelo dev com as recomendações (Q1 a Q3): republicar o id do boot com WARN quando o `host-id` some, `cpu_counts()` nesta HU e a verificação no inventário.
