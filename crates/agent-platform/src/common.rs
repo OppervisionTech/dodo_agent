@@ -189,6 +189,7 @@ impl std::fmt::Debug for HostIdentity {
 }
 
 impl HostIdentity {
+    #[cfg_attr(not(any(feature = "linux", feature = "lite")), allow(dead_code))]
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -292,6 +293,7 @@ pub(crate) fn verify_host_identity_at(boot: &HostIdentity) -> PlatformResult<Hos
     Ok(check)
 }
 
+#[cfg(test)]
 fn check_host_identity(boot: &HostIdentity, ops: FileOps) -> PlatformResult<HostIdentityCheck> {
     inspect_host_identity(boot, ops).map(|(check, _)| check)
 }
