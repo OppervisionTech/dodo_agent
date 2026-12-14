@@ -50,6 +50,15 @@ impl Collector for InventoryCollector {
             // ------------------------------------------------------------------
             // Host information
             // ------------------------------------------------------------------
+            // Once per pass, the identity files are compared with the identity
+            // of this process, which info() keeps; a failure only warns (HU301
+            // D5, D6).
+            if let Err(e) = self.platform.verify_host_identity() {
+                tracing::warn!(
+                    error = %e,
+                    "could not verify the host identity file; this process keeps the identity it started with"
+                );
+            }
             let info = self.platform.info()?;
             envelopes.push(inventory_envelope(
                 "host",
@@ -250,6 +259,7 @@ impl Collector for InventoryCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_platform::TestPlatform;
     use agent_platform::common::MockPlatform;
 
     #[tokio::test]
@@ -276,6 +286,38 @@ mod tests {
         let envelopes = collector.collect().await.unwrap();
         for env in &envelopes {
             assert_eq!(env.signal_type, SignalType::Inventory);
+        }
+    }
+
+    /// HU301 AC6, D5, SAC5: each pass checks the host identity once, the
+    /// host envelope carries the machine_id of info(), and a check that
+    /// fails stops neither the host envelope nor the others.
+    #[tokio::test]
+    async fn each_pass_checks_the_host_identity_and_a_failed_check_stops_nothing() {
+        for verify_fails in [false, true] {
+            let platform = Arc::new(TestPlatform {
+                verify_fails,
+                ..TestPlatform::default()
+            });
+            let collector = InventoryCollector::new(platform.clone());
+            for pass in 1..=3 {
+                let envelopes = collector.collect().await.unwrap();
+                let payloads: Vec<serde_json::Value> = envelopes
+                    .iter()
+                    .map(|e| serde_json::from_slice(&e.payload).unwrap())
+                    .collect();
+                let kinds: Vec<&str> = payloads
+                    .iter()
+                    .map(|p| p["inventory_type"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    kinds,
+                    ["host", "capabilities", "network_interfaces", "users"],
+                    "verify fails: {verify_fails}"
+                );
+                assert_eq!(payloads[0]["data"]["machine_id"], "mock-machine-id-12345");
+                assert_eq!(TestPlatform::calls(&platform.verify_calls), pass);
+            }
         }
     }
 

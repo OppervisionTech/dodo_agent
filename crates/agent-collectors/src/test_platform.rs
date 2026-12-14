@@ -12,8 +12,12 @@ pub(crate) struct TestPlatform {
     pub(crate) mock: MockPlatform,
     /// `info()` fails, as when the hostname or `/proc/stat` cannot be read.
     pub(crate) info_fails: bool,
+    /// `verify_host_identity()` fails, as when the state directory is
+    /// read-only.
+    pub(crate) verify_fails: bool,
     pub(crate) info_calls: AtomicUsize,
     pub(crate) cpu_counts_calls: AtomicUsize,
+    pub(crate) verify_calls: AtomicUsize,
 }
 
 impl TestPlatform {
@@ -26,7 +30,7 @@ impl Platform for TestPlatform {
     fn info(&self) -> PlatformResult<PlatformInfo> {
         self.info_calls.fetch_add(1, Ordering::SeqCst);
         if self.info_fails {
-            return Err(PlatformError::Parse("test platform: info fails".to_string()));
+            return Err(PlatformError::Parse("info fails here".to_string()));
         }
         self.mock.info()
     }
@@ -34,6 +38,16 @@ impl Platform for TestPlatform {
     fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
         self.cpu_counts_calls.fetch_add(1, Ordering::SeqCst);
         self.mock.cpu_counts()
+    }
+
+    fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
+        self.verify_calls.fetch_add(1, Ordering::SeqCst);
+        if self.verify_fails {
+            return Err(PlatformError::Io(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )));
+        }
+        Ok(HostIdentityCheck::Unchanged)
     }
 
     fn capabilities(&self) -> PlatformResult<PlatformCapabilities> {
