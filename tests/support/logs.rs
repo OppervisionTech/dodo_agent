@@ -85,7 +85,9 @@ fn is_agent_target(word: &str) -> bool {
 
 /// A lock that a test which panicked while holding it does not poison.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 thread_local! {
@@ -410,6 +412,9 @@ mod tests {
         // the subscriber of a test is never the first Dispatch.
         let _guard = with_default(tracing_subscriber::registry());
         let global = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-        assert!(global.is_err(), "no global subscriber before the test's own");
+        assert!(
+            global.is_err(),
+            "no global subscriber before the test's own"
+        );
     }
 }

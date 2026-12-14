@@ -781,7 +781,11 @@ mod tests {
         assert_eq!(rejected.len(), 2, "{text}");
         assert!(rejected[0].contains("invalid YAML at line"), "{text}");
         assert!(rejected[1].contains("logging.level"), "{text}");
-        assert_eq!(seen("ERROR", "failed to send config update").len(), 1, "{text}");
+        assert_eq!(
+            seen("ERROR", "failed to send config update").len(),
+            1,
+            "{text}"
+        );
     }
 
     #[test]

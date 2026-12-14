@@ -2848,7 +2848,11 @@ mod tests {
         let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 1, "one ERROR for the clock: {errors:?}");
         assert!(errors[0].contains("NTP"), "{errors:?}");
-        assert_eq!(logs.agent_at("WARN").len(), 2, "a WARN per attempt after it");
+        assert_eq!(
+            logs.agent_at("WARN").len(),
+            2,
+            "a WARN per attempt after it"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3347,7 +3351,11 @@ mod tests {
         let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
         assert!(errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED));
-        assert_eq!(logs.agent_at("WARN").len(), 12, "one WARN per refused probe");
+        assert_eq!(
+            logs.agent_at("WARN").len(),
+            12,
+            "one WARN per refused probe"
+        );
         let infos = logs.agent_at("INFO");
         assert_eq!(infos.len(), 1, "{infos:?}");
         assert!(infos[0].contains("dropped=19"), "{infos:?}");
