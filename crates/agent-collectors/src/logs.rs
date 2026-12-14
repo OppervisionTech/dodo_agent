@@ -801,6 +801,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let cuts = logs.lines_with("log rate limit reached");
         assert_eq!(cuts.len(), 2, "{cuts:?}");
+        assert!(cuts.iter().all(|cut| cut.starts_with(" WARN ")), "{cuts:?}");
         assert!(cuts[0].ends_with(" cap=\"per_sec\""), "{cuts:?}");
         assert!(cuts[1].ends_with(" cap=\"per_pass\""), "{cuts:?}");
     }
