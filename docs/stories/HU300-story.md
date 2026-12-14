@@ -275,13 +275,13 @@
 
 ---
 
-## Perguntas para o Gate 2
+## Perguntas para o Gate 2 (decididas em 2026-12-14, com as recomendações)
 
-- **Q1. Toda captura em TRACE?** O filtro do D3 limita o custo à thread que captura, mas os testes de rede do `main.rs` passam a formatar os `trace!` do h2 e do tonic nessa thread. **Recomendação: sim.** É o único jeito de o teste de vazamento ver um `trace!`, e as contagens por nível não mudam.
-- **Q2. Sink do processo armado só pelo teste de vazamento (D4)?** A alternativa é um sink sempre ligado, mais simples e mais caro. **Recomendação: armado por teste.**
-- **Q3. Testes do helper no arquivo compartilhado, rodando nos quatro binários (D12)?** A alternativa é rodar só no `agent-config`. **Recomendação: nos quatro.** O que se quer provar é o invariante de cada binário, e o custo é de milissegundos.
-- **Q4. Risco residual m03/m04 (D9):** aceitar, com um item no checklist do review ("todo erro de config logado passa pelo `loggable`")? A alternativa é deixar o loader injetável no `ConfigWatcher` para forçar um erro que cita valor, mas isso muda código de produção. **Recomendação: aceitar nesta HU.**
-- **Q5. Intermitente por relógio** (`probes_back_off_and_unauthenticated_counts_as_a_refusal_only_during_one`): fica fora e vira card na lista Bugs se aparecer no AC9? **Recomendação: sim.** Não tem relação com captura de log.
+- **Q1. Toda captura em TRACE?** O filtro do D3 limita o custo à thread que captura, mas os testes de rede do `main.rs` passam a formatar os `trace!` do h2 e do tonic nessa thread. **Decisão: sim.** É o único jeito de o teste de vazamento ver um `trace!`, e as contagens por nível não mudam.
+- **Q2. Sink do processo armado só pelo teste de vazamento (D4)?** A alternativa era um sink sempre ligado, mais simples e mais caro. **Decisão: armado por teste.**
+- **Q3. Testes do helper no arquivo compartilhado, rodando nos quatro binários (D12)?** A alternativa era rodar só no `agent-config`. **Decisão: nos quatro.** O que se quer provar é o invariante de cada binário, e o custo é de milissegundos.
+- **Q4. Risco residual m03/m04 (D9):** **Decisão: aceito nesta HU**, com um item no checklist do review ("todo erro de config logado passa pelo `loggable`"). A alternativa, deixar o loader injetável no `ConfigWatcher` para forçar um erro que cita valor, muda código de produção.
+- **Q5. Intermitente por relógio** (`probes_back_off_and_unauthenticated_counts_as_a_refusal_only_during_one`): **Decisão: fica fora desta HU.** Se aparecer nos laços do AC9, entra no PR com o log e vira card na lista Bugs. Não tem relação com captura de log.
 
 ---
 
@@ -293,3 +293,4 @@
 - **2026-12-11, HU292 (#89, `d1b9c68`, Quick Flow):** o `reload_logs_never_carry_config_values` falhava em 5,2% das execuções com 2 CPUs. A causa era o cache de interesse do tracing-core com um `set_default` por teste. O helper do watcher virou um subscriber global com writer por thread. Os 2 revisores não acharam bloqueante e levaram para este card: o mesmo padrão em `src/main.rs` e no `agent-command` (sondas A e B, 10 de 10); a janela residual da instalação (20 de 20 com atraso injetado; corrigida no experimento com OFF e reload); o comentário impreciso; e os pontos cegos do teste de vazamento (mutantes m03 a m14).
 - **2026-12-13, Gate 1:** pela árvore de decisão o card seria Full Flow (só teste, 5 a 8 arquivos). O `CLAUDE.md` do repo exige Security-Critical em toda HU, e o dev aprovou seguir a regra. A análise recomendou fazer esta HU antes do VNcJ5G94 e do mRtvaikN.
 - **2026-12-14, SPEC e THREAT:** situação lida no código da `develop` (`04f0e13`) e no código do tracing-core 0.1.36 e do tracing-subscriber 0.3.23. Os números vêm dos experimentos dos revisores da HU292; nada foi rodado nesta fase.
+- **2026-12-14, Gate 2:** aprovado pelo dev com as recomendações (Q1 a Q5): captura em TRACE, sink do processo armado só pelo teste de vazamento, testes do helper nos quatro binários, m03/m04 aceitos com item no checklist do review e o intermitente por relógio fora desta HU.
