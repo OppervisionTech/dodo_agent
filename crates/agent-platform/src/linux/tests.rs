@@ -675,6 +675,11 @@ fn the_check_restores_a_deleted_host_id_with_the_boot_identity() {
     assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
 }
 
+/// The identity `info()` reports, or `None` if it fails.
+fn machine_id(f: &Fixture) -> Option<String> {
+    f.platform.info().ok().map(|info| info.machine_id)
+}
+
 /// What the state directory holds: a generated identity or a temporary
 /// left behind would show here.
 fn state_directory(state: &std::path::Path) -> Vec<String> {
@@ -747,11 +752,7 @@ fn a_host_id_broken_while_running_keeps_the_boot_identity() {
                 symlink(&target, &state).unwrap();
             }
         }
-        assert_eq!(
-            f.platform.info().map(|info| info.machine_id).ok().as_deref(),
-            Some("boot-host-id"),
-            "{case}"
-        );
+        assert_eq!(machine_id(&f).as_deref(), Some("boot-host-id"), "{case}");
         let before = what_is_at(&state);
         assert_eq!(
             f.platform.verify_host_identity().ok(),
@@ -760,14 +761,13 @@ fn a_host_id_broken_while_running_keeps_the_boot_identity() {
         );
         assert_eq!(what_is_at(&state), before, "{case}");
         assert_eq!(state_directory(&state), ["host-id"], "{case}");
-        assert_eq!(
-            f.platform.info().map(|info| info.machine_id).ok().as_deref(),
-            Some("boot-host-id"),
-            "{case}"
-        );
+        assert_eq!(machine_id(&f).as_deref(), Some("boot-host-id"), "{case}");
         if case == "symlink" {
             assert_eq!(fs::read_to_string(&target).unwrap(), "valid-looking-id");
-            assert!(fs::symlink_metadata(&state).unwrap().file_type().is_symlink());
+            assert!(fs::symlink_metadata(&state)
+                .unwrap()
+                .file_type()
+                .is_symlink());
         }
     }
 }
@@ -803,7 +803,10 @@ fn a_machine_id_changed_while_running_is_reported_and_nothing_is_written() {
         f.platform.verify_host_identity().unwrap(),
         HostIdentityCheck::NotVerified
     );
-    assert_eq!(f.platform.info().unwrap().machine_id, "fixture-stable-machine");
+    assert_eq!(
+        f.platform.info().unwrap().machine_id,
+        "fixture-stable-machine"
+    );
     assert_eq!(
         f.platform.verify_host_identity().unwrap(),
         HostIdentityCheck::Unchanged
@@ -819,7 +822,10 @@ fn a_machine_id_changed_while_running_is_reported_and_nothing_is_written() {
         f.platform.verify_host_identity().unwrap(),
         HostIdentityCheck::Missing
     );
-    assert_eq!(f.platform.info().unwrap().machine_id, "fixture-stable-machine");
+    assert_eq!(
+        f.platform.info().unwrap().machine_id,
+        "fixture-stable-machine"
+    );
     assert!(!machine_id.exists());
     assert!(!state.exists());
     assert!(!f.platform.path("/var/lib/aegis").exists());
