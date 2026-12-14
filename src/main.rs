@@ -2171,12 +2171,11 @@ mod tests {
     async fn apply_sets_the_log_level_through_the_handle() {
         // HU280 AC2 at the runtime: apply() must use the handle it was given.
         // HU300 D5: the reload rebuilds the interest of every callsite, so
-        // the subscriber it reloads is installed, after the global one.
+        // the subscriber it reloads goes in after the global one.
         use tracing_subscriber::prelude::*;
-        test_logs::install();
         let (filter, handle) =
             tracing_subscriber::reload::Layer::new(tracing_subscriber::EnvFilter::new("info"));
-        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(filter));
+        let _guard = test_logs::with_default(tracing_subscriber::registry().with(filter));
         let agent_state = state();
         let (tx, _rx) = tokio::sync::mpsc::channel(1000);
         let mut config = agent_config::LocalAgentConfig {
@@ -2203,7 +2202,6 @@ mod tests {
     fn log_level_reloads_through_the_handle() {
         // HU280 AC2. HU300 D5: the global subscriber first.
         use tracing_subscriber::prelude::*;
-        test_logs::install();
         #[derive(Clone, Default)]
         struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Logs {
@@ -2224,7 +2222,7 @@ mod tests {
                 .with_ansi(false)
                 .with_writer(move || writer.clone()),
         );
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = test_logs::with_default(subscriber);
         tracing::debug!("hidden-before-reload");
         set_log_level(&handle, "debug").expect("reload");
         tracing::debug!("visible-after-reload");

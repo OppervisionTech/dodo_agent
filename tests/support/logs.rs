@@ -167,6 +167,19 @@ pub fn install() {
     });
 }
 
+/// Sets `subscriber` as the default of this thread, after the subscriber of
+/// the test binary (HU300 D5): a test that builds and reloads a subscriber
+/// of its own uses this, never `set_default`, so the OFF level of the
+/// global one keeps doing its job.
+#[allow(dead_code)]
+pub fn with_default<S>(subscriber: S) -> tracing::subscriber::DefaultGuard
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    install();
+    tracing::subscriber::set_default(subscriber)
+}
+
 /// Ends its capture when dropped. If it was the one on, the capture made
 /// before it on this thread, still not dropped, gets the events again. It
 /// stays on the thread that created it.
@@ -182,7 +195,11 @@ impl Drop for Capturing {
 }
 
 /// Captures what this thread logs, at every level, until the guard is
-/// dropped.
+/// dropped. Only this thread: the body of a `block_on`, a `block_in_place`,
+/// and a task spawned on a `current_thread` runtime run here and get in; a
+/// task spawned on a `multi_thread` runtime, a `spawn_blocking` and a
+/// `std::thread` run elsewhere and do not (use [`capture_all_threads`] to
+/// check that a value appears nowhere).
 #[allow(dead_code)]
 pub fn capture() -> (Logs, Capturing) {
     install();
@@ -385,5 +402,14 @@ mod tests {
         let ours = logs.agent_at("WARN");
         assert_eq!(ours.len(), 1, "{ours:?}");
         assert!(ours[0].contains("hu300 the agent"), "{ours:?}");
+    }
+
+    #[test]
+    fn a_subscriber_of_a_test_comes_after_the_global_one() {
+        // D5: with_default installs the subscriber of the binary first, so
+        // the subscriber of a test is never the first Dispatch.
+        let _guard = with_default(tracing_subscriber::registry());
+        let global = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        assert!(global.is_err(), "no global subscriber before the test's own");
     }
 }
