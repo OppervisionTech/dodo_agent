@@ -742,6 +742,7 @@ fn a_host_id_broken_while_running_keeps_the_boot_identity() {
                 if fs::read(&state).is_ok() {
                     // Root reads it anyway (the build container): the case
                     // only means something for the service user, as in CI.
+                    eprintln!("skipped the unreadable host-id: running as root");
                     continue;
                 }
             }
@@ -836,6 +837,24 @@ fn a_machine_id_changed_while_running_is_reported_and_nothing_is_written() {
     );
     assert!(!machine_id.exists());
     assert!(!state.exists());
+    assert!(!f.platform.path("/var/lib/aegis").exists());
+}
+
+/// HU301 AC5: an identity pinned by `DODO_HOST_ID`, read when the platform
+/// is created, wins over the machine-id, writes nothing and is not
+/// verified.
+#[test]
+fn a_pinned_identity_is_kept_and_never_verified() {
+    let mut f = Fixture::new();
+    f.host();
+    f.platform = Fixture::pinned(&f.root, Some("pinned-host"));
+    assert_eq!(f.platform.info().unwrap().machine_id, "pinned-host");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::NotVerified
+    );
+    fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
+    assert_eq!(f.platform.info().unwrap().machine_id, "pinned-host");
     assert!(!f.platform.path("/var/lib/aegis").exists());
 }
 

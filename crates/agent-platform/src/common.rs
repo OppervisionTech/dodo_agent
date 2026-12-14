@@ -1655,6 +1655,55 @@ mod tests {
         boot
     }
 
+    /// HU301 D1: the cell keeps the identity of the boot, keeps no failure,
+    /// and checks nothing before it resolved one.
+    #[test]
+    fn the_identity_cell_resolves_once_and_keeps_no_failure() {
+        let root = fresh_directory("cell");
+        let cell = IdentityCell::new(IdentitySources::under(&root, None));
+        let state = root.join("var/lib/aegis/host-id");
+        assert_eq!(cell.verify().unwrap(), HostIdentityCheck::NotVerified);
+        assert!(!root.exists(), "nothing is generated before the boot");
+        std::fs::create_dir_all(&state).unwrap();
+        assert!(cell.get().is_err(), "a directory at the host-id fails the boot");
+        std::fs::remove_dir(&state).unwrap();
+        std::fs::write(&state, "boot-host-id\n").unwrap();
+        assert_eq!(cell.get().unwrap().id(), "boot-host-id");
+        std::fs::remove_file(&state).unwrap();
+        for _ in 0..10 {
+            assert_eq!(cell.get().unwrap().id(), "boot-host-id");
+        }
+        assert!(!state.exists(), "no identity is written after the boot");
+        assert_eq!(cell.verify().unwrap(), HostIdentityCheck::Restored);
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "boot-host-id");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// HU301: another process publishes another identity between the read
+    /// of the check and its publication. It is reported as different and
+    /// left as it is.
+    #[test]
+    fn a_host_id_published_by_another_process_during_the_check_is_left_alone() {
+        let another = FileOps {
+            link: |from, to| {
+                std::fs::write(to, "other-host-id\n")?;
+                std::fs::hard_link(from, to)
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("check-race");
+        let boot = booted_from(&directory);
+        let path = directory.join("host-id");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            check_host_identity(&boot, another).unwrap(),
+            HostIdentityCheck::Different
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "other-host-id\n");
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     /// HU301 AC5: an identity pinned by `DODO_HOST_ID` has nothing on disk
     /// to check, and the check touches nothing.
     #[test]

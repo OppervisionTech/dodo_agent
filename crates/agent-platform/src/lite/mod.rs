@@ -1009,6 +1009,61 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(io[0].write_bytes, 40000 * 512);
     }
 
+    /// The Lite platform over a temporary root, without machine-id.
+    fn lite_under(root: &std::path::Path) -> LitePlatform {
+        LitePlatform {
+            identity: IdentityCell::new(IdentitySources::under(root, None)),
+        }
+    }
+
+    fn temporary_root(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("dodo-lite-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn the_identity_of_the_boot_outlives_a_deleted_host_id() {
+        // HU301 AC1, AC2 in the Lite: info() keeps the identity of the boot
+        // and writes nothing; the check publishes it again.
+        let root = temporary_root("identity");
+        let state = root.join("var/lib/aegis/host-id");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, "boot-host-id\n").unwrap();
+        let platform = lite_under(&root);
+        assert_eq!(
+            platform.verify_host_identity().unwrap(),
+            HostIdentityCheck::NotVerified
+        );
+        assert_eq!(platform.info().unwrap().machine_id, "boot-host-id");
+        std::fs::remove_file(&state).unwrap();
+        for _ in 0..10 {
+            assert_eq!(platform.info().unwrap().machine_id, "boot-host-id");
+        }
+        assert!(!state.exists(), "no identity is written after the boot");
+        assert_eq!(
+            platform.verify_host_identity().unwrap(),
+            HostIdentityCheck::Restored
+        );
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "boot-host-id");
+        assert_eq!(
+            platform.verify_host_identity().unwrap(),
+            HostIdentityCheck::Unchanged
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cpu_counts_never_go_through_info() {
+        // HU301 D8 in the Lite: an identity that fails the boot (a directory
+        // at the host-id) fails info(), not the CPU counts.
+        let root = temporary_root("cpus");
+        std::fs::create_dir_all(root.join("var/lib/aegis/host-id")).unwrap();
+        let platform = lite_under(&root);
+        assert!(platform.info().is_err());
+        let cpus = platform.cpu_counts().unwrap();
+        assert!(cpus.logical >= 1 && cpus.physical >= 1, "{cpus:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn cpu_counts_come_from_cpuinfo_alone() {
         // HU301 D8: the same counts as info(), at least 1 each.
