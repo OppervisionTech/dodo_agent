@@ -1,9 +1,6 @@
 use crate::*;
 
-use crate::common::{
-    resolve_identity_from_paths, verify_host_identity_at, HostIdentity, FALLBACK_HOST_ID_PATH,
-    HOST_ID_ENV, LEGACY_HOST_ID_PATH,
-};
+use crate::common::{IdentityCell, IdentitySources};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -25,7 +22,7 @@ pub struct LinuxPlatform {
     root: PathBuf,
     command_dir: Option<PathBuf>,
     /// The host identity, resolved once (HU301 D1).
-    identity: std::sync::OnceLock<HostIdentity>,
+    identity: IdentityCell,
 }
 
 impl LinuxPlatform {
@@ -33,31 +30,8 @@ impl LinuxPlatform {
         Self {
             root: PathBuf::from("/"),
             command_dir: None,
-            identity: std::sync::OnceLock::new(),
+            identity: IdentityCell::new(IdentitySources::of_this_host()),
         }
-    }
-
-    /// The host identity: resolved by the first `info()` that gets one, then
-    /// kept by this instance, which `main` creates once per process (HU301
-    /// D1). A failure is not kept: the boot fails, as before.
-    fn host_identity(&self) -> PlatformResult<&HostIdentity> {
-        if let Some(identity) = self.identity.get() {
-            return Ok(identity);
-        }
-        let resolved = resolve_identity_from_paths(
-            std::env::var(HOST_ID_ENV).ok().as_deref(),
-            [
-                self.path("/etc/machine-id"),
-                self.path("/var/lib/dbus/machine-id"),
-            ],
-            self.path(FALLBACK_HOST_ID_PATH)
-                .to_str()
-                .ok_or_else(|| PlatformError::Parse("host-id path is not UTF-8".to_string()))?,
-            Some(&self.path(LEGACY_HOST_ID_PATH)),
-        )?;
-        // Two threads resolving at once reach the same id (HU287 publishes
-        // without replacing); the value that loses is dropped.
-        Ok(self.identity.get_or_init(|| resolved))
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -274,7 +248,7 @@ impl Platform for LinuxPlatform {
             })
             .unwrap_or_else(|_| "unknown".to_string());
 
-        let machine_id = self.host_identity()?.id().to_string();
+        let machine_id = self.identity.get()?.id().to_string();
 
         let cpus = self.cpu_counts()?;
 
@@ -1281,11 +1255,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
-        match self.identity.get() {
-            Some(boot) => verify_host_identity_at(boot),
-            // Nothing resolved yet: nothing to compare, and nothing is generated here.
-            None => Ok(HostIdentityCheck::NotVerified),
-        }
+        self.identity.verify()
     }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::{FALLBACK_HOST_ID_PATH, LEGACY_HOST_ID_PATH};
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 // Fixtures write fake executables and run them. With tests in parallel, a
@@ -26,11 +27,18 @@ impl Fixture {
         }
     }
 
+    /// The platform over `root`, with `DODO_HOST_ID` unset whatever the
+    /// environment of the test holds.
     fn platform(root: &std::path::Path) -> LinuxPlatform {
+        Self::pinned(root, None)
+    }
+
+    fn pinned(root: &std::path::Path, host_id_env: Option<&str>) -> LinuxPlatform {
+        let host_id_env = host_id_env.map(String::from);
         LinuxPlatform {
             root: root.to_path_buf(),
             command_dir: Some(root.join("bin")),
-            identity: std::sync::OnceLock::new(),
+            identity: IdentityCell::new(IdentitySources::under(root, host_id_env)),
         }
     }
 

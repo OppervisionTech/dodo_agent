@@ -55,22 +55,108 @@ pub fn resolve_machine_id(fallback_path: &str) -> PlatformResult<String> {
 }
 
 /// [`resolve_machine_id`], keeping where the identity came from (HU301 D2).
-pub fn resolve_host_identity(fallback_path: &str) -> PlatformResult<HostIdentity> {
-    resolve_identity_from_paths(
-        std::env::var(HOST_ID_ENV).ok().as_deref(),
-        [
-            std::path::PathBuf::from("/etc/machine-id"),
-            std::path::PathBuf::from("/var/lib/dbus/machine-id"),
-        ],
-        fallback_path,
-        Some(std::path::Path::new(LEGACY_HOST_ID_PATH)),
-    )
+fn resolve_host_identity(fallback_path: &str) -> PlatformResult<HostIdentity> {
+    IdentitySources {
+        persisted: std::path::PathBuf::from(fallback_path),
+        ..IdentitySources::of_this_host()
+    }
+    .resolve()
+}
+
+/// Where a platform looks for the host identity, fixed when the platform is
+/// created (HU301). Tests point it at a temporary directory and pin
+/// `DODO_HOST_ID` without touching the environment of the process.
+#[cfg_attr(not(any(feature = "linux", feature = "lite")), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct IdentitySources {
+    /// The value of `DODO_HOST_ID` when the platform was created.
+    pub(crate) host_id_env: Option<String>,
+    /// `/etc/machine-id`, then `/var/lib/dbus/machine-id`.
+    pub(crate) system: [std::path::PathBuf; 2],
+    /// The persisted `host-id`.
+    pub(crate) persisted: std::path::PathBuf,
+    /// The `host-id` of older versions, migrated into `persisted`.
+    pub(crate) legacy: Option<std::path::PathBuf>,
+}
+
+#[cfg_attr(not(any(feature = "linux", feature = "lite")), allow(dead_code))]
+impl IdentitySources {
+    /// The sources under `root` (`/` outside tests).
+    pub(crate) fn under(root: &std::path::Path, host_id_env: Option<String>) -> Self {
+        let at = |path: &str| root.join(path.trim_start_matches('/'));
+        Self {
+            host_id_env,
+            system: [at("/etc/machine-id"), at("/var/lib/dbus/machine-id")],
+            persisted: at(FALLBACK_HOST_ID_PATH),
+            legacy: Some(at(LEGACY_HOST_ID_PATH)),
+        }
+    }
+
+    /// The sources of this host, with `DODO_HOST_ID` read now: the one
+    /// place the agent reads it.
+    pub(crate) fn of_this_host() -> Self {
+        Self::under(std::path::Path::new("/"), std::env::var(HOST_ID_ENV).ok())
+    }
+
+    fn resolve(&self) -> PlatformResult<HostIdentity> {
+        let persisted = self
+            .persisted
+            .to_str()
+            .ok_or_else(|| PlatformError::Parse("host-id path is not UTF-8".to_string()))?;
+        resolve_identity_from_paths(
+            self.host_id_env.as_deref(),
+            self.system.clone(),
+            persisted,
+            self.legacy.as_deref(),
+        )
+    }
+}
+
+/// The host identity of one platform instance (HU301 D1): resolved by the
+/// first call that gets one, then kept. `main` creates the platform once
+/// per process, so it is the identity of the boot for the whole process.
+/// Linux and Lite share it.
+#[cfg_attr(not(any(feature = "linux", feature = "lite")), allow(dead_code))]
+pub(crate) struct IdentityCell {
+    sources: IdentitySources,
+    boot: std::sync::OnceLock<HostIdentity>,
+}
+
+#[cfg_attr(not(any(feature = "linux", feature = "lite")), allow(dead_code))]
+impl IdentityCell {
+    pub(crate) fn new(sources: IdentitySources) -> Self {
+        Self {
+            sources,
+            boot: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The identity of the boot. A failure is not kept: the boot fails, as
+    /// before, and a later call resolves again.
+    pub(crate) fn get(&self) -> PlatformResult<&HostIdentity> {
+        if let Some(identity) = self.boot.get() {
+            return Ok(identity);
+        }
+        let resolved = self.sources.resolve()?;
+        // Two threads resolving at once reach the same id (HU287 publishes
+        // without replacing); the value that loses is dropped.
+        Ok(self.boot.get_or_init(|| resolved))
+    }
+
+    /// Re-reads where the identity of the boot came from (HU301 D3).
+    pub(crate) fn verify(&self) -> PlatformResult<HostIdentityCheck> {
+        match self.boot.get() {
+            Some(boot) => verify_host_identity_at(boot),
+            // Nothing resolved yet: nothing to compare, and nothing is generated here.
+            None => Ok(HostIdentityCheck::NotVerified),
+        }
+    }
 }
 
 /// Where the identity of this process came from (HU301 D2). The check made
 /// while the agent runs re-reads only this source.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostIdentitySource {
+pub(crate) enum HostIdentitySource {
     /// `DODO_HOST_ID`: nothing on disk to check.
     Override,
     /// `/etc/machine-id` or `/var/lib/dbus/machine-id`.
@@ -83,17 +169,18 @@ pub enum HostIdentitySource {
 /// A host identity as the boot resolved it. Only the resolution builds one,
 /// so the check never writes to a path the boot did not choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostIdentity {
+pub(crate) struct HostIdentity {
     id: String,
     source: HostIdentitySource,
 }
 
 impl HostIdentity {
-    pub fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
-    pub fn source(&self) -> &HostIdentitySource {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn source(&self) -> &HostIdentitySource {
         &self.source
     }
 }
@@ -176,7 +263,8 @@ pub(crate) fn resolve_identity_from_paths(
 /// D3). Nothing is generated or adopted. The one write is the persisted
 /// `host-id` found missing: it is published again with the boot identity,
 /// never replacing a file that is there (Q1).
-pub fn verify_host_identity_at(boot: &HostIdentity) -> PlatformResult<HostIdentityCheck> {
+#[cfg_attr(not(any(feature = "linux", feature = "lite")), allow(dead_code))]
+pub(crate) fn verify_host_identity_at(boot: &HostIdentity) -> PlatformResult<HostIdentityCheck> {
     let check = check_host_identity(boot, SYSTEM_FILE_OPS)?;
     if let Some(warning) = host_identity_warning(boot, check) {
         tracing::warn!("{warning}");
