@@ -1815,7 +1815,10 @@ mod tests {
         assert_eq!(cell.verify().unwrap(), HostIdentityCheck::NotVerified);
         assert!(!root.exists(), "nothing is generated before the boot");
         std::fs::create_dir_all(&state).unwrap();
-        assert!(cell.get().is_err(), "a directory at the host-id fails the boot");
+        assert!(
+            cell.get().is_err(),
+            "a directory at the host-id fails the boot"
+        );
         std::fs::remove_dir(&state).unwrap();
         std::fs::write(&state, "boot-host-id\n").unwrap();
         assert_eq!(cell.get().unwrap().id(), "boot-host-id");
@@ -1969,9 +1972,19 @@ mod tests {
         std::fs::write(&path, "other-host-id").unwrap();
         expect(&persisted, &path, HostIdentityCheck::Different, "different");
         std::fs::write(&path, "secret value 42").unwrap();
-        expect(&persisted, &path, HostIdentityCheck::Invalid, "not a valid identity");
+        expect(
+            &persisted,
+            &path,
+            HostIdentityCheck::Invalid,
+            "not a valid identity",
+        );
         std::fs::write(&system, "other-machine").unwrap();
-        expect(&from_system, &system, HostIdentityCheck::Different, "different");
+        expect(
+            &from_system,
+            &system,
+            HostIdentityCheck::Different,
+            "different",
+        );
         std::fs::write(&system, " \n").unwrap();
         expect(&from_system, &system, HostIdentityCheck::Missing, "missing");
         std::fs::remove_file(&system).unwrap();
@@ -2051,7 +2064,10 @@ mod tests {
         assert!(warns[0].contains(&field), "{warns:?}");
         assert!(!warns[0].contains("new-machine"), "{warns:?}");
         assert!(!warns[0].contains(boot.id()), "{warns:?}");
-        assert_eq!(std::fs::read_to_string(&machine_id).unwrap(), "new-machine\n");
+        assert_eq!(
+            std::fs::read_to_string(&machine_id).unwrap(),
+            "new-machine\n"
+        );
         let state = std::fs::read_to_string(directory.join("host-id")).unwrap();
         assert_eq!(state, "boot-host-id\n");
         // From the second machine-id, when the first one appears.

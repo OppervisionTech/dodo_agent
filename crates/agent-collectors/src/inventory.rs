@@ -324,7 +324,10 @@ mod tests {
             let expected = if verify_fails { 3 } else { 0 };
             assert_eq!(warns.len(), expected, "{warns:?}");
             for warn in warns {
-                assert!(warn.contains("could not verify the host identity"), "{warn}");
+                assert!(
+                    warn.contains("could not verify the host identity"),
+                    "{warn}"
+                );
                 assert!(warn.contains("error="), "{warn}");
             }
         }

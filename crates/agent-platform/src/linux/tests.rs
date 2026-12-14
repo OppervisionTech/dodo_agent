@@ -829,7 +829,10 @@ fn a_machine_id_changed_while_running_is_reported_and_nothing_is_written() {
         f.platform.verify_host_identity().unwrap(),
         HostIdentityCheck::Different
     );
-    assert_eq!(fs::read_to_string(&machine_id).unwrap(), "another-machine\n");
+    assert_eq!(
+        fs::read_to_string(&machine_id).unwrap(),
+        "another-machine\n"
+    );
     fs::remove_file(&machine_id).unwrap();
     assert_eq!(
         f.platform.verify_host_identity().unwrap(),
