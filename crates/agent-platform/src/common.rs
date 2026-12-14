@@ -168,10 +168,20 @@ pub(crate) enum HostIdentitySource {
 
 /// A host identity as the boot resolved it. Only the resolution builds one,
 /// so the check never writes to a path the boot did not choose.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct HostIdentity {
     id: String,
     source: HostIdentitySource,
+}
+
+/// Shows where the identity came from, never the identity (HU301 SAC4).
+impl std::fmt::Debug for HostIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostIdentity")
+            .field("id", &"<redacted>")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 impl HostIdentity {
@@ -265,18 +275,31 @@ pub(crate) fn resolve_identity_from_paths(
 /// never replacing a file that is there (Q1).
 #[cfg_attr(not(any(feature = "linux", feature = "lite")), allow(dead_code))]
 pub(crate) fn verify_host_identity_at(boot: &HostIdentity) -> PlatformResult<HostIdentityCheck> {
-    let check = check_host_identity(boot, SYSTEM_FILE_OPS)?;
-    if let Some(warning) = host_identity_warning(boot, check) {
-        tracing::warn!("{warning}");
+    let (check, path) = inspect_host_identity(boot, SYSTEM_FILE_OPS)?;
+    if let (Some(path), Some(warning)) = (path, host_identity_warning(boot, check)) {
+        tracing::warn!(path = %path.display(), "{warning}");
     }
     Ok(check)
 }
 
 fn check_host_identity(boot: &HostIdentity, ops: FileOps) -> PlatformResult<HostIdentityCheck> {
+    inspect_host_identity(boot, ops).map(|(check, _)| check)
+}
+
+/// What the check found, and the file it is about.
+fn inspect_host_identity(
+    boot: &HostIdentity,
+    ops: FileOps,
+) -> PlatformResult<(HostIdentityCheck, Option<&std::path::Path>)> {
     Ok(match &boot.source {
-        HostIdentitySource::Override => HostIdentityCheck::NotVerified,
-        HostIdentitySource::System(path) => check_system_identity(path, &boot.id),
-        HostIdentitySource::Persisted(path) => check_persisted_identity(path, &boot.id, ops)?,
+        HostIdentitySource::Override => (HostIdentityCheck::NotVerified, None),
+        HostIdentitySource::System(path) => {
+            (check_system_identity(path, &boot.id), Some(path.as_path()))
+        }
+        HostIdentitySource::Persisted(path) => {
+            let check = check_persisted_identity(path, &boot.id, ops)?;
+            (check, Some(path.as_path()))
+        }
     })
 }
 
@@ -334,38 +357,43 @@ fn same_identity(found: &str, boot_id: &str) -> HostIdentityCheck {
     }
 }
 
-/// The WARN for a check that diverged (HU301 D4): the path, what was found
-/// and what the next start does. Never the identity nor what the file
-/// holds: a machine-id is confidential, and the file may hold anything.
+/// The message of the WARN for a check that diverged (HU301 D4): what was
+/// found and what the next start does. The path goes in a field of the
+/// WARN. Never the identity nor what the file holds: a machine-id is
+/// confidential, and the file may hold anything.
 fn host_identity_warning(boot: &HostIdentity, check: HostIdentityCheck) -> Option<String> {
-    let (path, persisted) = match &boot.source {
+    let persisted = match &boot.source {
         HostIdentitySource::Override => return None,
-        HostIdentitySource::System(path) => (path.display(), false),
-        HostIdentitySource::Persisted(path) => (path.display(), true),
+        HostIdentitySource::System(_) => false,
+        HostIdentitySource::Persisted(_) => true,
     };
-    if check == HostIdentityCheck::Restored {
-        return Some(format!(
-            "host identity file {path} was missing while the agent was running and was restored with the identity of this process: stop the agent before deleting it"
-        ));
-    }
     let found = match check {
+        HostIdentityCheck::Restored => {
+            return Some(
+                "host identity file was missing while the agent was running and was restored with the identity of this process: stop the agent before deleting it".to_string(),
+            );
+        }
+        HostIdentityCheck::Superseded => {
+            return Some(
+                "host identity file comes before the one of this process and now holds another identity: nothing was written and this process keeps its identity; the next start uses that file, as a new host".to_string(),
+            );
+        }
         HostIdentityCheck::Missing => "is missing",
         HostIdentityCheck::Different => "holds a different identity",
-        HostIdentityCheck::Unreadable => "is not a readable identity",
-        HostIdentityCheck::Unchanged
-        | HostIdentityCheck::NotVerified
-        | HostIdentityCheck::Restored
-        | HostIdentityCheck::Invalid
-        | HostIdentityCheck::Superseded => return None,
+        HostIdentityCheck::Unreadable => "cannot be read by the user the agent runs as",
+        HostIdentityCheck::Invalid => "is not a valid identity",
+        HostIdentityCheck::Unchanged | HostIdentityCheck::NotVerified => return None,
     };
     let next_start = match (persisted, check) {
         (false, _) => "the next start resolves it again",
         (true, HostIdentityCheck::Different) => "the next start uses the file's, as a new host",
-        (true, HostIdentityCheck::Unreadable) => "the next start refuses to run until it is fixed",
+        (true, HostIdentityCheck::Unreadable | HostIdentityCheck::Invalid) => {
+            "the next start refuses to run until it is fixed"
+        }
         (true, _) => "the next start generates a new one, as a new host",
     };
     Some(format!(
-        "host identity file {path} {found}: nothing was written and this process keeps its identity; {next_start}"
+        "host identity file {found}: nothing was written and this process keeps its identity; {next_start}"
     ))
 }
 
@@ -1786,8 +1814,9 @@ mod tests {
         }
     }
 
-    /// HU301 SAC4: the WARN of every divergence names the path and what was
-    /// found, and never the boot identity nor what the file holds.
+    /// HU301 SAC4: the message of every divergence says what was found, and
+    /// never the path (a field of the WARN), the boot identity nor what the
+    /// file holds.
     #[test]
     fn identity_warnings_carry_neither_the_identity_nor_the_file() {
         let directory = fresh_directory("check-warning");
@@ -1813,7 +1842,7 @@ mod tests {
             let check = check_host_identity(boot, SYSTEM_FILE_OPS).unwrap();
             assert_eq!(check, expected, "{kind}");
             let warning = host_identity_warning(boot, check).unwrap();
-            assert!(warning.contains(file.to_str().unwrap()), "{warning}");
+            assert!(!warning.contains(file.to_str().unwrap()), "{warning}");
             assert!(warning.contains(kind), "{warning}");
             assert!(!warning.contains(boot.id()), "{warning}");
             if !content.trim().is_empty() {
@@ -1825,7 +1854,7 @@ mod tests {
         std::fs::write(&path, "other-host-id").unwrap();
         expect(&persisted, &path, HostIdentityCheck::Different, "different");
         std::fs::write(&path, "secret value 42").unwrap();
-        expect(&persisted, &path, HostIdentityCheck::Unreadable, "not a readable");
+        expect(&persisted, &path, HostIdentityCheck::Unreadable, "cannot be read");
         std::fs::write(&system, "other-machine").unwrap();
         expect(&from_system, &system, HostIdentityCheck::Different, "different");
         std::fs::write(&system, " \n").unwrap();
