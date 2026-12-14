@@ -319,6 +319,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_capture_keeps_the_refusal_error_another_thread_reached_first() {
+        // HU300 AC2 (probe A of the HU292 review): tracing caches, for the
+        // whole process, whether a callsite is enabled. A thread without a
+        // capture that reaches the refusal ERROR first must not hide it from
+        // the capture of this thread, which gets its own events only.
+        fn refused_once() {
+            let refused: Result<(), CommandError> = Err(CommandError::Refused("replaced".into()));
+            Reconnect::new("agent", Default::default()).after("agent", false, &refused);
+        }
+        let levels = Levels::default();
+        tracing::subscriber::with_default(levels.clone(), || {
+            std::thread::spawn(refused_once)
+                .join()
+                .expect("other thread");
+            refused_once();
+        });
+        assert_eq!(levels.errors.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn gateway_errors_between_refusals_keep_one_refusal() {
         // HU285 review I3 and M6(c), through run(): a gateway answers 503

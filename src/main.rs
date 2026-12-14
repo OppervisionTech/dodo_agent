@@ -2936,6 +2936,73 @@ mod tests {
         assert_eq!(logs.at("WARN").len(), 5);
     }
 
+    /// Runs refresh_loop over `outcomes` on a paused runtime of this thread.
+    fn refresh_on_this_thread(
+        outcomes: Vec<Result<std::time::Duration, agent_transport::enrollment::RefreshError>>,
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime")
+            .block_on(refresh_gaps(outcomes));
+    }
+
+    #[test]
+    fn a_capture_keeps_the_errors_another_thread_reached_first() {
+        // HU300 AC2 (probe A of the HU292 review): tracing caches, for the
+        // whole process, whether a callsite is enabled. A thread without a
+        // capture that reaches the refresh ERROR first must not hide it from
+        // the capture of this thread, which gets its own events only.
+        use agent_transport::enrollment::RefreshError;
+        fn refused_twice() -> Vec<Result<std::time::Duration, RefreshError>> {
+            vec![
+                Err(RefreshError::Refused("agent is not active".into())),
+                Ok(std::time::Duration::from_secs(60)),
+                Err(RefreshError::Refused("agent is not active".into())),
+            ]
+        }
+        let (logs, _guard) = capture_logs();
+        std::thread::spawn(|| refresh_on_this_thread(refused_twice()))
+            .join()
+            .expect("other thread");
+        refresh_on_this_thread(refused_twice());
+        let errors = logs.at("ERROR");
+        assert_eq!(errors.len(), 2, "the ERRORs of this thread: {errors:?}");
+    }
+
+    #[test]
+    fn a_reload_on_another_thread_keeps_the_capture_of_this_one() {
+        // HU300 AC3 (probe B of the HU292 review): every reload of a level
+        // recomputes the interest of every callsite, as apply() does through
+        // its handle. A reload on another thread, of a subscriber it never
+        // installed, must not turn off what this capture already receives.
+        use agent_transport::enrollment::RefreshError;
+        fn failed() -> Vec<Result<std::time::Duration, RefreshError>> {
+            (0..5)
+                .map(|_| {
+                    Err(RefreshError::Failed(anyhow::anyhow!(
+                        "token refresh endpoint returned 401 Unauthorized"
+                    )))
+                })
+                .collect()
+        }
+        let (logs, _guard) = capture_logs();
+        refresh_on_this_thread(failed());
+        assert_eq!(logs.at("WARN").len(), 5, "{:?}", logs.at("WARN"));
+        std::thread::spawn(|| {
+            use tracing_subscriber::prelude::*;
+            let (filter, handle) =
+                tracing_subscriber::reload::Layer::new(tracing_subscriber::EnvFilter::new("info"));
+            let _subscriber = tracing_subscriber::registry().with(filter);
+            set_log_level(&handle, "debug").expect("reload");
+        })
+        .join()
+        .expect("other thread");
+        refresh_on_this_thread(failed());
+        assert_eq!(logs.at("WARN").len(), 10, "{:?}", logs.at("WARN"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_refused_agent_never_enrolls_again_while_running() {
         // HU285 SAC2 (T3): an hour of refused refreshes sends nothing to

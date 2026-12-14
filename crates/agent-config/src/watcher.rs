@@ -791,6 +791,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn capture_keeps_trace_events() {
+        // HU300 D6: a trace! that carries the config leaks it as much as a
+        // warn! does, so the capture must see every level.
+        let (logs, _guard) = capture();
+        tracing::trace!("hu300 trace event");
+        let text = logs.text();
+        assert_eq!(text.matches("hu300 trace event").count(), 1, "{text}");
+    }
+
     #[tokio::test]
     async fn reload_logs_never_carry_config_values() {
         // SAC2: parameters can hold secrets; reload logs carry field names and
