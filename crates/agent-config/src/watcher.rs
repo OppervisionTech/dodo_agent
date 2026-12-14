@@ -704,12 +704,16 @@ mod tests {
         assert!(!rx.has_changed().expect("channel"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn reload_logs_never_carry_config_values() {
         // HU280 SAC2: parameters can hold secrets; reload logs carry field
         // names and hashes only. HU300 D8: every log path of
-        // check_for_changes runs and is checked, and a value logged on any
-        // thread, at any level, is found.
+        // check_for_changes runs and is checked, and a value logged at any
+        // level is found: on this thread, on a std::thread or in a
+        // spawn_blocking that has logged before the checks, and in a task of
+        // this runtime even after a timer, since the time is paused and the
+        // checks wait an hour of it. A thread nobody waits for can log after
+        // the checks (HU300 SAC1).
         const MARKER: &str = "s3cr3t-value";
         let (everywhere, _everywhere) = capture_all_threads();
         let (logs, _guard) = capture();
@@ -742,10 +746,18 @@ mod tests {
         unsent.logging.level = "debug".into();
         file.write(&unsent);
         watcher.check_for_changes(&tx).await;
-        // A task spawned and never awaited gets its turn before the checks.
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        // Canaries: the sink of all threads is armed, and a task that logs
+        // after a timer gets its turn before the checks.
+        std::thread::spawn(|| tracing::warn!(at = "std::thread", "hu300 watcher canary"))
+            .join()
+            .expect("canary thread");
+        drop(tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tracing::warn!(at = "timer", "hu300 watcher canary");
+        }));
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        let canaries = everywhere.lines_with("hu300 watcher canary");
+        assert_eq!(canaries.len(), 2, "{canaries:?}");
 
         // SAC5: a failure prints only the lines with the value.
         let leaked = everywhere.lines_with(MARKER);
