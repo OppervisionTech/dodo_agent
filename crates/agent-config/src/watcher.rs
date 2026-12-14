@@ -323,7 +323,7 @@ impl ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use crate::test_logs::{capture, capture_all_threads};
 
     struct Fixture(std::path::PathBuf);
     impl Fixture {
@@ -373,73 +373,6 @@ mod tests {
             interval_seconds: None,
             parameters: Default::default(),
         }
-    }
-
-    /// What one test thread logged while its capture was on.
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Logs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("logs").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Logs {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().expect("logs")).into_owned()
-        }
-    }
-
-    thread_local! {
-        static CAPTURE: std::cell::RefCell<Option<Logs>> = const { std::cell::RefCell::new(None) };
-    }
-
-    /// Writes each event to the capture of the thread that logs it; events of
-    /// threads without one are dropped.
-    struct ThreadCapture;
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadCapture {
-        type Writer = tracing_subscriber::fmt::writer::OptionalWriter<Logs>;
-        fn make_writer(&'a self) -> Self::Writer {
-            CAPTURE.with(|capture| capture.borrow().clone()).into()
-        }
-    }
-
-    /// Ends the capture of its thread when dropped.
-    struct Capturing(Option<Logs>);
-    impl Drop for Capturing {
-        fn drop(&mut self) {
-            let prior = self.0.take();
-            CAPTURE.with(|capture| *capture.borrow_mut() = prior);
-        }
-    }
-
-    /// Captures what this thread logs until the guard is dropped.
-    ///
-    /// HU292: one subscriber, the global default of the test binary, serves
-    /// every capture. With a per-test `set_default` events got lost: tracing
-    /// decides once per process whether a callsite is enabled, asking the
-    /// subscriber of the thread that logs there first; a test running in
-    /// parallel without a capture has none, and the callsite then stays
-    /// disabled on every thread.
-    fn capture() -> (Logs, Capturing) {
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        INSTALL.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(ThreadCapture)
-                .with_max_level(tracing::Level::DEBUG)
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber).expect("global subscriber");
-            // A callsite first reached while the subscriber was registered
-            // but not yet the default was decided without it.
-            tracing::callsite::rebuild_interest_cache();
-        });
-        let logs = Logs::default();
-        let prior = CAPTURE.with(|capture| capture.replace(Some(logs.clone())));
-        (logs, Capturing(prior))
     }
 
     /// Waits for the next published config; fails instead of hanging.
@@ -771,48 +704,135 @@ mod tests {
         assert!(!rx.has_changed().expect("channel"));
     }
 
-    #[test]
-    fn capture_keeps_events_another_thread_logged_first() {
-        // HU292: tracing caches whether a callsite is enabled when its first
-        // event is logged, on whatever thread that is. Tests run in parallel
-        // and most capture nothing, so a capture must still get the events of
-        // its own thread, and only those, after another test logged there.
-        fn log() {
-            tracing::warn!("logged first on another thread");
-        }
+    #[tokio::test(start_paused = true)]
+    async fn reload_logs_never_carry_config_values() {
+        // HU280 SAC2: parameters can hold secrets; reload logs carry field
+        // names and hashes only. HU300 D8: every log path of
+        // check_for_changes runs and is checked, and a value logged at any
+        // level is found: on this thread, on a std::thread or in a
+        // spawn_blocking that has logged before the checks, and in a task of
+        // this runtime even after a timer, since the time is paused and the
+        // checks wait an hour of it. A thread nobody waits for can log after
+        // the checks (HU300 SAC1).
+        const MARKER: &str = "s3cr3t-value";
+        let (everywhere, _everywhere) = capture_all_threads();
         let (logs, _guard) = capture();
-        std::thread::spawn(log).join().expect("other thread");
-        log();
+        let file = Fixture::new();
+        let config = LocalAgentConfig::default();
+        let mut watcher = watcher(&file, config.clone());
+        let (tx, rx) = tokio::sync::watch::channel(watcher.effective().clone());
+        // Applied (INFO), next to a field that needs a restart (WARN).
+        let mut changed = config.clone();
+        let mut db = collector("postgres");
+        db.parameters
+            .insert("dsn".into(), format!("postgresql://u:{MARKER}@db/app"));
+        changed.collectors.push(db);
+        changed.endpoint.address = format!("{MARKER}.example.test:443");
+        file.write(&changed);
+        watcher.check_for_changes(&tx).await;
+        // The same file again: "config unchanged" (DEBUG).
+        watcher.check_for_changes(&tx).await;
+        // Rejected as YAML, then by validation (WARN).
+        let yaml = format!("collectors:\n  - name: db\n    interval_seconds: \"{MARKER}\"\n");
+        file.write_raw(&yaml);
+        watcher.check_for_changes(&tx).await;
+        let mut invalid = changed.clone();
+        invalid.logging.level = MARKER.into();
+        file.write(&invalid);
+        watcher.check_for_changes(&tx).await;
+        // Applied with no receiver left (ERROR).
+        drop(rx);
+        let mut unsent = changed.clone();
+        unsent.logging.level = "debug".into();
+        file.write(&unsent);
+        watcher.check_for_changes(&tx).await;
+        // Canaries: the sink of all threads is armed, and a task that logs
+        // after a timer gets its turn before the checks.
+        std::thread::spawn(|| tracing::warn!(at = "thread", "hu300 watcher canary"))
+            .join()
+            .expect("canary thread");
+        drop(tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tracing::warn!(at = "timer", "hu300 watcher canary");
+        }));
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        let canaries = everywhere.lines_with("hu300 watcher canary");
+        assert_eq!(canaries.len(), 2, "{canaries:?}");
+
+        // SAC5: a failure prints only the lines with the value.
+        let leaked = everywhere.lines_with(MARKER);
+        assert!(leaked.is_empty(), "a config value was logged: {leaked:?}");
+        let leaked = logs.lines_with(MARKER);
+        assert!(leaked.is_empty(), "a config value was logged: {leaked:?}");
+        // SAC2: each expected event was seen, or the absence proves nothing.
         let text = logs.text();
+        let seen = |level: &str, message: &str| -> Vec<String> {
+            let lines = logs.at(level);
+            lines.into_iter().filter(|l| l.contains(message)).collect()
+        };
+        let restart = seen("WARN", "need a restart");
+        assert_eq!(restart.len(), 2, "{text}");
+        assert!(restart[0].contains("endpoint.address"), "{text}");
+        let applied = seen("INFO", "applying hot reload");
+        assert_eq!(applied.len(), 2, "{text}");
+        assert!(applied[0].contains("collectors"), "{text}");
+        assert_eq!(seen("DEBUG", "config unchanged").len(), 1, "{text}");
+        let rejected = seen("WARN", "config reload rejected");
+        assert_eq!(rejected.len(), 2, "{text}");
+        assert!(rejected[0].contains("invalid YAML at line"), "{text}");
+        assert!(rejected[1].contains("logging.level"), "{text}");
         assert_eq!(
-            text.matches("logged first on another thread").count(),
+            seen("ERROR", "failed to send config update").len(),
             1,
             "{text}"
         );
     }
 
-    #[tokio::test]
-    async fn reload_logs_never_carry_config_values() {
-        // SAC2: parameters can hold secrets; reload logs carry field names and
-        // hashes only, for applied and for rejected configs.
-        let file = Fixture::new();
-        let config = LocalAgentConfig::default();
-        let mut watcher = watcher(&file, config.clone());
-        let (tx, _rx) = tokio::sync::watch::channel(watcher.effective().clone());
-        let (logs, _guard) = capture();
-        let mut changed = config.clone();
-        let mut db = collector("postgres");
-        db.parameters
-            .insert("dsn".into(), "postgresql://u:s3cr3t-value@db/app".into());
-        changed.collectors.push(db);
-        changed.endpoint.address = "s3cr3t-host.example.test:443".into();
-        file.write(&changed);
-        watcher.check_for_changes(&tx).await;
-        file.write_raw("collectors:\n  - name: db\n    interval_seconds: \"s3cr3t-value\"\n");
-        watcher.check_for_changes(&tx).await;
-        let text = logs.text();
-        assert!(text.contains("collectors"), "{text}");
-        assert!(text.contains("rejected"), "{text}");
-        assert!(!text.contains("s3cr3t"), "{text}");
+    #[test]
+    fn loggable_never_returns_the_value() {
+        // HU300 D9, SAC3: the only barrier between a parser error and the
+        // log. No error of the current schema quotes a value, so the errors
+        // here are built to quote one.
+        use serde::de::Error as _;
+        const MARKER: &str = "s3cr3t-value";
+        let message = format!("invalid value \"{MARKER}\"");
+        let quoting = ConfigError::Yaml(serde_saphyr::Error::custom(message));
+        assert!(quoting.to_string().contains(MARKER), "{quoting}");
+        assert_eq!(loggable(&quoting), "invalid YAML");
+
+        // A type that quotes the value it refuses, read by the parser, which
+        // adds the position.
+        #[derive(Debug)]
+        struct Quotes;
+        impl<'de> serde::Deserialize<'de> for Quotes {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let value = String::deserialize(d)?;
+                if value.contains(MARKER) {
+                    return Err(D::Error::custom(format!("invalid value \"{value}\"")));
+                }
+                Ok(Quotes)
+            }
+        }
+        let yaml = format!("first: 1\nsecond: {MARKER}\n");
+        let parsed: Result<std::collections::BTreeMap<String, Quotes>, _> =
+            serde_saphyr::from_str(&yaml);
+        let error = parsed.expect_err("refused");
+        let at = error.location().expect("a position");
+        let quoting = ConfigError::Yaml(error);
+        assert!(quoting.to_string().contains(MARKER), "{quoting}");
+        assert_eq!(
+            loggable(&quoting),
+            format!("invalid YAML at line {}, column {}", at.line(), at.column())
+        );
+        assert_eq!(at.line(), 2);
+
+        let unreadable = ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("/etc/{MARKER}/agent.yaml"),
+        ));
+        assert_eq!(
+            loggable(&unreadable),
+            "cannot read the config file: permission denied"
+        );
     }
 }

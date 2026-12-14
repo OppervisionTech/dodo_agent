@@ -42,6 +42,10 @@ pub mod postgres;
 #[cfg(feature = "redis-collector")]
 pub mod redis_collector;
 
+#[cfg(test)]
+#[path = "../../../tests/support/logs.rs"]
+mod test_logs;
+
 // Re-export collector structs for convenient access
 pub use certs::CertsCollector;
 pub use cpu::CpuCollector;

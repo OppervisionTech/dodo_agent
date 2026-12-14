@@ -193,33 +193,6 @@ mod tests {
     use prost::Message;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Counts the ERROR and WARN events emitted under it.
-    #[derive(Clone, Default)]
-    struct Levels {
-        errors: Arc<AtomicUsize>,
-        warnings: Arc<AtomicUsize>,
-    }
-
-    impl tracing::Subscriber for Levels {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            match *event.metadata().level() {
-                tracing::Level::ERROR => self.errors.fetch_add(1, Ordering::SeqCst),
-                tracing::Level::WARN => self.warnings.fetch_add(1, Ordering::SeqCst),
-                _ => 0,
-            };
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     #[test]
     fn reconnects_follow_the_refusal_curve_only_while_refused() {
         // HU285 AC12 and D7: one ERROR per refusal, the refusal curve while
@@ -227,59 +200,55 @@ mod tests {
         // refusal, an attempt that fails for another reason (gateway 502/503,
         // network) is neutral; only an established stream ends the refusal.
         // Review I4: after a refused token refresh, Unauthenticated is one.
-        let levels = Levels::default();
+        let (logs, _guard) = crate::test_logs::capture();
         let around = |wait: Duration, base: u64| {
             let base = Duration::from_secs(base);
             wait >= base.mul_f64(0.8) && wait <= base.mul_f64(1.2) + Duration::from_millis(1)
         };
         let credentials = agent_transport::SharedCredentialStatus::default();
-        tracing::subscriber::with_default(levels.clone(), || {
-            let mut reconnect = Reconnect::new("agent", credentials.clone());
-            let refused = || Err(CommandError::Refused("agent was replaced".into()));
-            let unauthenticated = || Err(CommandError::Unauthenticated("expired".into()));
-            let broken = || Err(CommandError::Transport("Unavailable: bad gateway".into()));
-            for base in [30, 60, 120, 240, 480, 900, 900] {
-                let wait = reconnect.after("agent", false, &refused());
-                assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
-                assert_eq!(
-                    reconnect.after("agent", false, &broken()),
-                    wait,
-                    "a failure that is not a refusal must keep the refusal and its wait"
-                );
-            }
-            // Unauthenticated during a refusal still counts as one.
-            let wait = reconnect.after("agent", false, &unauthenticated());
-            assert!(around(wait, 900), "{wait:?}");
-            assert_eq!(levels.errors.load(Ordering::SeqCst), 1);
-            // An established stream ends the refusal and resets both curves,
-            // however it ends later.
-            assert_eq!(
-                reconnect.after("agent", true, &broken()),
-                Duration::from_secs(1)
-            );
+        let mut reconnect = Reconnect::new("agent", credentials.clone());
+        let refused = || Err(CommandError::Refused("agent was replaced".into()));
+        let unauthenticated = || Err(CommandError::Unauthenticated("expired".into()));
+        let broken = || Err(CommandError::Transport("Unavailable: bad gateway".into()));
+        for base in [30, 60, 120, 240, 480, 900, 900] {
+            let wait = reconnect.after("agent", false, &refused());
+            assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
             assert_eq!(
                 reconnect.after("agent", false, &broken()),
-                Duration::from_secs(2)
+                wait,
+                "a failure that is not a refusal must keep the refusal and its wait"
             );
-            // Outside a refusal, Unauthenticated is an expired JWT.
-            assert_eq!(
-                reconnect.after("agent", false, &unauthenticated()),
-                Duration::from_secs(4)
-            );
-            assert_eq!(
-                reconnect.after("agent", true, &Ok(())),
-                Duration::from_secs(1)
-            );
-            // After a refused token refresh, it is a refusal (review I4).
-            credentials.mark_refused();
-            let wait = reconnect.after("agent", false, &unauthenticated());
-            assert!(around(wait, 30), "a new refusal waited {wait:?}");
-        });
+        }
+        // Unauthenticated during a refusal still counts as one.
+        let wait = reconnect.after("agent", false, &unauthenticated());
+        assert!(around(wait, 900), "{wait:?}");
+        let errors = logs.agent_at("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        // An established stream ends the refusal and resets both curves,
+        // however it ends later.
         assert_eq!(
-            levels.errors.load(Ordering::SeqCst),
-            2,
-            "one ERROR per refusal"
+            reconnect.after("agent", true, &broken()),
+            Duration::from_secs(1)
         );
+        assert_eq!(
+            reconnect.after("agent", false, &broken()),
+            Duration::from_secs(2)
+        );
+        // Outside a refusal, Unauthenticated is an expired JWT.
+        assert_eq!(
+            reconnect.after("agent", false, &unauthenticated()),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            reconnect.after("agent", true, &Ok(())),
+            Duration::from_secs(1)
+        );
+        // After a refused token refresh, it is a refusal (review I4).
+        credentials.mark_refused();
+        let wait = reconnect.after("agent", false, &unauthenticated());
+        assert!(around(wait, 30), "a new refusal waited {wait:?}");
+        let errors = logs.agent_at("ERROR");
+        assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
     }
 
     #[test]
@@ -294,18 +263,19 @@ mod tests {
             wait >= base.mul_f64(0.8) && wait <= base.mul_f64(1.2) + Duration::from_millis(1)
         };
         let unauthenticated = || Err(CommandError::Unauthenticated("token expired".into()));
-        let levels = Levels::default();
         let credentials = agent_transport::SharedCredentialStatus::default();
         credentials.set_transport_refused(true);
-        tracing::subscriber::with_default(levels.clone(), || {
-            let mut reconnect = Reconnect::new("agent", credentials.clone());
-            for base in [30, 60, 120, 240, 480, 900] {
-                let wait = reconnect.after("agent", false, &unauthenticated());
-                assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
-            }
-        });
-        assert_eq!(levels.errors.load(Ordering::SeqCst), 1);
-        assert_eq!(levels.warnings.load(Ordering::SeqCst), 5);
+        let (logs, capturing) = crate::test_logs::capture();
+        let mut reconnect = Reconnect::new("agent", credentials.clone());
+        for base in [30, 60, 120, 240, 480, 900] {
+            let wait = reconnect.after("agent", false, &unauthenticated());
+            assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
+        }
+        drop(capturing);
+        let errors = logs.agent_at("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let warns = logs.agent_at("WARN");
+        assert_eq!(warns.len(), 5, "{warns:?}");
         // The transport accepted: an expired JWT, the normal backoff.
         credentials.set_transport_refused(false);
         let mut reconnect = Reconnect::new("agent", credentials.clone());
@@ -317,6 +287,25 @@ mod tests {
             reconnect.after("agent", false, &unauthenticated()),
             Duration::from_secs(2)
         );
+    }
+
+    #[test]
+    fn a_capture_keeps_the_refusal_error_another_thread_reached_first() {
+        // HU300 AC2 (probe A of the HU292 review): tracing caches, for the
+        // whole process, whether a callsite is enabled. A thread without a
+        // capture that reaches the refusal ERROR first must not hide it from
+        // the capture of this thread, which gets its own events only.
+        fn refused_once() {
+            let refused: Result<(), CommandError> = Err(CommandError::Refused("replaced".into()));
+            Reconnect::new("agent", Default::default()).after("agent", false, &refused);
+        }
+        let (logs, _guard) = crate::test_logs::capture();
+        std::thread::spawn(refused_once)
+            .join()
+            .expect("other thread");
+        refused_once();
+        let errors = logs.agent_at("ERROR");
+        assert_eq!(errors.len(), 1, "the ERROR of this thread: {errors:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -345,8 +334,7 @@ mod tests {
             timeout_ms: 0,
             ..Default::default()
         };
-        let levels = Levels::default();
-        let _guard = tracing::subscriber::set_default(levels.clone());
+        let (logs, _guard) = crate::test_logs::capture();
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(CommandChannel::new("agent".into(), config).run(cancel.clone()));
         tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -354,7 +342,7 @@ mod tests {
         task.await.unwrap();
         let connections = calls.load(Ordering::SeqCst);
         assert_eq!(
-            levels.errors.load(Ordering::SeqCst),
+            logs.agent_at("ERROR").len(),
             1,
             "one ERROR for the whole refusal ({connections} connections)"
         );
@@ -404,8 +392,7 @@ mod tests {
             timeout_ms: 0,
             ..Default::default()
         };
-        let levels = Levels::default();
-        let _guard = tracing::subscriber::set_default(levels.clone());
+        let (logs, _guard) = crate::test_logs::capture();
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(CommandChannel::new("agent".into(), config).run(cancel.clone()));
         let five = async {
@@ -431,7 +418,7 @@ mod tests {
             starts[4] - starts[3]
         );
         assert_eq!(
-            levels.errors.load(Ordering::SeqCst),
+            logs.agent_at("ERROR").len(),
             3,
             "one ERROR per refusal, and each acceptance ended one"
         );

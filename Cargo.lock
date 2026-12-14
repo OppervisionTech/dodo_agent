@@ -66,6 +66,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "x509-parser",
 ]
@@ -89,6 +90,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
