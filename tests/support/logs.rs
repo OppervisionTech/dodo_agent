@@ -35,11 +35,14 @@ impl Logs {
         String::from_utf8_lossy(&lock(&self.0)).into_owned()
     }
 
-    /// The lines at `level` ("ERROR", "WARN", "INFO", "DEBUG", "TRACE").
+    /// The lines at `level` ("ERROR", "WARN", "INFO", "DEBUG", "TRACE"): the
+    /// level and the space after it start the line, so a continuation line
+    /// that starts with "ERRORS" is not an event.
     pub fn at(&self, level: &str) -> Vec<String> {
+        let start = format!("{level} ");
         self.text()
             .lines()
-            .filter(|line| line.trim_start().starts_with(level))
+            .filter(|line| line.trim_start().starts_with(&start))
             .map(String::from)
             .collect()
     }
