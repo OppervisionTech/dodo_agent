@@ -645,6 +645,7 @@ fn a_host_id_deleted_while_running_keeps_the_boot_identity_and_writes_nothing() 
     fs::remove_file(&state).unwrap();
     for _ in 0..100 {
         assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+        assert_eq!(f.platform.cpu_counts().unwrap(), FIXTURE_CPUS);
     }
     assert!(!state.exists(), "no identity may be written after boot");
 }
@@ -822,4 +823,39 @@ fn a_machine_id_changed_while_running_is_reported_and_nothing_is_written() {
     assert!(!machine_id.exists());
     assert!(!state.exists());
     assert!(!f.platform.path("/var/lib/aegis").exists());
+}
+
+/// The CPU counts of `Fixture::host`: 3 processors on 2 cores.
+const FIXTURE_CPUS: CpuCounts = CpuCounts {
+    logical: 3,
+    physical: 2,
+};
+
+/// HU301 AC7, D8: the CPU counts need only `/proc/cpuinfo`, equal those of
+/// `info()`, and never resolve the host identity.
+#[test]
+fn cpu_counts_need_only_cpuinfo_and_match_info() {
+    let f = Fixture::new();
+    f.host();
+    fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
+    assert_eq!(f.platform.cpu_counts().unwrap(), FIXTURE_CPUS);
+    assert!(!f.platform.path(FALLBACK_HOST_ID_PATH).exists());
+    let info = f.platform.info().unwrap();
+    assert_eq!(
+        (info.cpu_count_logical, info.cpu_count_physical),
+        (FIXTURE_CPUS.logical, FIXTURE_CPUS.physical)
+    );
+    for file in [
+        "/proc/sys/kernel/hostname",
+        "/proc/sys/kernel/osrelease",
+        "/etc/os-release",
+        "/proc/meminfo",
+        "/proc/stat",
+    ] {
+        fs::remove_file(f.platform.path(file)).unwrap();
+    }
+    fs::remove_file(f.root.join("bin/uname")).unwrap();
+    assert_eq!(f.platform.cpu_counts().unwrap(), FIXTURE_CPUS);
+    fs::remove_file(f.platform.path("/proc/cpuinfo")).unwrap();
+    assert!(matches!(f.platform.cpu_counts(), Err(PlatformError::Io(_))));
 }

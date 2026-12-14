@@ -173,23 +173,25 @@ impl Collector for CpuCollector {
             // ------------------------------------------------------------------
             // CPU counts
             // ------------------------------------------------------------------
-            match self.platform.info() {
-                Ok(info) => {
+            // Not info(): every 5 s, it would also resolve the host
+            // identity and read six files (HU301 D8).
+            match self.platform.cpu_counts() {
+                Ok(counts) => {
                     envelopes.push(metric_envelope(
                         "cpu.count.logical",
-                        info.cpu_count_logical as f64,
+                        counts.logical as f64,
                         &[],
                         "gauge",
                     ));
                     envelopes.push(metric_envelope(
                         "cpu.count.physical",
-                        info.cpu_count_physical as f64,
+                        counts.physical as f64,
                         &[],
                         "gauge",
                     ));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed to read platform info for CPU counts");
+                    tracing::warn!(error = %e, "failed to read CPU counts");
                 }
             }
 

@@ -247,6 +247,13 @@ pub fn default_compression() -> common::CompressionType {
     return common::CompressionType::Zstd;
 }
 
+/// Logical CPUs and physical cores (HU301 D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuCounts {
+    pub logical: u32,
+    pub physical: u32,
+}
+
 /// What [`Platform::verify_host_identity`] found where the identity of this
 /// process came from (HU301 D3). Whatever it finds, the process keeps the
 /// identity it started with.
@@ -291,6 +298,16 @@ pub trait Platform: Send + Sync {
     fn cgroup_memory(&self) -> PlatformResult<Option<CgroupMemoryInfo>>;
     fn file_hash(&self, path: &str) -> PlatformResult<String>;
     fn read_file_string(&self, path: &str) -> PlatformResult<String>;
+
+    /// The CPU counts of [`Platform::info`]. Linux and Lite read only
+    /// `/proc/cpuinfo`, without the rest of `info()` (HU301 D8).
+    fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
+        let info = self.info()?;
+        Ok(CpuCounts {
+            logical: info.cpu_count_logical,
+            physical: info.cpu_count_physical,
+        })
+    }
 
     /// Re-reads where the boot identity came from, without ever generating
     /// one, and warns when it changed (HU301 D3).

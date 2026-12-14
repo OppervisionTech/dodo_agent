@@ -31,6 +31,11 @@ impl Platform for TestPlatform {
         self.mock.info()
     }
 
+    fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
+        self.cpu_counts_calls.fetch_add(1, Ordering::SeqCst);
+        self.mock.cpu_counts()
+    }
+
     fn capabilities(&self) -> PlatformResult<PlatformCapabilities> {
         self.mock.capabilities()
     }

@@ -751,28 +751,7 @@ fn build_platform_info(machine_id: String) -> PlatformResult<PlatformInfo> {
         })
         .unwrap_or_else(|_| "Linux".to_string());
 
-    // Count CPUs from /proc/cpuinfo.
-    let cpuinfo = read_string("/proc/cpuinfo").unwrap_or_default();
-    let logical_cpus = cpuinfo
-        .lines()
-        .filter(|l| l.starts_with("processor"))
-        .count() as u32;
-    // Physical cores: count unique (physical id, core id) pairs.
-    let mut physical_set = std::collections::HashSet::new();
-    let mut current_phys_id = String::new();
-    for line in cpuinfo.lines() {
-        if line.starts_with("physical id") {
-            current_phys_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
-        } else if line.starts_with("core id") {
-            let core_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
-            physical_set.insert(format!("{}:{}", current_phys_id, core_id));
-        }
-    }
-    let physical_cpus = if physical_set.is_empty() {
-        logical_cpus
-    } else {
-        physical_set.len() as u32
-    };
+    let cpus = read_cpu_counts();
 
     let meminfo = read_string("/proc/meminfo").unwrap_or_default();
     let total_memory = meminfo
@@ -798,11 +777,43 @@ fn build_platform_info(machine_id: String) -> PlatformResult<PlatformInfo> {
         kernel_version,
         architecture,
         machine_id,
-        cpu_count_logical: logical_cpus.max(1),
-        cpu_count_physical: physical_cpus.max(1),
+        cpu_count_logical: cpus.logical,
+        cpu_count_physical: cpus.physical,
         total_memory_bytes: total_memory,
         boot_time_unix: boot_time,
     })
+}
+
+/// The CPU counts of /proc/cpuinfo, at least 1 each (HU301 D8).
+fn read_cpu_counts() -> CpuCounts {
+    count_cpus(&read_string("/proc/cpuinfo").unwrap_or_default())
+}
+
+fn count_cpus(cpuinfo: &str) -> CpuCounts {
+    let logical_cpus = cpuinfo
+        .lines()
+        .filter(|l| l.starts_with("processor"))
+        .count() as u32;
+    // Physical cores: count unique (physical id, core id) pairs.
+    let mut physical_set = std::collections::HashSet::new();
+    let mut current_phys_id = String::new();
+    for line in cpuinfo.lines() {
+        if line.starts_with("physical id") {
+            current_phys_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
+        } else if line.starts_with("core id") {
+            let core_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
+            physical_set.insert(format!("{}:{}", current_phys_id, core_id));
+        }
+    }
+    let physical_cpus = if physical_set.is_empty() {
+        logical_cpus
+    } else {
+        physical_set.len() as u32
+    };
+    CpuCounts {
+        logical: logical_cpus.max(1),
+        physical: physical_cpus.max(1),
+    }
 }
 
 fn parse_kernel_version(release: &str) -> (u32, u32) {
@@ -914,6 +925,10 @@ impl Platform for LitePlatform {
         read_string(path)
     }
 
+    fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
+        Ok(read_cpu_counts())
+    }
+
     fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
         match self.identity.get() {
             Some(boot) => verify_host_identity_at(boot),
@@ -1012,6 +1027,26 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(io[0].write_ops, 2000);
         assert_eq!(io[0].read_bytes, 20000 * 512);
         assert_eq!(io[0].write_bytes, 40000 * 512);
+    }
+
+    #[test]
+    fn cpu_counts_come_from_cpuinfo_alone() {
+        // HU301 D8: the same counts as info(), at least 1 each.
+        let cpuinfo = "processor : 0\nphysical id : 0\ncore id : 0\n\nprocessor : 1\nphysical id : 0\ncore id : 0\n\nprocessor : 2\nphysical id : 1\ncore id : 0\n";
+        assert_eq!(
+            count_cpus(cpuinfo),
+            CpuCounts {
+                logical: 3,
+                physical: 2
+            }
+        );
+        assert_eq!(
+            count_cpus(""),
+            CpuCounts {
+                logical: 1,
+                physical: 1
+            }
+        );
     }
 
     #[test]

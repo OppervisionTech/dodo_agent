@@ -187,6 +187,17 @@ impl LinuxPlatform {
         None
     }
 
+    /// Logical CPUs are the "processor" lines of /proc/cpuinfo.
+    fn count_cpus(cpuinfo: &str) -> CpuCounts {
+        CpuCounts {
+            logical: cpuinfo
+                .lines()
+                .filter(|l| l.starts_with("processor"))
+                .count() as u32,
+            physical: Self::count_physical_cores(cpuinfo),
+        }
+    }
+
     /// Count physical CPU cores from /proc/cpuinfo by counting unique core id + physical id pairs.
     fn count_physical_cores(cpuinfo: &str) -> u32 {
         let mut core_ids: std::collections::HashSet<(String, String)> =
@@ -265,12 +276,7 @@ impl Platform for LinuxPlatform {
 
         let machine_id = self.host_identity()?.id().to_string();
 
-        let cpuinfo = fs::read_to_string(self.path("/proc/cpuinfo")).map_err(PlatformError::Io)?;
-        let cpu_count_logical = cpuinfo
-            .lines()
-            .filter(|l| l.starts_with("processor"))
-            .count() as u32;
-        let cpu_count_physical = Self::count_physical_cores(&cpuinfo);
+        let cpus = self.cpu_counts()?;
 
         let meminfo = fs::read_to_string(self.path("/proc/meminfo")).map_err(PlatformError::Io)?;
         let mem_map = Self::parse_kv_file(&meminfo);
@@ -292,8 +298,8 @@ impl Platform for LinuxPlatform {
             kernel_version,
             architecture,
             machine_id,
-            cpu_count_logical,
-            cpu_count_physical,
+            cpu_count_logical: cpus.logical,
+            cpu_count_physical: cpus.physical,
             total_memory_bytes,
             boot_time_unix,
         })
@@ -1267,6 +1273,11 @@ impl Platform for LinuxPlatform {
 
     fn read_file_string(&self, path: &str) -> PlatformResult<String> {
         fs::read_to_string(path).map_err(PlatformError::Io)
+    }
+
+    fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
+        let cpuinfo = fs::read_to_string(self.path("/proc/cpuinfo")).map_err(PlatformError::Io)?;
+        Ok(Self::count_cpus(&cpuinfo))
     }
 
     fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
