@@ -372,9 +372,26 @@ fn check_persisted_identity(
     })
 }
 
-/// What a failed read of the persisted `host-id` means for the check.
-fn persisted_read_failure(_error: PlatformError) -> PlatformResult<HostIdentityCheck> {
-    Ok(HostIdentityCheck::Unreadable)
+/// What a failed read of the persisted `host-id` means for the check: the
+/// user the agent runs as may not read it, or it is not an identity
+/// (corrupt, not UTF-8, a directory, a FIFO, a symbolic link). Any other
+/// failure (EMFILE, EIO) is an error of this pass, which the next pass
+/// tries again.
+fn persisted_read_failure(error: PlatformError) -> PlatformResult<HostIdentityCheck> {
+    use std::io::ErrorKind;
+    match error {
+        PlatformError::Parse(_) => Ok(HostIdentityCheck::Invalid),
+        PlatformError::PermissionDenied(_) => Ok(HostIdentityCheck::Unreadable),
+        PlatformError::Io(io) if io.kind() == ErrorKind::PermissionDenied => {
+            Ok(HostIdentityCheck::Unreadable)
+        }
+        PlatformError::Io(io)
+            if matches!(io.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput) =>
+        {
+            Ok(HostIdentityCheck::Invalid)
+        }
+        other => Err(other),
+    }
 }
 
 fn same_identity(found: &str, boot_id: &str) -> HostIdentityCheck {
@@ -1819,7 +1836,7 @@ mod tests {
                 }
                 assert_eq!(
                     check_host_identity(&boot, ops).unwrap(),
-                    HostIdentityCheck::Unreadable,
+                    HostIdentityCheck::Invalid,
                     "{case}"
                 );
                 if dangling {
@@ -1882,7 +1899,7 @@ mod tests {
         std::fs::write(&path, "other-host-id").unwrap();
         expect(&persisted, &path, HostIdentityCheck::Different, "different");
         std::fs::write(&path, "secret value 42").unwrap();
-        expect(&persisted, &path, HostIdentityCheck::Unreadable, "cannot be read");
+        expect(&persisted, &path, HostIdentityCheck::Invalid, "not a valid identity");
         std::fs::write(&system, "other-machine").unwrap();
         expect(&from_system, &system, HostIdentityCheck::Different, "different");
         std::fs::write(&system, " \n").unwrap();
