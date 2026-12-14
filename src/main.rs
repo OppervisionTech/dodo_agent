@@ -1673,6 +1673,10 @@ fn record_delivery(state: &agent_core::AgentState, result: &agent_transport::Sub
 mod test_network;
 
 #[cfg(test)]
+#[path = "../tests/support/logs.rs"]
+mod test_logs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use agent_core::{Envelope, SignalType};

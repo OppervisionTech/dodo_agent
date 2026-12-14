@@ -41,3 +41,7 @@ pub enum CommandError {
 #[cfg(test)]
 #[path = "../../../tests/support/network.rs"]
 mod test_network;
+
+#[cfg(test)]
+#[path = "../../../tests/support/logs.rs"]
+mod test_logs;

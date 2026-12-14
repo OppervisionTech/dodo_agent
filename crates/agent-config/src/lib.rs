@@ -3,6 +3,10 @@ pub mod loader;
 pub mod merger;
 pub mod watcher;
 
+#[cfg(test)]
+#[path = "../../../tests/support/logs.rs"]
+mod test_logs;
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]
