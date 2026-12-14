@@ -51,7 +51,13 @@ pub(crate) const LEGACY_HOST_ID_PATH: &str = "/var/lib/aegis-agent/host-id";
 /// host missing both standard files would otherwise collide under the same
 /// id, defeating host-level dedup server-side rather than merely degrading it.
 pub fn resolve_machine_id(fallback_path: &str) -> PlatformResult<String> {
-    resolve_machine_id_from_paths(
+    resolve_host_identity(fallback_path).map(|identity| identity.id)
+}
+
+/// [`resolve_machine_id`], keeping where the identity came from (HU301 D2).
+pub fn resolve_host_identity(fallback_path: &str) -> PlatformResult<HostIdentity> {
+    resolve_identity_from_paths(
+        std::env::var(HOST_ID_ENV).ok().as_deref(),
         [
             std::path::PathBuf::from("/etc/machine-id"),
             std::path::PathBuf::from("/var/lib/dbus/machine-id"),
@@ -59,6 +65,37 @@ pub fn resolve_machine_id(fallback_path: &str) -> PlatformResult<String> {
         fallback_path,
         Some(std::path::Path::new(LEGACY_HOST_ID_PATH)),
     )
+}
+
+/// Where the identity of this process came from (HU301 D2). The check made
+/// while the agent runs re-reads only this source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostIdentitySource {
+    /// `DODO_HOST_ID`: nothing on disk to check.
+    Override,
+    /// `/etc/machine-id` or `/var/lib/dbus/machine-id`.
+    System(std::path::PathBuf),
+    /// The persisted `host-id`, also when the boot generated it or migrated
+    /// the legacy file into it.
+    Persisted(std::path::PathBuf),
+}
+
+/// A host identity as the boot resolved it. Only the resolution builds one,
+/// so the check never writes to a path the boot did not choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostIdentity {
+    id: String,
+    source: HostIdentitySource,
+}
+
+impl HostIdentity {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn source(&self) -> &HostIdentitySource {
+        &self.source
+    }
 }
 
 /// Environment variable that pins the host identity. For containers that
@@ -95,27 +132,44 @@ pub(crate) fn host_id_override(value: Option<&str>) -> Option<String> {
     Some(id.to_string())
 }
 
-pub(crate) fn resolve_machine_id_from_paths(
+/// The resolution at boot. `host_id_env` is the value of `DODO_HOST_ID`,
+/// passed in so that tests never change the environment of the process.
+pub(crate) fn resolve_identity_from_paths(
+    host_id_env: Option<&str>,
     paths: [std::path::PathBuf; 2],
     fallback_path: &str,
     legacy_path: Option<&std::path::Path>,
-) -> PlatformResult<String> {
-    if let Some(id) = host_id_override(std::env::var(HOST_ID_ENV).ok().as_deref()) {
-        return Ok(id);
+) -> PlatformResult<HostIdentity> {
+    if let Some(id) = host_id_override(host_id_env) {
+        return Ok(HostIdentity {
+            id,
+            source: HostIdentitySource::Override,
+        });
     }
     for path in paths {
         if let Some(id) = read_identity(&path) {
-            return Ok(id);
+            return Ok(HostIdentity {
+                id,
+                source: HostIdentitySource::System(path),
+            });
         }
     }
-    if let Some(id) = read_persisted_identity(std::path::Path::new(fallback_path))? {
-        return Ok(id);
+    let persisted = std::path::PathBuf::from(fallback_path);
+    if let Some(id) = read_persisted_identity(&persisted)? {
+        return Ok(HostIdentity {
+            id,
+            source: HostIdentitySource::Persisted(persisted),
+        });
     }
     let legacy = match legacy_path {
         Some(path) => read_persisted_identity(path)?,
         None => None,
     };
-    read_or_generate_persisted(fallback_path, legacy)
+    let id = read_or_generate_persisted(fallback_path, legacy)?;
+    Ok(HostIdentity {
+        id,
+        source: HostIdentitySource::Persisted(persisted),
+    })
 }
 
 fn read_identity(path: &std::path::Path) -> Option<String> {

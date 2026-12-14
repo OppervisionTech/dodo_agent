@@ -30,6 +30,7 @@ impl Fixture {
         LinuxPlatform {
             root: root.to_path_buf(),
             command_dir: Some(root.join("bin")),
+            identity: std::sync::OnceLock::new(),
         }
     }
 

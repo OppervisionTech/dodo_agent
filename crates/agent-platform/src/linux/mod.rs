@@ -1,6 +1,9 @@
 use crate::*;
 
-use crate::common::{resolve_machine_id_from_paths, FALLBACK_HOST_ID_PATH, LEGACY_HOST_ID_PATH};
+use crate::common::{
+    resolve_identity_from_paths, HostIdentity, FALLBACK_HOST_ID_PATH, HOST_ID_ENV,
+    LEGACY_HOST_ID_PATH,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -21,6 +24,8 @@ fn filesystem_count(value: impl Into<u64>) -> u64 {
 pub struct LinuxPlatform {
     root: PathBuf,
     command_dir: Option<PathBuf>,
+    /// The host identity, resolved once (HU301 D1).
+    identity: std::sync::OnceLock<HostIdentity>,
 }
 
 impl LinuxPlatform {
@@ -28,7 +33,31 @@ impl LinuxPlatform {
         Self {
             root: PathBuf::from("/"),
             command_dir: None,
+            identity: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The host identity: resolved by the first `info()` that gets one, then
+    /// kept by this instance, which `main` creates once per process (HU301
+    /// D1). A failure is not kept: the boot fails, as before.
+    fn host_identity(&self) -> PlatformResult<&HostIdentity> {
+        if let Some(identity) = self.identity.get() {
+            return Ok(identity);
+        }
+        let resolved = resolve_identity_from_paths(
+            std::env::var(HOST_ID_ENV).ok().as_deref(),
+            [
+                self.path("/etc/machine-id"),
+                self.path("/var/lib/dbus/machine-id"),
+            ],
+            self.path(FALLBACK_HOST_ID_PATH)
+                .to_str()
+                .ok_or_else(|| PlatformError::Parse("host-id path is not UTF-8".to_string()))?,
+            Some(&self.path(LEGACY_HOST_ID_PATH)),
+        )?;
+        // Two threads resolving at once reach the same id (HU287 publishes
+        // without replacing); the value that loses is dropped.
+        Ok(self.identity.get_or_init(|| resolved))
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -234,16 +263,7 @@ impl Platform for LinuxPlatform {
             })
             .unwrap_or_else(|_| "unknown".to_string());
 
-        let machine_id = resolve_machine_id_from_paths(
-            [
-                self.path("/etc/machine-id"),
-                self.path("/var/lib/dbus/machine-id"),
-            ],
-            self.path(FALLBACK_HOST_ID_PATH)
-                .to_str()
-                .ok_or_else(|| PlatformError::Parse("host-id path is not UTF-8".to_string()))?,
-            Some(&self.path(LEGACY_HOST_ID_PATH)),
-        )?;
+        let machine_id = self.host_identity()?.id().to_string();
 
         let cpuinfo = fs::read_to_string(self.path("/proc/cpuinfo")).map_err(PlatformError::Io)?;
         let cpu_count_logical = cpuinfo

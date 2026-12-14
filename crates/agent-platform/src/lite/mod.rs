@@ -22,7 +22,8 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::common::{
-    is_pseudo_filesystem, resolve_machine_id, tcp_state_name, FALLBACK_HOST_ID_PATH,
+    is_pseudo_filesystem, resolve_host_identity, tcp_state_name, HostIdentity,
+    FALLBACK_HOST_ID_PATH,
 };
 use crate::*;
 
@@ -35,11 +36,29 @@ fn filesystem_count(value: impl Into<u64>) -> u64 {
 // Public struct
 // ---------------------------------------------------------------------------
 
-pub struct LitePlatform;
+pub struct LitePlatform {
+    /// The host identity, resolved once (HU301 D1).
+    identity: std::sync::OnceLock<HostIdentity>,
+}
 
 impl LitePlatform {
     pub fn new() -> Self {
-        Self
+        Self {
+            identity: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The host identity: resolved by the first `info()` that gets one, then
+    /// kept by this instance, which `main` creates once per process (HU301
+    /// D1). A failure is not kept: the boot fails, as before.
+    fn host_identity(&self) -> PlatformResult<&HostIdentity> {
+        if let Some(identity) = self.identity.get() {
+            return Ok(identity);
+        }
+        let resolved = resolve_host_identity(FALLBACK_HOST_ID_PATH)?;
+        // Two threads resolving at once reach the same id (HU287 publishes
+        // without replacing); the value that loses is dropped.
+        Ok(self.identity.get_or_init(|| resolved))
     }
 }
 
@@ -692,7 +711,7 @@ fn hash_file(path: &str) -> PlatformResult<String> {
 // Platform info helpers
 // ---------------------------------------------------------------------------
 
-fn build_platform_info() -> PlatformResult<PlatformInfo> {
+fn build_platform_info(machine_id: String) -> PlatformResult<PlatformInfo> {
     let hostname = read_string("/proc/sys/kernel/hostname")
         .unwrap_or_else(|_| "unknown".into())
         .trim()
@@ -718,8 +737,6 @@ fn build_platform_info() -> PlatformResult<PlatformInfo> {
         .unwrap_or_else(|_: PlatformError| "unknown".into())
         .trim()
         .to_string();
-
-    let machine_id = resolve_machine_id(FALLBACK_HOST_ID_PATH)?;
 
     let os_version = read_string("/etc/os-release")
         .map(|c| {
@@ -801,7 +818,7 @@ fn parse_kernel_version(release: &str) -> (u32, u32) {
 
 impl Platform for LitePlatform {
     fn info(&self) -> PlatformResult<PlatformInfo> {
-        build_platform_info()
+        build_platform_info(self.host_identity()?.id().to_string())
     }
 
     fn capabilities(&self) -> PlatformResult<PlatformCapabilities> {
