@@ -84,10 +84,10 @@
 | D2 | **Um subscriber global por binário de teste, instalado uma vez** (`std::sync::Once`): `registry()` + `reload::Layer` com `LevelFilter::OFF` + `fmt::layer()` sem ANSI e sem hora. A instalação faz o `set_global_default` ainda em OFF e só depois o reload para TRACE. Sai o `tracing::callsite::rebuild_interest_cache()` (API `doc(hidden)`) | Em OFF, o nível máximo do processo fica OFF e as macros nem registram callsite durante a janela. O reload recalcula todos os callsites já com o global no lugar, porque o reload chama o rebuild. Fecha a janela do item 5 (experimento do revisor A: 20 de 20 falhas antes, 0 de 20 depois). Rejeitada: manter o rebuild depois do `set_global_default` (a janela continua) | `watcher.rs:427-445`; `tracing-subscriber` `reload.rs:319` |
 | D3 | **A decisão por thread fica no evento, não no cache.** O fmt layer recebe um filtro por camada dinâmico (`filter::dynamic_filter_fn`): ele responde "às vezes" para todo callsite e, a cada evento, deixa passar só se a thread tem captura ativa ou se há um sink do processo armado (D4). Rejeitados: `filter_fn` (estático: grava "sempre" ou "nunca" no cache no primeiro evento, de qualquer thread, `filter_fn.rs:293-300`); formatar todo evento e descartar no writer, como hoje (`OptionalWriter`), que formata cada evento de cada thread | Uma thread sem captura custa uma leitura de thread-local e nada é formatado, o que importa com TRACE (D6) nos testes de rede do binário, que rodam h2 e tonic. O filtro sem dica de nível mantém o OFF da instalação (`Layered::pick_level_hint` devolve o maior entre "sem dica" e OFF) | `tracing-subscriber` `filter/filter_fn.rs:577-596`, `layer/layered.rs:478-526` |
 | D4 | **Sink do processo, armado por teste:** `capture_all_threads()` devolve um guard. Enquanto ele vive, todo evento de qualquer thread é gravado nele, além da captura da thread que logou. Só o teste de vazamento o usa. Rejeitados: sink sempre ligado (no binário principal, em TRACE, formataria tudo e cresceria sem limite); só a captura da thread (o ponto cego do item 6) | Fecha o ponto cego das threads (m09, m10), sem custo para os outros testes. Eventos de outros testes que rodam em paralelo entram no sink, o que não atrapalha uma asserção de ausência | Revisor B: `fix-sink-global.diff` pegou m09 e m10 em 10 de 10 |
-| D5 | **Todo teste que monta subscriber próprio chama `test_logs::install()` antes.** Só dois testes precisam de subscriber próprio, porque testam o próprio handle de reload: `apply_sets_the_log_level_through_the_handle` e `log_level_reloads_through_the_handle`. O primeiro passa a instalar o subscriber que monta (`set_default`) antes do `apply` | O OFF do D2 só fecha a janela se o global for o primeiro `Dispatch` do binário: o nível máximo começa em OFF no tracing-core, então nenhum cálculo está em andamento quando ele é registrado. Com o global vivo, um reload em qualquer thread pergunta a ele e não marca nada como "nunca" (sonda B) | `src/main.rs:2167`, `:2196` |
+| D5 | **Todo teste que monta subscriber próprio usa `test_logs::with_default(sub)`**, que chama `install()` antes do `set_default` (correção dos reviews: antes era convenção, `install()` à mão). Só dois testes precisam de subscriber próprio, porque testam o próprio handle de reload: `apply_sets_the_log_level_through_the_handle` e `log_level_reloads_through_the_handle`. O primeiro passa a instalar o subscriber que monta antes do `apply` | O OFF do D2 só fecha a janela se o global for o primeiro `Dispatch` do binário: o nível máximo começa em OFF no tracing-core, então nenhum cálculo está em andamento quando ele é registrado. Com o global vivo, um reload em qualquer thread pergunta a ele e não marca nada como "nunca" (sonda B) | `src/main.rs:2167`, `:2196` |
 | D6 | **A captura grava tudo, de TRACE para cima.** O `Logs::at(level)` filtra por nível como o `Captured::at` de hoje (linha que começa pelo nível, sem hora), então as contagens dos testes do `main.rs` não mudam. Rejeitados: DEBUG (m07 passou); nível por captura (API sem uso) | Um `trace!` com a config é vazamento igual a um `warn!`. O custo fica só na thread que captura (D3) | `src/main.rs:3071-3079` |
-| D7 | **API do helper** (nomes sugeridos): `install()`; `capture() -> (Logs, Capturing)` (thread atual, até o guard cair); `capture_all_threads() -> (Logs, AllThreads)` (D4); `Logs::text()`; `Logs::at(level)`; `Logs::lines_with(marker)`, para mensagens de falha curtas (SAC5) | O suficiente para os quatro usos de hoje: texto (watcher), linhas por nível (`main.rs` e `channel.rs`) e campo `cap` (o `logs.rs` passa a ler `cap="per_sec"` no texto) | — |
-| D8 | **Teste de vazamento reforçado** (`watcher.rs`): sink do processo armado do começo ao fim, e asserção de ausência do marcador nele e na captura da thread. Asserções de presença, cada uma com o evento esperado: WARN de restart com `endpoint.address`; INFO de config aplicada com `collectors`; WARN de rejeição por YAML; WARN de rejeição por validação (`logging.level` com o valor marcado); DEBUG "config unchanged" (duas verificações com o arquivo igual); ERROR "failed to send config update" (receiver descartado). Antes das asserções, o teste cede o runtime algumas vezes (`tokio::task::yield_now`) para uma tarefa solta rodar (m14). O marcador é um valor falso, único no binário (`s3cr3t-value`) | Cada caminho de log do `check_for_changes` passa a rodar e a ser conferido, e o teste falha se a captura não receber o evento, em vez de passar sem vê-lo | `watcher.rs:263-320` |
+| D7 | **API do helper** (nomes sugeridos): `install()`; `capture() -> (Logs, Capturing)` (thread atual, até o guard cair; capturas aninhadas formam uma pilha e cada guard tira só a sua, em qualquer ordem); `capture_all_threads() -> (Logs, AllThreads)` (D4); `with_default(sub)` (D5); `Logs::text()`; `Logs::at(level)` (o nível seguido do espaço, no começo da linha); `Logs::agent_at(level)` (só eventos com target de um crate do agent, `agent_*` ou `aegis_agent`, para as contagens); `Logs::lines_with(marker)`, para mensagens de falha curtas (SAC5) | O suficiente para os quatro usos de hoje: texto (watcher), linhas por nível (`main.rs` e `channel.rs`) e campo `cap` (o `logs.rs` passa a ler `cap="per_sec"` no texto) | — |
+| D8 | **Teste de vazamento reforçado** (`watcher.rs`): sink do processo armado do começo ao fim, e asserção de ausência do marcador nele e na captura da thread. Asserções de presença, cada uma com o evento esperado: WARN de restart com `endpoint.address`; INFO de config aplicada com `collectors`; WARN de rejeição por YAML; WARN de rejeição por validação (`logging.level` com o valor marcado); DEBUG "config unchanged" (duas verificações com o arquivo igual); ERROR "failed to send config update" (receiver descartado). O teste roda com o tempo do tokio pausado (`start_paused`) e, antes das asserções, espera uma hora virtual: uma tarefa solta do runtime do teste loga antes das asserções, mesmo depois de um timer (m14, w2). Dois canários conferem o próprio teste: um evento numa `std::thread` chega ao sink (B8b) e um evento depois de um timer de 300 ms chega antes das asserções (a espera existe). O marcador é um valor falso, único no binário (`s3cr3t-value`): o `loader.rs` já usa `s3cr3t-name` e `s3cr3t-dsn`, então um marcador mais curto (`s3cr3t`) acharia valores de outros testes no sink de todas as threads | Cada caminho de log do `check_for_changes` passa a rodar e a ser conferido, e o teste falha se a captura não receber o evento, em vez de passar sem vê-lo | `watcher.rs:263-320` |
 | D9 | **Teste unitário do `loggable`**: um `ConfigError::Yaml` montado com `serde::de::Error::custom` que cita o valor devolve só a posição (ou "invalid YAML"), sem o valor; um `Io` devolve só o kind. Validação e pull continuam com a mensagem inteira, que já tem teste de não citar valores (`loader.rs:289`) | O `loggable` é a única barreira entre um erro do parser e o log. **Risco residual:** um `warn!` que passe a usar `%e` no lugar do `loggable(&e)` (m03, m04) não é pego por teste, porque nenhum erro do schema atual cita o valor. Fica no checklist do review (Q4) | `watcher.rs:176-187` |
 | D10 | **O comentário novo fica no helper** e descreve o item 2 em poucas linhas: cache por processo, recálculo a cada `Dispatch` novo e a cada reload, e a pergunta à thread que calcula enquanto há um só `Dispatch`. O comentário errado sai junto com o helper do watcher | — | `watcher.rs:419-426` |
 | D11 | **Dependências:** `tracing-subscriber = { workspace = true }` em `[dev-dependencies]` do `agent-command` e do `agent-collectors`. O `Cargo.lock` só ganha as arestas, sem pacote novo. O binário de produção não muda (SAC4) | Os dois crates passam a compilar o helper nos testes | `Cargo.toml:47` |
@@ -114,7 +114,7 @@
 **DADO** a branch pronta
 **QUANDO** se procura `set_default`, `with_default`, `Dispatch::new`, `impl tracing::Subscriber` e `rebuild_interest_cache` em `src/` e `crates/`
 **ENTÃO**:
-- só aparecem os dois testes de reload do `main.rs`, e os dois chamam `test_logs::install()` antes (D5);
+- `set_default` só aparece no `test_logs::with_default` do helper, e os dois testes de reload do `main.rs` usam o `with_default` (D5);
 - `Captured`, `capture_logs`, `Levels`, `Cuts`, `ThreadCapture` e o `_second` não existem mais.
 
 ### AC2 — Callsite alcançado primeiro em outra thread (sonda A)
@@ -182,10 +182,12 @@
 
 ## Security Acceptance Criteria
 
-### SAC1 — Vazamento em qualquer thread derruba o teste
-**DADO** um mutante que loga a config numa `std::thread`, num `spawn_blocking`, num `tokio::spawn` solto ou num `trace!`
+### SAC1 — Vazamento derruba o teste, onde ele é garantido
+**DADO** um mutante que loga a config num `trace!`, numa `std::thread` ou num `spawn_blocking` que terminam antes das asserções, ou num `tokio::spawn` do runtime do teste, inclusive depois de um timer
 **QUANDO** o teste de vazamento roda
-**ENTÃO** falha em 20 de 20, com o marcador encontrado no sink do processo ou na captura da thread
+**ENTÃO** falha em 20 de 20, com o marcador encontrado no sink do processo ou na captura da thread.
+
+Fora da garantia (risco residual): uma thread que ninguém espera e que loga depois das asserções. O teste a pega quando ela loga antes (20 de 20 nesta máquina, mutante w4), mas isso depende do escalonador.
 
 ### SAC2 — Sem falso verde
 **DADO** um helper quebrado de propósito que não grava nada (mutação local, fora do PR)
@@ -253,12 +255,14 @@
 - `#[path]` relativo ao arquivo que declara o módulo: `"../../../tests/support/logs.rs"` nos `lib.rs` dos crates e `"../tests/support/logs.rs"` no `src/main.rs`, como o `network.rs`.
 - O teste do `logs.rs` é `#[cfg(target_os = "linux")]`. No macOS o helper fica sem uso nesse crate; o `#[allow(dead_code)]` evita warning.
 - Formato do texto capturado: sem ANSI e sem hora, para o `at(level)` achar o nível no começo da linha. Um campo `&str` sai entre aspas no fmt (`cap="per_sec"`).
-- O `yield_now` do D8 não espera condição nenhuma: só dá ao runtime de thread única a vez de rodar uma tarefa solta. Sem `sleep` fixo para esperar condição.
+- A espera do D8 é de tempo virtual (`start_paused`): o tokio avança o relógio até o próximo timer quando o runtime fica parado, então uma hora custa milissegundos. Sem `sleep` de tempo real para esperar condição. O watcher não usa timer no `check_for_changes`, então o tempo pausado não muda o que ele faz.
+- A captura é por thread. Entram: o corpo de um `block_on`, um `block_in_place` e uma task de runtime `current_thread`. Não entram: uma task de runtime `multi_thread`, um `spawn_blocking` e uma `std::thread` (doc-comment do `capture()`). Os cards VNcJ5G94 e mRtvaikN usam isso.
+- Contagens por nível com `agent_at`: a captura grava tudo em TRACE, inclusive hyper, h2 e tonic, e um bump de dependência que logue no mesmo nível não deve quebrar a contagem.
 - RED do D4 por mutação: com o helper atual, o teste de vazamento não pega m09 e m10 (evidência do revisor B). Com o helper novo, pega. Registrar os números no PR.
 - Commits com `Refs: HU300`.
 
 ### NÃO fazer (anti-patterns)
-- `set_default`, `with_default` ou `Dispatch::new` em teste novo, fora dos dois testes de reload (AC1).
+- `tracing::subscriber::set_default`, `with_default` ou `Dispatch::new` em teste novo; subscriber próprio só pelo `test_logs::with_default` (AC1, D5).
 - `filter_fn` estático ou qualquer filtro que decida pela thread no `register_callsite` (D3).
 - Chamar `tracing::callsite::rebuild_interest_cache()` (API `doc(hidden)`); o reload do D2 já recalcula.
 - Sink do processo sempre ligado (D4).
@@ -307,7 +311,7 @@ Tudo no container `rust:1` com `--cpus=2`, offline, com `CARGO_INCREMENTAL=0`. N
   - `trace!` no watcher: 0, esperado 1.
 - **GREEN**, cada teste sozinho, 10 vezes: 0 falhas nas sondas, nos dois testes de reload, nos 5 testes do helper em cada um dos 4 binários, no teste de vazamento, no do `loggable` e no do limite.
 - **Suíte** `cargo test --features linux --all --no-fail-fast`, no estado final (`6aacf8e`): 433 passaram, 0 falharam, 6 ignorados, sem warning. Os 5 testes do helper rodam nos 4 binários (20 execuções).
-- **AC1 (grep):** `set_default`, `with_default`, `Dispatch::new`, `impl tracing::Subscriber` e `rebuild_interest_cache` em `src/` e `crates/` só aparecem em `src/main.rs:2179` e `:2227`, os dois testes de reload, ambos com `install()` antes. `Captured`, `capture_logs`, `Levels`, `Cuts`, `ThreadCapture` e `_second` não existem mais.
+- **AC1 (grep):** na primeira rodada, `set_default` só aparecia nos dois testes de reload do `src/main.rs`, ambos com `install()` antes. Depois das correções dos reviews, só no `test_logs::with_default` do helper; os dois testes usam o `with_default`, e `Dispatch::new`, `impl tracing::Subscriber` e `rebuild_interest_cache` não aparecem. `Captured`, `capture_logs`, `Levels`, `Cuts`, `ThreadCapture` e `_second` não existem mais.
 - **AC5**, tracing-core 0.1.36 com o atraso do revisor A (patch local, fora do PR), 20 execuções por linha:
 
   | Instalação | sem atraso | atraso no global | atraso e registro em andamento |
@@ -320,11 +324,12 @@ Tudo no container `rust:1` com `--cpus=2`, offline, com `CARGO_INCREMENTAL=0`. N
 - **SAC4:** `cargo tree -e normal` do binário igual antes e depois em `linux` (928 linhas), `lite` (577) e `windows` (920, no target do host). O diff só toca os arquivos da lista: código de teste, o helper, `[dev-dependencies]`, duas arestas no `Cargo.lock` e esta story.
 
 ### Mutações (locais, nenhuma vai para o PR)
+Os números desta seção são da primeira rodada, sem prova de recompilação. Foram refeitos com prova em "Correções dos reviews", abaixo, e valem os de lá.
 - **AC8**, mutantes do revisor B no `watcher.rs`, 20 execuções do teste de vazamento sozinho com cada um:
   - com o teste de antes: pegos m01, m02, m08, m11 e m13 (20 de 20); escapam m03 a m07, m09, m10, m12 e m14 (0 de 20);
   - com o teste novo: **todos os 14 pegos, 20 de 20**. m01, m02, m05 a m11 e m14 caem na ausência no sink de todas as threads; m12 na contagem do WARN de restart; m13 na do INFO; m03 e m04 no formato `invalid YAML at line` do caminho do `load_effective`.
 - **SAC1:** os mutantes que logam a config numa `std::thread` (m09), num `spawn_blocking` (m10), num `tokio::spawn` solto (m14) e num `trace!` (m07) derrubam o teste em 20 de 20.
-- **Yield do D8:** m14 sem os `yield_now` passa 20 de 20 (falso verde); com eles, cai 20 de 20.
+- **Yield do D8 (substituído pela espera em tempo virtual nas correções):** m14 sem os `yield_now` passava 20 de 20 (falso verde); com eles, caía 20 de 20.
 - **SAC2:** helper que não grava nada: o teste de vazamento cai nas asserções de presença, 3 de 3.
 - **AC6:** sem o sink do processo, o teste de todas as threads cai (3 de 3); com o guard que não desarma, idem; com o reload em DEBUG em vez de TRACE, o teste de níveis cai (3 de 3).
 - **AC7**, uma por arquivo: o ERROR da recusa no `Reconnect` virando `debug!` derruba 5 testes do `channel.rs`, e o ERROR da recusa no transporte do `main.rs` virando `debug!` derruba 2 (1 execução cada); o WARN de limite do `logs.rs` virando `debug!` ou removido derruba o teste do limite (3 de 3 cada).
@@ -342,6 +347,52 @@ Tudo no container `rust:1` com `--cpus=2`, offline, com `CARGO_INCREMENTAL=0`. N
 - m03/m04 (Q4): item do checklist do review, "todo erro de config logado passa pelo `loggable`".
 - AC10 depende do CI: fmt, clippy nas 3 features e o build cruzado para Windows não rodaram aqui (desvio 1).
 - Staging: não se aplica (SAC4). Depois do merge, conferir que o próximo PR passa no job Tests sem nova tentativa.
+
+### Correções dos reviews (2026-12-14, antes do Gate 3)
+
+Dois reviews adversariais (A: corretude; B: testes e operação), nenhum bloqueante. Tudo no container `rust:1`, offline, `--cpus=2`, em série.
+
+**Commits** (RED antes do fix):
+- `bcd91e4` test: o teste de vazamento roda com `start_paused`, espera uma hora virtual antes das asserções e tem dois canários (item 1 e 2). RED por mutação: w2 e B8b passavam (0 de 10) antes deste commit.
+- `4719286` test (RED): guards soltos fora de ordem, nível numa linha de continuação e `agent_at`, ainda esboço. Falham 3 testes D12; o das capturas aninhadas passa e cobre o drop do guard (item 3, 5, 6).
+- `5da970c` fix: capturas da thread numa pilha; cada guard tira só a sua entrada (item 3, B7).
+- `31d968b` fix: `Logs::at` casa `"{level} "` (item 5, B9).
+- `1faddd5` fix: `Logs::agent_at` e as contagens do `main.rs` e do `channel.rs` com ele (item 6).
+- `6da97a9` fix: `test_logs::with_default` e doc-comment do `capture()` sobre o que é por thread (item 4 e 7). RED do `with_default` é API nova: o teste não compila sem ela; a mutação sem `install()` prova o teste.
+
+**Prova de recompilação.** Para cada mutação: `touch` no arquivo dentro do container, md5 do arquivo mutado dentro do container, log do build guardado com as linhas `Compiling`, md5 do binário de teste. Todas as linhas abaixo têm `Compiling agent-config` (ou o crate do arquivo mutado) no log e um binário com md5 diferente do anterior. Logs em `scratchpad/wave2/tmp-HU300/proof/`, fora do repo.
+
+**Mutações dos reviews e de controle** (teste de vazamento sozinho; helper com a suíte do `agent-config`):
+
+| Mutação | Antes das correções | Depois |
+|---|---|---|
+| m01 a m14 (revisor B, `watcher.rs`) | — | cada uma cai 20 de 20 |
+| w2: `tokio::spawn` que loga a config depois de 300 ms | 0 de 10 | 20 de 20 |
+| w4: `std::thread` solta que loga a config | 1 de 20 | 20 de 20 nesta máquina, sem garantia (SAC1) |
+| B8b: `capture_all_threads` nunca arma o sink | 0 de 10 | 20 de 20 (canário) |
+| sem a espera de uma hora virtual | — | 20 de 20 (canário do timer) |
+| B7/h4: o drop do guard não encerra a captura | 0 de 5 | 3 de 3 |
+| B7: o drop tira a última captura, não a sua | — | 3 de 3 |
+| B9: `at` sem o separador | — | 3 de 3 |
+| `agent_at` sem filtro, ou com qualquer target | — | 3 de 3 cada |
+| h2 sem o sink, h3 guard que não desarma, h4 nada gravado (SAC2), h5 reload em DEBUG | — | 3 de 3 cada |
+| D5: `with_default` sem `install()` | — | 3 de 3 com o teste sozinho; 0 de 3 na suíte (outro teste já instalou) |
+| AC7: ERROR da recusa no `channel.rs` como `debug!` | — | derruba 5 testes |
+| AC7: WARN de limite do `logs.rs` como `debug!` | — | 3 de 3 |
+| AC7: ERROR da recusa no `main.rs` como `debug!` | — | derruba 2 testes |
+
+Uma mutação do próprio teste sobrevive e fica registrada: trocar o canário da `std::thread` por um evento na thread do teste (0 de 20). O canário da thread só pega um sink que receba apenas a thread do teste, e o helper não tem esse modo.
+
+**Testes:** `cargo test --features linux --all --no-fail-fast`: 453 passaram, 0 falharam, 6 ignorados, sem warning (os 10 testes do helper rodam nos 4 binários). `cargo test -p agent-platform --no-default-features --features lite`: 27 passaram, 1 ignorado. Builds `lite` e `windows` (target do host) do binário sem warning. SAC4: `cargo tree -e normal` igual à base nas 3 features (928, 577 e 920 linhas).
+
+**Laços curtos** com `--cpus=2`, binários do estado final: `agent-config` 0 falhas em 100; `agent-command` 0 em 50; `agent-collectors` 0 em 30; binário `aegis-agent` (`--features linux`) 0 em 30.
+
+**Desvios e registros desta rodada:**
+1. **Marcador `s3cr3t-value`:** o `loader.rs` já usa `s3cr3t-name` e `s3cr3t-dsn` em testes que rodam em paralelo; com o sink de todas as threads, um marcador mais curto acharia o valor de outro teste. O estreitamento é necessário (D8).
+2. **O AC9 não distingue o fix:** os laços passam também na base nesta máquina. A prova do fix é a sonda de ordem forçada do AC2 e do AC3 (10 de 10 falhas antes, 0 depois) e o experimento do AC5. Os laços só provam que o helper não trouxe intermitência.
+3. **Fora de escopo, para um card de Bugs:** testes de tempo real do `src/main.rs` e do `channel.rs` que falham sob carga, sem relação com captura de log: `probes_back_off_and_unauthenticated_counts_as_a_refusal_only_during_one`, `the_shutdown_drain_fits_its_budget` (7,555 s contra 7,5 s), `a_mute_server_*` e `a_refusal_*`.
+4. **Thread solta (w4):** risco residual, escrito no SAC1. Fechar exigiria esperar threads que o teste não conhece.
+5. Os arquivos tocados continuam os da lista.
 
 ---
 
