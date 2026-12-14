@@ -18,6 +18,7 @@
 //! for every callsite and decides at each event: only a thread with a
 //! capture, or any thread while a capture of all threads is armed, gets the
 //! event formatted.
+use std::cell::RefCell;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -71,8 +72,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 thread_local! {
-    /// The capture of this thread, if any.
-    static THREAD: std::cell::RefCell<Option<Logs>> = const { std::cell::RefCell::new(None) };
+    /// The captures of this thread, the last one on: each guard takes out
+    /// its own, in whatever order they are dropped.
+    static THREAD: RefCell<Vec<(u64, Logs)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Captures of all threads, armed by [`capture_all_threads`]. `ARMED` counts
@@ -85,8 +87,13 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 fn wanted() -> bool {
     ARMED.load(Ordering::Acquire) > 0
         || THREAD
-            .try_with(|capture| capture.borrow().is_some())
+            .try_with(|captures| !captures.borrow().is_empty())
             .unwrap_or(false)
+}
+
+/// The capture of this thread that is on, if any.
+fn on(captures: &[(u64, Logs)]) -> Option<Logs> {
+    captures.last().map(|(_, logs)| logs.clone())
 }
 
 /// Writes each formatted event to the capture of its thread and to the
@@ -102,7 +109,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captures {
 
 impl Write for Captures {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if let Ok(Some(logs)) = THREAD.try_with(|capture| capture.borrow().clone()) {
+        if let Ok(Some(logs)) = THREAD.try_with(|captures| on(&captures.borrow())) {
             logs.append(bytes);
         }
         if ARMED.load(Ordering::Acquire) > 0 {
@@ -143,15 +150,17 @@ pub fn install() {
     });
 }
 
-/// Ends the capture of its thread when dropped, and restores the one before.
-/// It stays on the thread that created it.
+/// Ends its capture when dropped. If it was the one on, the capture made
+/// before it on this thread, still not dropped, gets the events again. It
+/// stays on the thread that created it.
 #[allow(dead_code)]
-pub struct Capturing(Option<Logs>, std::marker::PhantomData<*const ()>);
+pub struct Capturing(u64, std::marker::PhantomData<*const ()>);
 
 impl Drop for Capturing {
     fn drop(&mut self) {
-        let prior = self.0.take();
-        let _ = THREAD.try_with(|capture| *capture.borrow_mut() = prior);
+        let _ = THREAD.try_with(|captures| {
+            captures.borrow_mut().retain(|(id, _)| *id != self.0);
+        });
     }
 }
 
@@ -161,8 +170,9 @@ impl Drop for Capturing {
 pub fn capture() -> (Logs, Capturing) {
     install();
     let logs = Logs::default();
-    let prior = THREAD.with(|capture| capture.replace(Some(logs.clone())));
-    (logs, Capturing(prior, std::marker::PhantomData))
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    THREAD.with(|captures| captures.borrow_mut().push((id, logs.clone())));
+    (logs, Capturing(id, std::marker::PhantomData))
 }
 
 /// Ends a capture of all threads when dropped: nothing else gets into it.
