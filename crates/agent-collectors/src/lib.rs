@@ -23,6 +23,8 @@ pub mod otel;
 pub mod process;
 pub mod security;
 pub mod self_metrics;
+#[cfg(test)]
+mod test_platform;
 
 // Feature-gated collectors (HU260-263)
 #[cfg(feature = "docker")]

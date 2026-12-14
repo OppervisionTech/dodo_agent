@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::{FALLBACK_HOST_ID_PATH, LEGACY_HOST_ID_PATH};
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 // Fixtures write fake executables and run them. With tests in parallel, a
@@ -19,15 +20,32 @@ impl Fixture {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("dodo-proc-fixture-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("bin")).unwrap();
-        let platform = LinuxPlatform {
-            root: root.clone(),
-            command_dir: Some(root.join("bin")),
-        };
         Self {
+            platform: Self::platform(&root),
             root,
-            platform,
             _serial: serial,
         }
+    }
+
+    /// The platform over `root`, with `DODO_HOST_ID` unset whatever the
+    /// environment of the test holds.
+    fn platform(root: &std::path::Path) -> LinuxPlatform {
+        Self::pinned(root, None)
+    }
+
+    fn pinned(root: &std::path::Path, host_id_env: Option<&str>) -> LinuxPlatform {
+        let host_id_env = host_id_env.map(String::from);
+        LinuxPlatform {
+            root: root.to_path_buf(),
+            command_dir: Some(root.join("bin")),
+            identity: IdentityCell::new(IdentitySources::under(root, host_id_env)),
+        }
+    }
+
+    /// A new start of the agent on the same host (HU301 D9): a new instance
+    /// over the same root resolves the identity again.
+    fn restart(&mut self) {
+        self.platform = Self::platform(&self.root);
     }
 
     fn write(&self, path: &str, content: &str) {
@@ -123,15 +141,17 @@ fn host_identity_counters_and_units_are_read_from_an_isolated_snapshot() {
 
 #[test]
 fn host_fallbacks_persist_identity_and_reject_incomplete_proc_data() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     assert!(matches!(f.platform.info(), Err(PlatformError::Io(_))));
     f.host();
     fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
     f.write("/var/lib/dbus/machine-id", " dbus-id \n");
     assert_eq!(f.platform.info().unwrap().machine_id, "dbus-id");
     f.write("/var/lib/dbus/machine-id", "\n");
+    f.restart();
     let generated = f.platform.info().unwrap().machine_id;
     assert!(uuid::Uuid::parse_str(&generated).is_ok());
+    f.restart();
     assert_eq!(f.platform.info().unwrap().machine_id, generated);
     fs::remove_file(f.platform.path("/etc/os-release")).unwrap();
     fs::remove_file(f.root.join("bin/uname")).unwrap();
@@ -557,7 +577,7 @@ fn cloud_provider_fallbacks_validate_headers_and_accept_standard_json_whitespace
 
 #[test]
 fn fallback_identity_uses_persistent_state_migrates_legacy_and_fails_on_unwritable_state() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.host();
     fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
     f.write(LEGACY_HOST_ID_PATH, "legacy-host-id\n");
@@ -570,8 +590,10 @@ fn fallback_identity_uses_persistent_state_migrates_legacy_and_fails_on_unwritab
         0o600
     );
     fs::remove_file(f.platform.path(LEGACY_HOST_ID_PATH)).unwrap();
+    f.restart();
     assert_eq!(f.platform.info().unwrap().machine_id, "legacy-host-id");
     fs::write(&state, "").unwrap();
+    f.restart();
     assert!(
         f.platform.info().is_err(),
         "empty identity must not silently rotate"
@@ -579,6 +601,7 @@ fn fallback_identity_uses_persistent_state_migrates_legacy_and_fails_on_unwritab
     fs::remove_file(&state).unwrap();
     fs::remove_dir(f.platform.path("/var/lib/aegis")).unwrap();
     f.write("/var/lib/aegis", "not a writable state directory");
+    f.restart();
     assert!(matches!(f.platform.info(), Err(PlatformError::Io(_))));
 }
 
@@ -609,4 +632,270 @@ fn unreadable_or_corrupt_legacy_state_never_silently_rotates_the_host() {
     .unwrap();
     assert!(f.platform.info().is_err());
     assert!(!f.platform.path(FALLBACK_HOST_ID_PATH).exists());
+}
+
+/// HU301: a host without machine-id whose identity came from the persisted
+/// `host-id` at boot.
+fn booted_from_the_persisted_identity(f: &Fixture) -> PathBuf {
+    f.host();
+    fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
+    f.write(FALLBACK_HOST_ID_PATH, "boot-host-id\n");
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    f.platform.path(FALLBACK_HOST_ID_PATH)
+}
+
+/// HU301 AC1, SAC1: a `host-id` deleted while the agent runs is never
+/// generated again by the calls that run every few seconds.
+#[test]
+fn a_host_id_deleted_while_running_keeps_the_boot_identity_and_writes_nothing() {
+    let f = Fixture::new();
+    let state = booted_from_the_persisted_identity(&f);
+    fs::remove_file(&state).unwrap();
+    for _ in 0..100 {
+        assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+        assert_eq!(f.platform.cpu_counts().unwrap(), FIXTURE_CPUS);
+    }
+    assert!(!state.exists(), "no identity may be written after boot");
+}
+
+/// HU301 AC2 (Q1), SAC1: the check publishes the boot identity again,
+/// owner-only, and the next start reads it.
+#[test]
+fn the_check_restores_a_deleted_host_id_with_the_boot_identity() {
+    let mut f = Fixture::new();
+    let state = booted_from_the_persisted_identity(&f);
+    fs::remove_file(&state).unwrap();
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Restored
+    );
+    assert_eq!(fs::read_to_string(&state).unwrap(), "boot-host-id");
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(state_directory(&state), ["host-id"]);
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Unchanged
+    );
+    f.restart();
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+}
+
+/// The identity `info()` reports, or `None` if it fails.
+fn machine_id(f: &Fixture) -> Option<String> {
+    f.platform.info().ok().map(|info| info.machine_id)
+}
+
+/// What the state directory holds: a generated identity or a temporary
+/// left behind would show here.
+fn state_directory(state: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(state.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// HU301 AC3, SAC2: another valid id in the file is not adopted while the
+/// process runs.
+#[test]
+fn a_host_id_replaced_while_running_is_not_adopted() {
+    let mut f = Fixture::new();
+    let state = booted_from_the_persisted_identity(&f);
+    fs::write(&state, "other-host-id\n").unwrap();
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Different
+    );
+    assert_eq!(fs::read_to_string(&state).unwrap(), "other-host-id\n");
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    // The boot rule is unchanged: a new start reads the file.
+    f.restart();
+    assert_eq!(f.platform.info().unwrap().machine_id, "other-host-id");
+}
+
+/// HU301 AC4, SAC2: whatever replaces the file while the process runs, the
+/// boot identity stays, nothing is written and a symlink target is left
+/// alone.
+#[test]
+fn a_host_id_broken_while_running_keeps_the_boot_identity() {
+    for case in [
+        "empty",
+        "invalid",
+        "unreadable",
+        "directory",
+        "fifo",
+        "symlink",
+    ] {
+        let f = Fixture::new();
+        let state = booted_from_the_persisted_identity(&f);
+        let target = f.platform.path("/srv/elsewhere");
+        match case {
+            "empty" => fs::write(&state, "").unwrap(),
+            "invalid" => fs::write(&state, "not an id\n").unwrap(),
+            "unreadable" => {
+                fs::set_permissions(&state, fs::Permissions::from_mode(0o000)).unwrap();
+                if fs::read(&state).is_ok() {
+                    // Root reads it anyway (the build container): the case
+                    // only means something for the service user, as in CI.
+                    eprintln!("skipped the unreadable host-id: running as root");
+                    continue;
+                }
+            }
+            "directory" => {
+                fs::remove_file(&state).unwrap();
+                fs::create_dir(&state).unwrap();
+            }
+            "fifo" => {
+                fs::remove_file(&state).unwrap();
+                let made = Command::new("mkfifo").arg(&state).status().unwrap();
+                assert!(made.success());
+            }
+            _ => {
+                f.write("/srv/elsewhere", "valid-looking-id");
+                fs::remove_file(&state).unwrap();
+                symlink(&target, &state).unwrap();
+            }
+        }
+        assert_eq!(machine_id(&f).as_deref(), Some("boot-host-id"), "{case}");
+        let before = what_is_at(&state);
+        let expected = match case {
+            "unreadable" => HostIdentityCheck::Unreadable,
+            _ => HostIdentityCheck::Invalid,
+        };
+        assert_eq!(
+            f.platform.verify_host_identity().ok(),
+            Some(expected),
+            "{case}"
+        );
+        assert_eq!(what_is_at(&state), before, "{case}");
+        assert_eq!(state_directory(&state), ["host-id"], "{case}");
+        assert_eq!(machine_id(&f).as_deref(), Some("boot-host-id"), "{case}");
+        if case == "symlink" {
+            assert_eq!(fs::read_to_string(&target).unwrap(), "valid-looking-id");
+            assert!(fs::symlink_metadata(&state)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+    }
+}
+
+/// Type, size, mode, modification time and, when readable, the bytes of
+/// what sits at `path`, without following a symlink.
+fn what_is_at(path: &std::path::Path) -> String {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    format!(
+        "{:?} {} {:o} {:?} {:?}",
+        metadata.file_type(),
+        metadata.len(),
+        metadata.permissions().mode(),
+        metadata.modified().ok(),
+        if metadata.is_file() {
+            fs::read(path).ok()
+        } else {
+            None
+        }
+    )
+}
+
+/// HU301 AC5, SAC1: an identity from `/etc/machine-id` is only compared. A
+/// different or missing machine-id is reported, nothing is written, and
+/// before any identity was resolved the check does nothing.
+#[test]
+fn a_machine_id_changed_while_running_is_reported_and_nothing_is_written() {
+    let f = Fixture::new();
+    f.host();
+    let state = f.platform.path(FALLBACK_HOST_ID_PATH);
+    let machine_id = f.platform.path("/etc/machine-id");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::NotVerified
+    );
+    assert_eq!(
+        f.platform.info().unwrap().machine_id,
+        "fixture-stable-machine"
+    );
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Unchanged
+    );
+    f.write("/etc/machine-id", "another-machine\n");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Different
+    );
+    assert_eq!(
+        fs::read_to_string(&machine_id).unwrap(),
+        "another-machine\n"
+    );
+    fs::remove_file(&machine_id).unwrap();
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Missing
+    );
+    assert_eq!(
+        f.platform.info().unwrap().machine_id,
+        "fixture-stable-machine"
+    );
+    assert!(!machine_id.exists());
+    assert!(!state.exists());
+    assert!(!f.platform.path("/var/lib/aegis").exists());
+}
+
+/// HU301 AC5: an identity pinned by `DODO_HOST_ID`, read when the platform
+/// is created, wins over the machine-id, writes nothing and is not
+/// verified.
+#[test]
+fn a_pinned_identity_is_kept_and_never_verified() {
+    let mut f = Fixture::new();
+    f.host();
+    f.platform = Fixture::pinned(&f.root, Some("pinned-host"));
+    assert_eq!(f.platform.info().unwrap().machine_id, "pinned-host");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::NotVerified
+    );
+    fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
+    assert_eq!(f.platform.info().unwrap().machine_id, "pinned-host");
+    assert!(!f.platform.path("/var/lib/aegis").exists());
+}
+
+/// The CPU counts of `Fixture::host`: 3 processors on 2 cores.
+const FIXTURE_CPUS: CpuCounts = CpuCounts {
+    logical: 3,
+    physical: 2,
+};
+
+/// HU301 AC7, D8: the CPU counts need only `/proc/cpuinfo`, equal those of
+/// `info()`, and never resolve the host identity.
+#[test]
+fn cpu_counts_need_only_cpuinfo_and_match_info() {
+    let f = Fixture::new();
+    f.host();
+    fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
+    assert_eq!(f.platform.cpu_counts().unwrap(), FIXTURE_CPUS);
+    assert!(!f.platform.path(FALLBACK_HOST_ID_PATH).exists());
+    let info = f.platform.info().unwrap();
+    assert_eq!(
+        (info.cpu_count_logical, info.cpu_count_physical),
+        (FIXTURE_CPUS.logical, FIXTURE_CPUS.physical)
+    );
+    for file in [
+        "/proc/sys/kernel/hostname",
+        "/proc/sys/kernel/osrelease",
+        "/etc/os-release",
+        "/proc/meminfo",
+        "/proc/stat",
+    ] {
+        fs::remove_file(f.platform.path(file)).unwrap();
+    }
+    fs::remove_file(f.root.join("bin/uname")).unwrap();
+    assert_eq!(f.platform.cpu_counts().unwrap(), FIXTURE_CPUS);
+    fs::remove_file(f.platform.path("/proc/cpuinfo")).unwrap();
+    assert!(matches!(f.platform.cpu_counts(), Err(PlatformError::Io(_))));
 }

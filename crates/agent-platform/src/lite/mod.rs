@@ -21,9 +21,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::common::{
-    is_pseudo_filesystem, resolve_machine_id, tcp_state_name, FALLBACK_HOST_ID_PATH,
-};
+use crate::common::{is_pseudo_filesystem, tcp_state_name, IdentityCell, IdentitySources};
 use crate::*;
 
 // statvfs counter widths vary with the libc target; widen without truncation.
@@ -35,11 +33,16 @@ fn filesystem_count(value: impl Into<u64>) -> u64 {
 // Public struct
 // ---------------------------------------------------------------------------
 
-pub struct LitePlatform;
+pub struct LitePlatform {
+    /// The host identity, resolved once (HU301 D1).
+    identity: IdentityCell,
+}
 
 impl LitePlatform {
     pub fn new() -> Self {
-        Self
+        Self {
+            identity: IdentityCell::new(IdentitySources::of_this_host()),
+        }
     }
 }
 
@@ -692,7 +695,7 @@ fn hash_file(path: &str) -> PlatformResult<String> {
 // Platform info helpers
 // ---------------------------------------------------------------------------
 
-fn build_platform_info() -> PlatformResult<PlatformInfo> {
+fn build_platform_info(machine_id: String) -> PlatformResult<PlatformInfo> {
     let hostname = read_string("/proc/sys/kernel/hostname")
         .unwrap_or_else(|_| "unknown".into())
         .trim()
@@ -719,8 +722,6 @@ fn build_platform_info() -> PlatformResult<PlatformInfo> {
         .trim()
         .to_string();
 
-    let machine_id = resolve_machine_id(FALLBACK_HOST_ID_PATH)?;
-
     let os_version = read_string("/etc/os-release")
         .map(|c| {
             c.lines()
@@ -734,28 +735,7 @@ fn build_platform_info() -> PlatformResult<PlatformInfo> {
         })
         .unwrap_or_else(|_| "Linux".to_string());
 
-    // Count CPUs from /proc/cpuinfo.
-    let cpuinfo = read_string("/proc/cpuinfo").unwrap_or_default();
-    let logical_cpus = cpuinfo
-        .lines()
-        .filter(|l| l.starts_with("processor"))
-        .count() as u32;
-    // Physical cores: count unique (physical id, core id) pairs.
-    let mut physical_set = std::collections::HashSet::new();
-    let mut current_phys_id = String::new();
-    for line in cpuinfo.lines() {
-        if line.starts_with("physical id") {
-            current_phys_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
-        } else if line.starts_with("core id") {
-            let core_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
-            physical_set.insert(format!("{}:{}", current_phys_id, core_id));
-        }
-    }
-    let physical_cpus = if physical_set.is_empty() {
-        logical_cpus
-    } else {
-        physical_set.len() as u32
-    };
+    let cpus = read_cpu_counts();
 
     let meminfo = read_string("/proc/meminfo").unwrap_or_default();
     let total_memory = meminfo
@@ -781,11 +761,43 @@ fn build_platform_info() -> PlatformResult<PlatformInfo> {
         kernel_version,
         architecture,
         machine_id,
-        cpu_count_logical: logical_cpus.max(1),
-        cpu_count_physical: physical_cpus.max(1),
+        cpu_count_logical: cpus.logical,
+        cpu_count_physical: cpus.physical,
         total_memory_bytes: total_memory,
         boot_time_unix: boot_time,
     })
+}
+
+/// The CPU counts of /proc/cpuinfo, at least 1 each (HU301 D8).
+fn read_cpu_counts() -> CpuCounts {
+    count_cpus(&read_string("/proc/cpuinfo").unwrap_or_default())
+}
+
+fn count_cpus(cpuinfo: &str) -> CpuCounts {
+    let logical_cpus = cpuinfo
+        .lines()
+        .filter(|l| l.starts_with("processor"))
+        .count() as u32;
+    // Physical cores: count unique (physical id, core id) pairs.
+    let mut physical_set = std::collections::HashSet::new();
+    let mut current_phys_id = String::new();
+    for line in cpuinfo.lines() {
+        if line.starts_with("physical id") {
+            current_phys_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
+        } else if line.starts_with("core id") {
+            let core_id = line.split(':').nth(1).unwrap_or("").trim().to_string();
+            physical_set.insert(format!("{}:{}", current_phys_id, core_id));
+        }
+    }
+    let physical_cpus = if physical_set.is_empty() {
+        logical_cpus
+    } else {
+        physical_set.len() as u32
+    };
+    CpuCounts {
+        logical: logical_cpus.max(1),
+        physical: physical_cpus.max(1),
+    }
 }
 
 fn parse_kernel_version(release: &str) -> (u32, u32) {
@@ -801,7 +813,7 @@ fn parse_kernel_version(release: &str) -> (u32, u32) {
 
 impl Platform for LitePlatform {
     fn info(&self) -> PlatformResult<PlatformInfo> {
-        build_platform_info()
+        build_platform_info(self.identity.get()?.id().to_string())
     }
 
     fn capabilities(&self) -> PlatformResult<PlatformCapabilities> {
@@ -896,6 +908,14 @@ impl Platform for LitePlatform {
     fn read_file_string(&self, path: &str) -> PlatformResult<String> {
         read_string(path)
     }
+
+    fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
+        Ok(read_cpu_counts())
+    }
+
+    fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
+        self.identity.verify()
+    }
 }
 
 #[cfg(test)]
@@ -987,6 +1007,81 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(io[0].write_ops, 2000);
         assert_eq!(io[0].read_bytes, 20000 * 512);
         assert_eq!(io[0].write_bytes, 40000 * 512);
+    }
+
+    /// The Lite platform over a temporary root, without machine-id.
+    fn lite_under(root: &std::path::Path) -> LitePlatform {
+        LitePlatform {
+            identity: IdentityCell::new(IdentitySources::under(root, None)),
+        }
+    }
+
+    fn temporary_root(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("dodo-lite-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn the_identity_of_the_boot_outlives_a_deleted_host_id() {
+        // HU301 AC1, AC2 in the Lite: info() keeps the identity of the boot
+        // and writes nothing; the check publishes it again.
+        let root = temporary_root("identity");
+        let state = root.join("var/lib/aegis/host-id");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, "boot-host-id\n").unwrap();
+        let platform = lite_under(&root);
+        assert_eq!(
+            platform.verify_host_identity().unwrap(),
+            HostIdentityCheck::NotVerified
+        );
+        assert_eq!(platform.info().unwrap().machine_id, "boot-host-id");
+        std::fs::remove_file(&state).unwrap();
+        for _ in 0..10 {
+            assert_eq!(platform.info().unwrap().machine_id, "boot-host-id");
+        }
+        assert!(!state.exists(), "no identity is written after the boot");
+        assert_eq!(
+            platform.verify_host_identity().unwrap(),
+            HostIdentityCheck::Restored
+        );
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "boot-host-id");
+        assert_eq!(
+            platform.verify_host_identity().unwrap(),
+            HostIdentityCheck::Unchanged
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cpu_counts_never_go_through_info() {
+        // HU301 D8 in the Lite: an identity that fails the boot (a directory
+        // at the host-id) fails info(), not the CPU counts.
+        let root = temporary_root("cpus");
+        std::fs::create_dir_all(root.join("var/lib/aegis/host-id")).unwrap();
+        let platform = lite_under(&root);
+        assert!(platform.info().is_err());
+        let cpus = platform.cpu_counts().unwrap();
+        assert!(cpus.logical >= 1 && cpus.physical >= 1, "{cpus:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cpu_counts_come_from_cpuinfo_alone() {
+        // HU301 D8: the same counts as info(), at least 1 each.
+        let cpuinfo = "processor : 0\nphysical id : 0\ncore id : 0\n\nprocessor : 1\nphysical id : 0\ncore id : 0\n\nprocessor : 2\nphysical id : 1\ncore id : 0\n";
+        assert_eq!(
+            count_cpus(cpuinfo),
+            CpuCounts {
+                logical: 3,
+                physical: 2
+            }
+        );
+        assert_eq!(
+            count_cpus(""),
+            CpuCounts {
+                logical: 1,
+                physical: 1
+            }
+        );
     }
 
     #[test]
