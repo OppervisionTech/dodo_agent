@@ -222,7 +222,8 @@ mod tests {
         // Unauthenticated during a refusal still counts as one.
         let wait = reconnect.after("agent", false, &unauthenticated());
         assert!(around(wait, 900), "{wait:?}");
-        assert_eq!(logs.at("ERROR").len(), 1, "{:?}", logs.at("ERROR"));
+        let errors = logs.agent_at("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:?}");
         // An established stream ends the refusal and resets both curves,
         // however it ends later.
         assert_eq!(
@@ -246,7 +247,7 @@ mod tests {
         credentials.mark_refused();
         let wait = reconnect.after("agent", false, &unauthenticated());
         assert!(around(wait, 30), "a new refusal waited {wait:?}");
-        let errors = logs.at("ERROR");
+        let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
     }
 
@@ -271,8 +272,10 @@ mod tests {
             assert!(around(wait, base), "{wait:?} is not {base}s +-20%");
         }
         drop(capturing);
-        assert_eq!(logs.at("ERROR").len(), 1, "{:?}", logs.at("ERROR"));
-        assert_eq!(logs.at("WARN").len(), 5, "{:?}", logs.at("WARN"));
+        let errors = logs.agent_at("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let warns = logs.agent_at("WARN");
+        assert_eq!(warns.len(), 5, "{warns:?}");
         // The transport accepted: an expired JWT, the normal backoff.
         credentials.set_transport_refused(false);
         let mut reconnect = Reconnect::new("agent", credentials.clone());
@@ -301,7 +304,7 @@ mod tests {
             .join()
             .expect("other thread");
         refused_once();
-        let errors = logs.at("ERROR");
+        let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 1, "the ERROR of this thread: {errors:?}");
     }
 
@@ -339,7 +342,7 @@ mod tests {
         task.await.unwrap();
         let connections = calls.load(Ordering::SeqCst);
         assert_eq!(
-            logs.at("ERROR").len(),
+            logs.agent_at("ERROR").len(),
             1,
             "one ERROR for the whole refusal ({connections} connections)"
         );
@@ -415,7 +418,7 @@ mod tests {
             starts[4] - starts[3]
         );
         assert_eq!(
-            logs.at("ERROR").len(),
+            logs.agent_at("ERROR").len(),
             3,
             "one ERROR per refusal, and each acceptance ended one"
         );

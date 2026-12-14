@@ -2847,10 +2847,10 @@ mod tests {
                 "{gaps:?}"
             );
         }
-        let errors = logs.at("ERROR");
+        let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 1, "one ERROR for the clock: {errors:?}");
         assert!(errors[0].contains("NTP"), "{errors:?}");
-        assert_eq!(logs.at("WARN").len(), 2, "a WARN per attempt after it");
+        assert_eq!(logs.agent_at("WARN").len(), 2, "a WARN per attempt after it");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2914,10 +2914,11 @@ mod tests {
         }
         assert_eq!(gaps[8], std::time::Duration::from_secs(45 * 60));
         assert!(around(gaps[9], 30), "a new refusal waited {:?}", gaps[9]);
-        let errors = logs.at("ERROR");
+        let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
         assert!(errors[0].contains("agent is not active"), "{errors:?}");
-        assert_eq!(logs.at("WARN").len(), 7, "{:?}", logs.at("WARN"));
+        let warns = logs.agent_at("WARN");
+        assert_eq!(warns.len(), 7, "{warns:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2940,8 +2941,9 @@ mod tests {
                 gaps[i]
             );
         }
-        assert!(logs.at("ERROR").is_empty(), "{:?}", logs.at("ERROR"));
-        assert_eq!(logs.at("WARN").len(), 5);
+        let errors = logs.agent_at("ERROR");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(logs.agent_at("WARN").len(), 5);
     }
 
     /// Runs refresh_loop over `outcomes` on a paused runtime of this thread.
@@ -2975,7 +2977,7 @@ mod tests {
             .join()
             .expect("other thread");
         refresh_on_this_thread(refused_twice());
-        let errors = logs.at("ERROR");
+        let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 2, "the ERRORs of this thread: {errors:?}");
     }
 
@@ -2997,7 +2999,8 @@ mod tests {
         }
         let (logs, _guard) = test_logs::capture();
         refresh_on_this_thread(failed());
-        assert_eq!(logs.at("WARN").len(), 5, "{:?}", logs.at("WARN"));
+        let warns = logs.agent_at("WARN");
+        assert_eq!(warns.len(), 5, "{warns:?}");
         std::thread::spawn(|| {
             use tracing_subscriber::prelude::*;
             let (filter, handle) =
@@ -3008,7 +3011,8 @@ mod tests {
         .join()
         .expect("other thread");
         refresh_on_this_thread(failed());
-        assert_eq!(logs.at("WARN").len(), 10, "{:?}", logs.at("WARN"));
+        let warns = logs.agent_at("WARN");
+        assert_eq!(warns.len(), 10, "{warns:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3342,11 +3346,11 @@ mod tests {
             !refusal.admits(soon + std::time::Duration::from_secs(1)),
             "a failed probe released by a refresh must wait like any other"
         );
-        let errors = logs.at("ERROR");
+        let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 2, "one ERROR per refusal: {errors:?}");
         assert!(errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED));
-        assert_eq!(logs.at("WARN").len(), 12, "one WARN per refused probe");
-        let infos = logs.at("INFO");
+        assert_eq!(logs.agent_at("WARN").len(), 12, "one WARN per refused probe");
+        let infos = logs.agent_at("INFO");
         assert_eq!(infos.len(), 1, "{infos:?}");
         assert!(infos[0].contains("dropped=19"), "{infos:?}");
     }
@@ -3657,13 +3661,14 @@ mod tests {
             1,
             "the other batches wait for the probe"
         );
-        let errors = logs.at("ERROR");
+        let errors = logs.agent_at("ERROR");
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
             errors[0].contains("PermissionDenied") && errors[0].contains(REPLACED),
             "{errors:?}"
         );
-        assert!(logs.at("WARN").is_empty(), "{:?}", logs.at("WARN"));
+        let warns = logs.agent_at("WARN");
+        assert!(warns.is_empty(), "{warns:?}");
 
         accepting.store(true, Ordering::SeqCst);
         let mut resumed = false;
@@ -3683,8 +3688,9 @@ mod tests {
             .collect();
         assert_eq!(back.len(), 1, "{back:?}");
         assert!(back[0].contains("dropped="), "{back:?}");
-        assert_eq!(logs.at("ERROR").len(), 1);
-        assert!(logs.at("WARN").is_empty(), "{:?}", logs.at("WARN"));
+        assert_eq!(logs.agent_at("ERROR").len(), 1);
+        let warns = logs.agent_at("WARN");
+        assert!(warns.is_empty(), "{warns:?}");
         drop(tx);
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), task)

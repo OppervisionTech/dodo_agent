@@ -748,7 +748,7 @@ mod tests {
         watcher.check_for_changes(&tx).await;
         // Canaries: the sink of all threads is armed, and a task that logs
         // after a timer gets its turn before the checks.
-        std::thread::spawn(|| tracing::warn!(at = "std::thread", "hu300 watcher canary"))
+        std::thread::spawn(|| tracing::warn!(at = "thread", "hu300 watcher canary"))
             .join()
             .expect("canary thread");
         drop(tokio::spawn(async {

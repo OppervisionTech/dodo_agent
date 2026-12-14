@@ -52,6 +52,9 @@ impl Logs {
     /// tonic) that logs at the same level never changes a count.
     pub fn agent_at(&self, level: &str) -> Vec<String> {
         self.at(level)
+            .into_iter()
+            .filter(|line| line.split_whitespace().any(is_agent_target))
+            .collect()
     }
 
     /// The lines that contain `marker`: a short failure message, never the
@@ -67,6 +70,17 @@ impl Logs {
     fn append(&self, bytes: &[u8]) {
         lock(&self.0).extend_from_slice(bytes);
     }
+}
+
+/// Whether a word of a line is the target of an event of the agent: one of
+/// its crates or modules, followed by a colon. A field (`agent_id=...`) has
+/// an equals sign and never is one.
+fn is_agent_target(word: &str) -> bool {
+    let Some(target) = word.strip_suffix(':') else {
+        return false;
+    };
+    let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == ':';
+    (target.starts_with("agent_") || target.starts_with("aegis_agent")) && target.chars().all(named)
 }
 
 /// A lock that a test which panicked while holding it does not poison.
