@@ -285,6 +285,66 @@
 
 ---
 
+## Resultado da implementação (2026-12-14, até o Gate 3)
+
+Tudo no container `rust:1` com `--cpus=2`, offline, com `CARGO_INCREMENTAL=0`. Nada foi enviado ao GitHub.
+
+### Commits (branch `test/HU300-log-capture-helper`)
+- `b5b413d` docs: Gate 2 aprovado com as recomendações.
+- `1d3a131` test: sondas A e B, callsite de outra thread e TRACE na captura (RED).
+- `a743267` fix: helper único `tests/support/logs.rs`, `mod test_logs` nos quatro crates, dev-dependencies e `Cargo.lock`.
+- `f2a8a81` fix: teste de vazamento da config sem falso verde (D8) e teste do `loggable` (D9).
+- `b1e286b` fix: testes de log do `main.rs` no helper; os dois de reload com `install()` antes.
+- `1ad174d` fix: testes de log do `channel.rs` no helper.
+- `7673b2a` fix: teste do WARN de limite do `logs.rs` no helper.
+- `6aacf8e` fix: o teste do limite confere que o corte é WARN (desvio 6).
+
+### Testes
+- **RED**, cada teste sozinho (`--exact`), 10 vezes, com os helpers de antes. As quatro sondas falham 10 de 10 pelo motivo certo:
+  - sonda A no `main.rs`: 0 ERROR, esperados 2;
+  - sonda B no `main.rs`: 5 WARN, esperados 10;
+  - sonda A no `channel.rs`, com o `Levels`: 0, esperado 1;
+  - `trace!` no watcher: 0, esperado 1.
+- **GREEN**, cada teste sozinho, 10 vezes: 0 falhas nas sondas, nos dois testes de reload, nos 5 testes do helper em cada um dos 4 binários, no teste de vazamento, no do `loggable` e no do limite.
+- **Suíte** `cargo test --features linux --all --no-fail-fast`, no estado final (`6aacf8e`): 433 passaram, 0 falharam, 6 ignorados, sem warning. Os 5 testes do helper rodam nos 4 binários (20 execuções).
+- **AC1 (grep):** `set_default`, `with_default`, `Dispatch::new`, `impl tracing::Subscriber` e `rebuild_interest_cache` em `src/` e `crates/` só aparecem em `src/main.rs:2179` e `:2227`, os dois testes de reload, ambos com `install()` antes. `Captured`, `capture_logs`, `Levels`, `Cuts`, `ThreadCapture` e `_second` não existem mais.
+- **AC5**, tracing-core 0.1.36 com o atraso do revisor A (patch local, fora do PR), 20 execuções por linha:
+
+  | Instalação | sem atraso | atraso no global | atraso e registro em andamento |
+  |---|---|---|---|
+  | a de antes (`1d3a131`) | 0 | 0 | **20** |
+  | a do helper (OFF e reload para TRACE) | 0 | 0 | 0 |
+  | a do helper instalada direto em TRACE (mutação) | 0 | 0 | **20** |
+
+- **AC9**, laços com 2 CPUs sobre os binários de teste já compilados: `agent-config` 0 falhas em 300; `agent-command` 0 em 300; `agent-collectors` 0 em 100; binário `aegis-agent` (`--features linux`) 0 em 200. Os dois testes de reload do AC4 rodam em cada uma das 200 execuções. O intermitente por relógio da Q5 não apareceu.
+- **SAC4:** `cargo tree -e normal` do binário igual antes e depois em `linux` (928 linhas), `lite` (577) e `windows` (920, no target do host). O diff só toca os arquivos da lista: código de teste, o helper, `[dev-dependencies]`, duas arestas no `Cargo.lock` e esta story.
+
+### Mutações (locais, nenhuma vai para o PR)
+- **AC8**, mutantes do revisor B no `watcher.rs`, 20 execuções do teste de vazamento sozinho com cada um:
+  - com o teste de antes: pegos m01, m02, m08, m11 e m13 (20 de 20); escapam m03 a m07, m09, m10, m12 e m14 (0 de 20);
+  - com o teste novo: **todos os 14 pegos, 20 de 20**. m01, m02, m05 a m11 e m14 caem na ausência no sink de todas as threads; m12 na contagem do WARN de restart; m13 na do INFO; m03 e m04 no formato `invalid YAML at line` do caminho do `load_effective`.
+- **SAC1:** os mutantes que logam a config numa `std::thread` (m09), num `spawn_blocking` (m10), num `tokio::spawn` solto (m14) e num `trace!` (m07) derrubam o teste em 20 de 20.
+- **Yield do D8:** m14 sem os `yield_now` passa 20 de 20 (falso verde); com eles, cai 20 de 20.
+- **SAC2:** helper que não grava nada: o teste de vazamento cai nas asserções de presença, 3 de 3.
+- **AC6:** sem o sink do processo, o teste de todas as threads cai (3 de 3); com o guard que não desarma, idem; com o reload em DEBUG em vez de TRACE, o teste de níveis cai (3 de 3).
+- **AC7**, uma por arquivo: o ERROR da recusa no `Reconnect` virando `debug!` derruba 5 testes do `channel.rs`, e o ERROR da recusa no transporte do `main.rs` virando `debug!` derruba 2 (1 execução cada); o WARN de limite do `logs.rs` virando `debug!` ou removido derruba o teste do limite (3 de 3 cada).
+
+### Desvios da story e por quê
+1. **`cargo fmt` e `cargo clippy` não rodaram localmente.** A imagem `rust:1` daqui não tem os componentes `rustfmt` e `clippy`, e instalá-los exige rede. O código segue o estilo do rustfmt à mão (larguras de linha, chamada e cadeia conferidas por script), e o build e os testes nas features `linux`, `lite` e `windows` (target do host) não dão warning. O CI do PR é a checagem que vale (AC10).
+2. **Laço do `agent-collectors`:** `cargo test -p agent-collectors --lib` não compila na `develop` sem a feature `linux` (o crate usa `agent_platform::linux`; anterior a esta HU). O laço usou o binário do `cargo test --features linux --all`, o comando do CI, compilado antes do `6aacf8e` (que só acrescenta uma asserção determinística).
+3. **Testes do watcher que saíram:** `capture_keeps_events_another_thread_logged_first` (HU292) e o RED do `trace!`. Os dois cenários ficaram nos testes do helper (D12), que rodam nos quatro binários.
+4. **m03 e m04 agora são pegos**, pelo formato do erro no caminho do `load_effective`. O risco da Q4 continua nos outros três `warn!(loggable)`, que o teste não alcança, e num erro de verdade que cite o valor. O item do checklist do review fica.
+5. **Mutação do D3 (`filter_fn` estático no lugar do `dynamic_filter_fn`) não é detectável nesta pilha.** Instrumentado: o filtro estático responde "não" na thread sem captura, mas o callsite não fica "nunca" no cache, porque a camada de nível (o `reload::Layer` do D2) quer o callsite e o `Layered` transforma o "nunca" do filtro por camada em "às vezes"; o filtro é consultado de novo no evento da thread com captura. É um mutante equivalente com o tracing-subscriber 0.3.23. O D3 fica como está: não depende desse detalhe da combinação de interesses.
+6. **O teste do limite do `logs.rs` ficou mais estrito que o de antes:** o `Cuts` contava o evento em qualquer nível, e trocar o `warn!` por `debug!` passava. Agora as duas linhas do corte têm de ser WARN.
+7. O D5 (o `install()` antes do subscriber próprio nos dois testes de reload) não tem mutação determinística; o experimento do AC5 cobre a janela.
+
+### Riscos residuais e validação
+- m03/m04 (Q4): item do checklist do review, "todo erro de config logado passa pelo `loggable`".
+- AC10 depende do CI: fmt, clippy nas 3 features e o build cruzado para Windows não rodaram aqui (desvio 1).
+- Staging: não se aplica (SAC4). Depois do merge, conferir que o próximo PR passa no job Tests sem nova tentativa.
+
+---
+
 ## Story History
 
 - **HU280 (SAC2):** criou o teste `reload_logs_never_carry_config_values` e o `loggable`, para que logs de reload carreguem só nomes de campo e hashes.
