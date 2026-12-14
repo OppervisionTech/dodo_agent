@@ -43,6 +43,13 @@ impl Logs {
             .collect()
     }
 
+    /// The lines at `level` that the agent logged itself, from a target of
+    /// one of its crates (`agent_*`, `aegis_agent`): a dependency (hyper, h2,
+    /// tonic) that logs at the same level never changes a count.
+    pub fn agent_at(&self, level: &str) -> Vec<String> {
+        self.at(level)
+    }
+
     /// The lines that contain `marker`: a short failure message, never the
     /// whole capture of every thread (HU300 SAC5).
     pub fn lines_with(&self, marker: &str) -> Vec<String> {
@@ -287,5 +294,69 @@ mod tests {
         assert!(lines[1].contains("at=\"spawn_blocking\""), "{lines:?}");
         let mine = mine.lines_with("hu300 all threads");
         assert!(mine.is_empty(), "{mine:?}");
+    }
+
+    #[test]
+    fn nested_captures_end_with_their_guards() {
+        // D12: dropping the inner guard gives the events back to the outer
+        // capture, and dropping the outer one ends both.
+        fn log(step: &str) {
+            tracing::warn!(step, "hu300 nested captures");
+        }
+        let (outer, outer_guard) = capture();
+        let (inner, inner_guard) = capture();
+        log("both on");
+        drop(inner_guard);
+        log("inner dropped");
+        drop(outer_guard);
+        log("both dropped");
+        let inner = inner.lines_with("hu300 nested captures");
+        assert_eq!(inner.len(), 1, "{inner:?}");
+        assert!(inner[0].contains("step=\"both on\""), "{inner:?}");
+        let outer = outer.lines_with("hu300 nested captures");
+        assert_eq!(outer.len(), 1, "{outer:?}");
+        assert!(outer[0].contains("step=\"inner dropped\""), "{outer:?}");
+    }
+
+    #[test]
+    fn a_guard_dropped_out_of_order_never_revives_a_capture() {
+        // D12: dropping the outer guard first ends only the outer capture,
+        // and the inner one, dropped next, leaves none on.
+        fn log(step: &str) {
+            tracing::warn!(step, "hu300 out of order");
+        }
+        let (outer, outer_guard) = capture();
+        let (inner, inner_guard) = capture();
+        drop(outer_guard);
+        log("outer dropped");
+        drop(inner_guard);
+        log("both dropped");
+        let inner = inner.lines_with("hu300 out of order");
+        assert_eq!(inner.len(), 1, "{inner:?}");
+        assert!(inner[0].contains("step=\"outer dropped\""), "{inner:?}");
+        let outer = outer.lines_with("hu300 out of order");
+        assert!(outer.is_empty(), "{outer:?}");
+    }
+
+    #[test]
+    fn a_level_is_read_at_the_start_of_an_event_only() {
+        // D12: a continuation line that starts with the name of a level is
+        // not an event at that level.
+        let (logs, _guard) = capture();
+        tracing::warn!("hu300 first line\nERRORS on the second line");
+        assert!(logs.at("ERROR").is_empty(), "{:?}", logs.at("ERROR"));
+        assert_eq!(logs.at("WARN").len(), 1, "{:?}", logs.at("WARN"));
+    }
+
+    #[test]
+    fn the_events_of_the_agent_leave_out_its_dependencies() {
+        // D12: a dependency that logs at the same level, even with a field
+        // named like the agent, does not count.
+        let (logs, _guard) = capture();
+        tracing::warn!(target: "h2::codec", agent_id = "a", "hu300 a dependency");
+        tracing::warn!("hu300 the agent");
+        let ours = logs.agent_at("WARN");
+        assert_eq!(ours.len(), 1, "{ours:?}");
+        assert!(ours[0].contains("hu300 the agent"), "{ours:?}");
     }
 }
