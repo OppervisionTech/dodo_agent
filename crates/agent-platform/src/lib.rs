@@ -247,6 +247,28 @@ pub fn default_compression() -> common::CompressionType {
     return common::CompressionType::Zstd;
 }
 
+/// What [`Platform::verify_host_identity`] found where the identity of this
+/// process came from (HU301 D3). Whatever it finds, the process keeps the
+/// identity it started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostIdentityCheck {
+    /// The source still holds the identity of this process.
+    Unchanged,
+    /// The persisted `host-id` was gone and was published again with the
+    /// identity of this process, without replacing anything.
+    Restored,
+    /// The source is gone and was not restored (a machine-id file).
+    Missing,
+    /// The source holds another valid identity. It was left untouched.
+    Different,
+    /// The source is not a readable identity: corrupt, unreadable, a
+    /// directory, a FIFO or a symbolic link. It was left untouched.
+    Unreadable,
+    /// Nothing to check: `DODO_HOST_ID`, no identity resolved yet, or a
+    /// platform without the check.
+    NotVerified,
+}
+
 /// Platform abstraction trait for OS-specific operations.
 pub trait Platform: Send + Sync {
     fn info(&self) -> PlatformResult<PlatformInfo>;
@@ -269,6 +291,12 @@ pub trait Platform: Send + Sync {
     fn cgroup_memory(&self) -> PlatformResult<Option<CgroupMemoryInfo>>;
     fn file_hash(&self, path: &str) -> PlatformResult<String>;
     fn read_file_string(&self, path: &str) -> PlatformResult<String>;
+
+    /// Re-reads where the boot identity came from, without ever generating
+    /// one, and warns when it changed (HU301 D3).
+    fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
+        Ok(HostIdentityCheck::NotVerified)
+    }
 }
 
 /// Create the appropriate platform implementation for the current build.

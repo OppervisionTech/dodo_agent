@@ -1,8 +1,8 @@
 use crate::*;
 
 use crate::common::{
-    resolve_identity_from_paths, HostIdentity, FALLBACK_HOST_ID_PATH, HOST_ID_ENV,
-    LEGACY_HOST_ID_PATH,
+    resolve_identity_from_paths, verify_host_identity_at, HostIdentity, FALLBACK_HOST_ID_PATH,
+    HOST_ID_ENV, LEGACY_HOST_ID_PATH,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -1267,6 +1267,14 @@ impl Platform for LinuxPlatform {
 
     fn read_file_string(&self, path: &str) -> PlatformResult<String> {
         fs::read_to_string(path).map_err(PlatformError::Io)
+    }
+
+    fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
+        match self.identity.get() {
+            Some(boot) => verify_host_identity_at(boot),
+            // Nothing resolved yet: nothing to compare, and nothing is generated here.
+            None => Ok(HostIdentityCheck::NotVerified),
+        }
     }
 }
 

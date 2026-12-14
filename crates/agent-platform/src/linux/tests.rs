@@ -649,15 +649,59 @@ fn a_host_id_deleted_while_running_keeps_the_boot_identity_and_writes_nothing() 
     assert!(!state.exists(), "no identity may be written after boot");
 }
 
+/// HU301 AC2 (Q1), SAC1: the check publishes the boot identity again,
+/// owner-only, and the next start reads it.
+#[test]
+fn the_check_restores_a_deleted_host_id_with_the_boot_identity() {
+    let mut f = Fixture::new();
+    let state = booted_from_the_persisted_identity(&f);
+    fs::remove_file(&state).unwrap();
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Restored
+    );
+    assert_eq!(fs::read_to_string(&state).unwrap(), "boot-host-id");
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(state_directory(&state), ["host-id"]);
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Unchanged
+    );
+    f.restart();
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+}
+
+/// What the state directory holds: a generated identity or a temporary
+/// left behind would show here.
+fn state_directory(state: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(state.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 /// HU301 AC3, SAC2: another valid id in the file is not adopted while the
 /// process runs.
 #[test]
 fn a_host_id_replaced_while_running_is_not_adopted() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let state = booted_from_the_persisted_identity(&f);
     fs::write(&state, "other-host-id\n").unwrap();
     assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Different
+    );
     assert_eq!(fs::read_to_string(&state).unwrap(), "other-host-id\n");
+    assert_eq!(f.platform.info().unwrap().machine_id, "boot-host-id");
+    // The boot rule is unchanged: a new start reads the file.
+    f.restart();
+    assert_eq!(f.platform.info().unwrap().machine_id, "other-host-id");
 }
 
 /// HU301 AC4, SAC2: whatever replaces the file while the process runs, the
@@ -707,9 +751,75 @@ fn a_host_id_broken_while_running_keeps_the_boot_identity() {
             Some("boot-host-id"),
             "{case}"
         );
+        let before = what_is_at(&state);
+        assert_eq!(
+            f.platform.verify_host_identity().ok(),
+            Some(HostIdentityCheck::Unreadable),
+            "{case}"
+        );
+        assert_eq!(what_is_at(&state), before, "{case}");
+        assert_eq!(state_directory(&state), ["host-id"], "{case}");
+        assert_eq!(
+            f.platform.info().map(|info| info.machine_id).ok().as_deref(),
+            Some("boot-host-id"),
+            "{case}"
+        );
         if case == "symlink" {
             assert_eq!(fs::read_to_string(&target).unwrap(), "valid-looking-id");
             assert!(fs::symlink_metadata(&state).unwrap().file_type().is_symlink());
         }
     }
+}
+
+/// Type, size, mode, modification time and, when readable, the bytes of
+/// what sits at `path`, without following a symlink.
+fn what_is_at(path: &std::path::Path) -> String {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    format!(
+        "{:?} {} {:o} {:?} {:?}",
+        metadata.file_type(),
+        metadata.len(),
+        metadata.permissions().mode(),
+        metadata.modified().ok(),
+        if metadata.is_file() {
+            fs::read(path).ok()
+        } else {
+            None
+        }
+    )
+}
+
+/// HU301 AC5, SAC1: an identity from `/etc/machine-id` is only compared. A
+/// different or missing machine-id is reported, nothing is written, and
+/// before any identity was resolved the check does nothing.
+#[test]
+fn a_machine_id_changed_while_running_is_reported_and_nothing_is_written() {
+    let f = Fixture::new();
+    f.host();
+    let state = f.platform.path(FALLBACK_HOST_ID_PATH);
+    let machine_id = f.platform.path("/etc/machine-id");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::NotVerified
+    );
+    assert_eq!(f.platform.info().unwrap().machine_id, "fixture-stable-machine");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Unchanged
+    );
+    f.write("/etc/machine-id", "another-machine\n");
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Different
+    );
+    assert_eq!(fs::read_to_string(&machine_id).unwrap(), "another-machine\n");
+    fs::remove_file(&machine_id).unwrap();
+    assert_eq!(
+        f.platform.verify_host_identity().unwrap(),
+        HostIdentityCheck::Missing
+    );
+    assert_eq!(f.platform.info().unwrap().machine_id, "fixture-stable-machine");
+    assert!(!machine_id.exists());
+    assert!(!state.exists());
+    assert!(!f.platform.path("/var/lib/aegis").exists());
 }

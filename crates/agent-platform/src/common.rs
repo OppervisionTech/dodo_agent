@@ -172,6 +172,108 @@ pub(crate) fn resolve_identity_from_paths(
     })
 }
 
+/// Re-reads where `boot` came from and logs one WARN if it changed (HU301
+/// D3). Nothing is generated or adopted. The one write is the persisted
+/// `host-id` found missing: it is published again with the boot identity,
+/// never replacing a file that is there (Q1).
+pub fn verify_host_identity_at(boot: &HostIdentity) -> PlatformResult<HostIdentityCheck> {
+    let check = check_host_identity(boot, SYSTEM_FILE_OPS)?;
+    if let Some(warning) = host_identity_warning(boot, check) {
+        tracing::warn!("{warning}");
+    }
+    Ok(check)
+}
+
+fn check_host_identity(boot: &HostIdentity, ops: FileOps) -> PlatformResult<HostIdentityCheck> {
+    Ok(match &boot.source {
+        HostIdentitySource::Override => HostIdentityCheck::NotVerified,
+        HostIdentitySource::System(path) => check_system_identity(path, &boot.id),
+        HostIdentitySource::Persisted(path) => check_persisted_identity(path, &boot.id, ops)?,
+    })
+}
+
+/// Reads a machine-id file as the boot does: a file the boot would skip
+/// (gone or blank) counts as missing.
+fn check_system_identity(path: &std::path::Path, boot_id: &str) -> HostIdentityCheck {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => HostIdentityCheck::Missing,
+        Ok(text) => same_identity(text.trim(), boot_id),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostIdentityCheck::Missing,
+        Err(_) => HostIdentityCheck::Unreadable,
+    }
+}
+
+/// Reads the persisted `host-id` as the boot does (HU287: no symlink, no
+/// FIFO, size and format rules). Only a missing file is written, through
+/// the same publication as the boot's.
+fn check_persisted_identity(
+    path: &std::path::Path,
+    boot_id: &str,
+    ops: FileOps,
+) -> PlatformResult<HostIdentityCheck> {
+    match read_persisted_identity(path) {
+        Ok(Some(id)) => return Ok(same_identity(&id, boot_id)),
+        Ok(None) => {}
+        Err(_) => return Ok(HostIdentityCheck::Unreadable),
+    }
+    let published = publish_new_file(path, boot_id.as_bytes(), ops).map_err(|error| {
+        PlatformError::Io(std::io::Error::new(
+            error.kind(),
+            format!("restoring host identity file {}: {error}", path.display()),
+        ))
+    })?;
+    Ok(match published {
+        Published::Created => HostIdentityCheck::Restored,
+        // Another process created it first: what is there now decides.
+        Published::AlreadyExists => match read_persisted_identity(path) {
+            Ok(Some(id)) => same_identity(&id, boot_id),
+            Ok(None) => HostIdentityCheck::Missing,
+            Err(_) => HostIdentityCheck::Unreadable,
+        },
+    })
+}
+
+fn same_identity(found: &str, boot_id: &str) -> HostIdentityCheck {
+    if found == boot_id {
+        HostIdentityCheck::Unchanged
+    } else {
+        HostIdentityCheck::Different
+    }
+}
+
+/// The WARN for a check that diverged (HU301 D4): the path, what was found
+/// and what the next start does. Never the identity nor what the file
+/// holds: a machine-id is confidential, and the file may hold anything.
+fn host_identity_warning(boot: &HostIdentity, check: HostIdentityCheck) -> Option<String> {
+    let (path, persisted) = match &boot.source {
+        HostIdentitySource::Override => return None,
+        HostIdentitySource::System(path) => (path.display(), false),
+        HostIdentitySource::Persisted(path) => (path.display(), true),
+    };
+    if check == HostIdentityCheck::Restored {
+        return Some(format!(
+            "host identity file {path} was missing while the agent was running and was restored with the identity of this process: stop the agent before deleting it"
+        ));
+    }
+    let found = match check {
+        HostIdentityCheck::Missing => "is missing",
+        HostIdentityCheck::Different => "holds a different identity",
+        HostIdentityCheck::Unreadable => "is not a readable identity",
+        HostIdentityCheck::Unchanged
+        | HostIdentityCheck::NotVerified
+        | HostIdentityCheck::Restored => return None,
+    };
+    let next_start = match (persisted, check) {
+        (false, _) => "the next start resolves it again",
+        (true, HostIdentityCheck::Different) => "the next start uses the file's, as a new host",
+        (true, HostIdentityCheck::Unreadable) => "the next start refuses to run until it is fixed",
+        (true, _) => "the next start generates a new one, as a new host",
+    };
+    Some(format!(
+        "host identity file {path} {found}: nothing was written and this process keeps its identity; {next_start}"
+    ))
+}
+
 fn read_identity(path: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
@@ -1445,5 +1547,174 @@ mod tests {
             assert_eq!(leftovers(&directory), Vec::<String>::new(), "round {round}");
             std::fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    /// HU301: an identity resolved from the persisted `host-id` in
+    /// `directory`, with no machine-id there.
+    fn booted_from(directory: &std::path::Path) -> HostIdentity {
+        std::fs::create_dir_all(directory).unwrap();
+        let path = directory.join("host-id");
+        std::fs::write(&path, "boot-host-id\n").unwrap();
+        let boot = resolve_identity_from_paths(
+            None,
+            [directory.join("machine-id"), directory.join("dbus-id")],
+            path.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(boot.id(), "boot-host-id");
+        assert_eq!(boot.source(), &HostIdentitySource::Persisted(path));
+        boot
+    }
+
+    /// HU301 AC5: an identity pinned by `DODO_HOST_ID` has nothing on disk
+    /// to check, and the check touches nothing.
+    #[test]
+    fn a_pinned_identity_is_not_verified() {
+        let directory = fresh_directory("check-pinned");
+        let path = directory.join("host-id");
+        let boot = resolve_identity_from_paths(
+            Some("pinned-host"),
+            [directory.join("machine-id"), directory.join("dbus-id")],
+            path.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(boot.id(), "pinned-host");
+        assert_eq!(boot.source(), &HostIdentitySource::Override);
+        assert_eq!(
+            verify_host_identity_at(&boot).unwrap(),
+            HostIdentityCheck::NotVerified
+        );
+        assert!(!directory.exists());
+    }
+
+    /// HU301 SAC3: a symlink at the `host-id`, dangling or not, whether it
+    /// was there before the check or planted between its read and the
+    /// publication, is never followed nor replaced, and nothing is
+    /// reported as restored.
+    #[cfg(unix)]
+    #[test]
+    fn the_check_never_follows_a_symlink_at_the_host_id() {
+        let planted = FileOps {
+            link: |from, to| {
+                std::os::unix::fs::symlink(to.with_file_name("target"), to)?;
+                std::fs::hard_link(from, to)
+            },
+            ..SYSTEM_FILE_OPS
+        };
+        for (ops, when) in [(SYSTEM_FILE_OPS, "before"), (planted, "during")] {
+            for dangling in [true, false] {
+                let case = format!("planted {when} the check, dangling: {dangling}");
+                let directory = fresh_directory("check-symlink");
+                let boot = booted_from(&directory);
+                let path = directory.join("host-id");
+                std::fs::remove_file(&path).unwrap();
+                let target = directory.join("target");
+                if !dangling {
+                    std::fs::write(&target, "untouched").unwrap();
+                }
+                if when == "before" {
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                }
+                assert_eq!(
+                    check_host_identity(&boot, ops).unwrap(),
+                    HostIdentityCheck::Unreadable,
+                    "{case}"
+                );
+                if dangling {
+                    assert!(!target.exists(), "{case}");
+                } else {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"untouched", "{case}");
+                }
+                assert!(
+                    std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{case}"
+                );
+                let mut rest = leftovers(&directory);
+                rest.retain(|name| name != "target");
+                assert_eq!(rest, Vec::<String>::new(), "{case}");
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+    }
+
+    /// HU301 SAC4: the WARN of every divergence names the path and what was
+    /// found, and never the boot identity nor what the file holds.
+    #[test]
+    fn identity_warnings_carry_neither_the_identity_nor_the_file() {
+        let directory = fresh_directory("check-warning");
+        let persisted = booted_from(&directory);
+        let path = directory.join("host-id");
+        let system = directory.join("machine-id");
+        std::fs::write(&system, "boot-machine-id\n").unwrap();
+        let from_system = resolve_identity_from_paths(
+            None,
+            [system.clone(), directory.join("dbus-id")],
+            path.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(from_system.id(), "boot-machine-id");
+        fn expect(
+            boot: &HostIdentity,
+            file: &std::path::Path,
+            expected: HostIdentityCheck,
+            kind: &str,
+        ) {
+            let content = std::fs::read_to_string(file).unwrap_or_default();
+            let check = check_host_identity(boot, SYSTEM_FILE_OPS).unwrap();
+            assert_eq!(check, expected, "{kind}");
+            let warning = host_identity_warning(boot, check).unwrap();
+            assert!(warning.contains(file.to_str().unwrap()), "{warning}");
+            assert!(warning.contains(kind), "{warning}");
+            assert!(!warning.contains(boot.id()), "{warning}");
+            if !content.trim().is_empty() {
+                assert!(!warning.contains(content.trim()), "{warning}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        expect(&persisted, &path, HostIdentityCheck::Restored, "restored");
+        std::fs::write(&path, "other-host-id").unwrap();
+        expect(&persisted, &path, HostIdentityCheck::Different, "different");
+        std::fs::write(&path, "secret value 42").unwrap();
+        expect(&persisted, &path, HostIdentityCheck::Unreadable, "not a readable");
+        std::fs::write(&system, "other-machine").unwrap();
+        expect(&from_system, &system, HostIdentityCheck::Different, "different");
+        std::fs::write(&system, " \n").unwrap();
+        expect(&from_system, &system, HostIdentityCheck::Missing, "missing");
+        std::fs::remove_file(&system).unwrap();
+        expect(&from_system, &system, HostIdentityCheck::Missing, "missing");
+        for check in [HostIdentityCheck::Unchanged, HostIdentityCheck::NotVerified] {
+            assert_eq!(host_identity_warning(&persisted, check), None);
+            assert_eq!(host_identity_warning(&from_system, check), None);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// HU301 SAC5: a check that cannot restore the file (read-only state
+    /// directory, disk full) is an error that names the path, and leaves
+    /// nothing behind.
+    #[test]
+    fn a_check_that_cannot_restore_the_host_id_is_an_error() {
+        let read_only = FileOps {
+            link: |_, _| Err(std::io::Error::from_raw_os_error(libc::EROFS)),
+            ..SYSTEM_FILE_OPS
+        };
+        let directory = fresh_directory("check-read-only");
+        let boot = booted_from(&directory);
+        let path = directory.join("host-id");
+        std::fs::remove_file(&path).unwrap();
+        let error = check_host_identity(&boot, read_only)
+            .expect_err("nothing was restored")
+            .to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(!error.contains(boot.id()), "{error}");
+        assert!(!path.exists());
+        assert_eq!(leftovers(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

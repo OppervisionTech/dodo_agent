@@ -22,8 +22,8 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::common::{
-    is_pseudo_filesystem, resolve_host_identity, tcp_state_name, HostIdentity,
-    FALLBACK_HOST_ID_PATH,
+    is_pseudo_filesystem, resolve_host_identity, tcp_state_name, verify_host_identity_at,
+    HostIdentity, FALLBACK_HOST_ID_PATH,
 };
 use crate::*;
 
@@ -912,6 +912,14 @@ impl Platform for LitePlatform {
 
     fn read_file_string(&self, path: &str) -> PlatformResult<String> {
         read_string(path)
+    }
+
+    fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
+        match self.identity.get() {
+            Some(boot) => verify_host_identity_at(boot),
+            // Nothing resolved yet: nothing to compare, and nothing is generated here.
+            None => Ok(HostIdentityCheck::NotVerified),
+        }
     }
 }
 
