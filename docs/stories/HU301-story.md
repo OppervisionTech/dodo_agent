@@ -283,6 +283,75 @@ Na primeira passada do inventário, o `machine_id` é o mesmo `host_id`.
 
 ---
 
+## Resultado da implementação (2026-12-14, até o Gate 3)
+
+Tudo no container `rust:1` com `--cpus=2`, offline, com `CARGO_INCREMENTAL=0`, como root e sem `/etc/machine-id`. Nada foi enviado ao GitHub.
+
+### Commits (branch `fix/HU301-host-identity-once`)
+- `25c6194` docs: Gate 2 aprovado com as recomendações.
+- `c9d6c72` test: identidade do host depois do boot e contagem de CPU (RED). Task 1.
+- `4c76708` test: um novo início nos testes de identidade é uma instância nova (D9). Task 3, antes da 2 para cada commit ficar verde.
+- `d0413dd` fix: a identidade é resolvida uma vez por instância (D1, D2). Task 2.
+- `fe79c6c` fix: verificação da identidade sem gerar nem adotar outra (D3, D4). Task 4.
+- `0c5182f` fix: contagem de CPU sem passar pelo `info()` (D8). Task 5.
+- `6aa9f67` fix: o inventário verifica a identidade a cada passada (D5, D6). Task 6.
+- `0c3da55` test: testes do Linux no formato do rustfmt.
+
+### Testes
+- **RED**, cada teste sozinho, com o código de hoje, pelo motivo certo:
+  - AC1: o segundo `info()` devolve um UUID novo em vez de `boot-host-id`;
+  - AC3: o `info()` devolve `other-host-id`;
+  - AC4: com o `host-id` vazio, o `info()` falha em vez de seguir com o id do boot;
+  - AC7: com o `info()` falhando, nenhuma métrica `cpu.count.*` sai.
+- **Suíte** `cargo test --features linux --all --no-fail-fast`: 422 passaram, 0 falharam, 6 ignorados, sem warning. `agent-platform` com `--features lite`: 32 passaram. `cargo build --no-default-features` com `lite` e com `windows` (target do host): sem warning.
+- Testes por critério:
+  - AC1, SAC1: `a_host_id_deleted_while_running_keeps_the_boot_identity_and_writes_nothing` (100 `info()` e 100 `cpu_counts()`, nenhum arquivo criado);
+  - AC2, SAC1: `the_check_restores_a_deleted_host_id_with_the_boot_identity` (Restaurado, id do boot, 0600, só o `host-id` no diretório, Inalterado na verificação seguinte, o novo início lê o mesmo id);
+  - AC3, SAC2: `a_host_id_replaced_while_running_is_not_adopted`;
+  - AC4, SAC2: `a_host_id_broken_while_running_keeps_the_boot_identity` (vazio, inválido, sem leitura, diretório, FIFO, symlink; tipo, tamanho, modo, mtime e conteúdo iguais antes e depois da verificação);
+  - AC5: `a_machine_id_changed_while_running_is_reported_and_nothing_is_written` e `a_pinned_identity_is_not_verified`;
+  - AC6, SAC5: `each_pass_checks_the_host_identity_and_a_failed_check_stops_nothing` (3 passadas, com e sem erro na verificação);
+  - AC7: `cpu_counts_do_not_call_info` (coletor), `cpu_counts_need_only_cpuinfo_and_match_info` (Linux) e `cpu_counts_come_from_cpuinfo_alone` (Lite);
+  - AC8: os testes de identidade de `common.rs` e `linux/tests.rs` passam sem mudança de asserção, com `Fixture::restart()` onde o teste simula um novo início;
+  - SAC3: `the_check_never_follows_a_symlink_at_the_host_id` (symlink pendente ou não, plantado antes da verificação ou entre a leitura e a publicação);
+  - SAC4: `identity_warnings_carry_neither_the_identity_nor_the_file`;
+  - SAC5: `a_check_that_cannot_restore_the_host_id_is_an_error` (EROFS injetado no `link`).
+
+### Mutações de controle (locais, nenhuma vai para o PR)
+Cada uma aplicada sozinha, workspace recompilado, testes do filtro rodando 3 vezes; restauradas com `git checkout`. As três da Task 7 primeiro:
+- **sem o cache** (o `info()` do Linux resolve a cada chamada): derruba AC1, AC3 e AC4, 3 de 3;
+- **gravar no caso "Diferente"** (sobrescreve o `host-id` com o id do boot): derruba o AC3, 3 de 3;
+- **WARN com o id do boot** na mensagem: derruba o SAC4, 3 de 3.
+
+E mais seis:
+- **resolver sempre e guardar só o primeiro valor** (sem o `get()` antes de resolver): AC1 e AC4 caem, porque a resolução volta a gerar e gravar;
+- **republicar outro id** (um UUID novo em vez do id do boot): derruba o AC2;
+- **coletor de CPU pelo `info()`**: derruba o AC7;
+- **inventário sem verificar**: derruba o AC6;
+- **inventário propagando o erro da verificação** (`?`): derruba o AC6 no caso com erro (SAC5);
+- **verificação que resolve quando ainda não há identidade**: derruba o AC5 (SAC1: a verificação nunca resolve nem gera).
+
+Todas: 3 de 3.
+
+### Desvios da story e por quê
+1. **`cargo fmt` e `cargo clippy` não rodaram localmente.** A imagem `rust:1` daqui não tem `rustfmt` nem `clippy`, e instalá-los exige rede. O código segue o estilo do rustfmt à mão (larguras conferidas por script; o último commit só ajusta formato), e os builds `linux`, `lite` e `windows` não dão warning. O CI do PR é a checagem que vale (AC10).
+2. **`get_or_init` com o valor já resolvido**, em vez de `get()` e `set()` (D1). Mesma semântica, sem `Option` para desembrulhar; estável desde o Rust 1.70.
+3. **`resolve_machine_id_from_paths` virou `resolve_identity_from_paths`**, com o `DODO_HOST_ID` como parâmetro e a origem no retorno (D2). Não tinha outro chamador.
+4. **Itens públicos novos em `common`:** `HostIdentity`, `HostIdentitySource`, `resolve_host_identity` e `verify_host_identity_at`. Públicos para não virarem código morto no build `windows` sem `cfg` espalhado. Os campos de `HostIdentity` são privados: só a resolução monta uma, então nenhum chamador faz a verificação gravar num caminho que o boot não escolheu.
+5. **O terceiro teste do item 8** (`unreadable_or_corrupt_legacy_state_never_silently_rotates_the_host`) não precisou de `restart()`: todos os `info()` dele falham, e uma falha não fica guardada.
+6. **AC4, caso "sem permissão de leitura":** como root, o arquivo com modo 000 continua legível, então o caso é pulado no container de build. Ele roda com o usuário do serviço. O ramo é o mesmo erro de leitura dos outros casos (Ilegível).
+7. **O WARN do inventário não tem asserção de texto:** este branch não tem captura de log no `agent-collectors` (a HU300 traz o helper). O teste confere o efeito (a passada termina com todos os envelopes), e a mensagem do WARN de divergência é testada pela função pura (SAC4).
+8. Na Lite, `cpu_counts()` mantém a tolerância do `info()` dela: sem `/proc/cpuinfo`, conta 1 e 1.
+
+### Riscos residuais e o que fica para o staging
+- **Q3:** com o inventário desligado na config, não há verificação; com intervalo de 24 h, um `host-id` apagado pode ficar até 24 h sem voltar, e um restart nesse meio gera host novo.
+- **T7:** um `host-id` apagado de propósito com o agent rodando volta na passada seguinte. O WARN diz para parar o agent antes de apagar.
+- **Merge:** a HU300 também mexe em `crates/agent-collectors/src/lib.rs`, em outro trecho. O UemTrhgz rebaseia depois desta HU (D7).
+- **AC9 (staging, dev, só leitura):** tag nova no DaemonSet; cada agent com o mesmo `host_id`, sem WARN de identidade, sem recadastro, 0 restarts em 10 minutos e, na primeira passada do inventário, `machine_id` igual ao `host_id`. Não apagar o `host-id` no staging (D12).
+- **AC10:** depende do CI (fmt, clippy nas 3 features, build cruzado para Windows).
+
+---
+
 ## Story History
 
 - **2026-12-10, HU287 (`0723c4d`):** a identidade persistida passou a ser publicada sem sobrescrever (`publish_new_file`) e lida com `O_NOFOLLOW`, limite de bytes e regra de formato; identidade ruim falha fechada no boot. A resolução repetida a cada `info()` ficou fora e virou este card.
