@@ -302,7 +302,7 @@ fn check_persisted_identity(
     match read_persisted_identity(path) {
         Ok(Some(id)) => return Ok(same_identity(&id, boot_id)),
         Ok(None) => {}
-        Err(_) => return Ok(HostIdentityCheck::Unreadable),
+        Err(error) => return persisted_read_failure(error),
     }
     let published = publish_new_file(path, boot_id.as_bytes(), ops).map_err(|error| {
         PlatformError::Io(std::io::Error::new(
@@ -316,9 +316,14 @@ fn check_persisted_identity(
         Published::AlreadyExists => match read_persisted_identity(path) {
             Ok(Some(id)) => same_identity(&id, boot_id),
             Ok(None) => HostIdentityCheck::Missing,
-            Err(_) => HostIdentityCheck::Unreadable,
+            Err(error) => persisted_read_failure(error)?,
         },
     })
+}
+
+/// What a failed read of the persisted `host-id` means for the check.
+fn persisted_read_failure(_error: PlatformError) -> PlatformResult<HostIdentityCheck> {
+    Ok(HostIdentityCheck::Unreadable)
 }
 
 fn same_identity(found: &str, boot_id: &str) -> HostIdentityCheck {
@@ -349,7 +354,9 @@ fn host_identity_warning(boot: &HostIdentity, check: HostIdentityCheck) -> Optio
         HostIdentityCheck::Unreadable => "is not a readable identity",
         HostIdentityCheck::Unchanged
         | HostIdentityCheck::NotVerified
-        | HostIdentityCheck::Restored => return None,
+        | HostIdentityCheck::Restored
+        | HostIdentityCheck::Invalid
+        | HostIdentityCheck::Superseded => return None,
     };
     let next_start = match (persisted, check) {
         (false, _) => "the next start resolves it again",
@@ -1829,6 +1836,178 @@ mod tests {
             assert_eq!(host_identity_warning(&persisted, check), None);
             assert_eq!(host_identity_warning(&from_system, check), None);
         }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// HU301 D4, SAC4: a divergence logs one WARN, with the path as a field
+    /// and neither the identity nor what the file holds.
+    #[test]
+    fn the_check_logs_one_warn_with_the_path_as_a_field() {
+        let directory = fresh_directory("check-log");
+        let boot = booted_from(&directory);
+        let path = directory.join("host-id");
+        let field = format!("path={}", path.display());
+        for expected in [HostIdentityCheck::Restored, HostIdentityCheck::Different] {
+            if expected == HostIdentityCheck::Restored {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, "other-host-id\n").unwrap();
+            }
+            let (logs, _guard) = crate::test_logs::capture();
+            assert_eq!(verify_host_identity_at(&boot).unwrap(), expected);
+            let warns = logs.agent_at("WARN");
+            assert_eq!(warns.len(), 1, "{expected:?}: {warns:?}");
+            assert!(warns[0].contains(&field), "{warns:?}");
+            let named = warns[0].matches(path.to_str().unwrap()).count();
+            assert_eq!(named, 1, "the path only in its field: {warns:?}");
+            assert!(!warns[0].contains(boot.id()), "{warns:?}");
+            assert!(!warns[0].contains("other-host-id"), "{warns:?}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// HU301 SAC4: the Debug of an identity shows where it came from, never
+    /// the identity.
+    #[test]
+    fn the_debug_of_an_identity_never_shows_it() {
+        let directory = fresh_directory("check-debug");
+        let boot = booted_from(&directory);
+        let shown = format!("{boot:?}");
+        assert!(!shown.contains(boot.id()), "{shown}");
+        assert!(shown.contains("Persisted"), "{shown}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// HU301: a source that comes before the one of the boot appears while
+    /// the agent runs (a machine-id written after an agent that started
+    /// from its host-id). The process keeps its identity, nothing is
+    /// written, and one WARN, with the path of that source, says that the
+    /// next start uses another identity.
+    #[test]
+    fn a_source_that_comes_first_and_appears_is_reported() {
+        let directory = fresh_directory("check-superseded");
+        let boot = booted_from(&directory);
+        let machine_id = directory.join("machine-id");
+        let dbus = directory.join("dbus-id");
+        std::fs::write(&machine_id, "boot-host-id\n").unwrap();
+        assert_eq!(
+            check_host_identity(&boot, SYSTEM_FILE_OPS).unwrap(),
+            HostIdentityCheck::Unchanged,
+            "the same identity: the next start keeps it"
+        );
+        std::fs::write(&machine_id, "new-machine\n").unwrap();
+        let (logs, _guard) = crate::test_logs::capture();
+        assert_eq!(
+            verify_host_identity_at(&boot).unwrap(),
+            HostIdentityCheck::Superseded
+        );
+        let warns = logs.agent_at("WARN");
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        let field = format!("path={}", machine_id.display());
+        assert!(warns[0].contains(&field), "{warns:?}");
+        assert!(!warns[0].contains("new-machine"), "{warns:?}");
+        assert!(!warns[0].contains(boot.id()), "{warns:?}");
+        assert_eq!(std::fs::read_to_string(&machine_id).unwrap(), "new-machine\n");
+        let state = std::fs::read_to_string(directory.join("host-id")).unwrap();
+        assert_eq!(state, "boot-host-id\n");
+        // From the second machine-id, when the first one appears.
+        std::fs::remove_file(&machine_id).unwrap();
+        std::fs::write(&dbus, "dbus-machine\n").unwrap();
+        let from_dbus = resolve_identity_from_paths(
+            None,
+            [machine_id.clone(), dbus.clone()],
+            directory.join("host-id").to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            check_host_identity(&from_dbus, SYSTEM_FILE_OPS).unwrap(),
+            HostIdentityCheck::Unchanged
+        );
+        std::fs::write(&machine_id, "first-machine\n").unwrap();
+        assert_eq!(
+            check_host_identity(&from_dbus, SYSTEM_FILE_OPS).unwrap(),
+            HostIdentityCheck::Superseded
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// HU301: content that is not an identity is invalid; a file the agent's
+    /// user may not read is unreadable; any other failed read (EMFILE, EIO,
+    /// a path under a file) is an error of this pass, which the next pass
+    /// tries again.
+    #[test]
+    fn a_failed_read_is_invalid_unreadable_or_an_error_of_this_pass() {
+        let directory = fresh_directory("check-kinds");
+        let boot = booted_from(&directory);
+        let path = directory.join("host-id");
+        for content in [&b"not an id\n"[..], &[0xff, 0xfe], b""] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(
+                check_host_identity(&boot, SYSTEM_FILE_OPS).unwrap(),
+                HostIdentityCheck::Invalid,
+                "{content:?}"
+            );
+        }
+        let denied = PlatformError::Io(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(
+            persisted_read_failure(denied).unwrap(),
+            HostIdentityCheck::Unreadable
+        );
+        let transient = PlatformError::Io(std::io::Error::from_raw_os_error(libc::EMFILE));
+        assert!(persisted_read_failure(transient).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::write(&directory, "a file where the directory was").unwrap();
+        assert!(check_host_identity(&boot, SYSTEM_FILE_OPS).is_err());
+        std::fs::remove_file(&directory).unwrap();
+    }
+
+    /// HU301: the check of a machine-id reads at most a few hundred bytes of
+    /// a regular file. A FIFO or a device there (`/dev/zero`) neither blocks
+    /// the pass nor fills the memory. A symbolic link is followed, as at
+    /// boot: `/var/lib/dbus/machine-id` is often one to `/etc/machine-id`.
+    #[cfg(unix)]
+    #[test]
+    fn the_check_of_a_machine_id_reads_only_a_small_regular_file() {
+        let directory = fresh_directory("check-machine-id");
+        std::fs::create_dir_all(&directory).unwrap();
+        let machine_id = directory.join("machine-id");
+        let real = directory.join("real-id");
+        std::fs::write(&real, "boot-machine\n").unwrap();
+        std::os::unix::fs::symlink(&real, &machine_id).unwrap();
+        let boot = resolve_identity_from_paths(
+            None,
+            [machine_id.clone(), directory.join("dbus-id")],
+            directory.join("host-id").to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        let check = |boot: &HostIdentity| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let boot = boot.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(check_host_identity(&boot, SYSTEM_FILE_OPS).ok());
+            });
+            receiver.recv_timeout(std::time::Duration::from_secs(5))
+        };
+        assert_eq!(check(&boot), Ok(Some(HostIdentityCheck::Unchanged)));
+        std::fs::remove_file(&machine_id).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &machine_id).unwrap();
+        assert_eq!(check(&boot), Ok(Some(HostIdentityCheck::Invalid)));
+        std::fs::remove_file(&machine_id).unwrap();
+        std::fs::write(&machine_id, "x".repeat(4096)).unwrap();
+        assert_eq!(check(&boot), Ok(Some(HostIdentityCheck::Invalid)));
+        std::fs::remove_file(&machine_id).unwrap();
+        let fifo = std::ffi::CString::new(machine_id.to_str().unwrap());
+        let fifo = fifo.unwrap();
+        // SAFETY: a valid C string, and mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let outcome = check(&boot);
+        if outcome.is_err() {
+            // Release the stuck open (a writer arrives) before failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&machine_id);
+        }
+        assert_eq!(outcome, Ok(Some(HostIdentityCheck::Invalid)), "a FIFO");
         std::fs::remove_dir_all(directory).unwrap();
     }
 

@@ -9,6 +9,10 @@ pub mod windows;
 #[cfg(feature = "lite")]
 pub mod lite;
 
+#[cfg(test)]
+#[path = "../../../tests/support/logs.rs"]
+mod test_logs;
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -268,9 +272,16 @@ pub enum HostIdentityCheck {
     Missing,
     /// The source holds another valid identity. It was left untouched.
     Different,
-    /// The source is not a readable identity: corrupt, unreadable, a
-    /// directory, a FIFO or a symbolic link. It was left untouched.
+    /// The agent's user may not read the source. It was left untouched.
     Unreadable,
+    /// The source is not an identity: corrupt, too large, a directory, a
+    /// FIFO, a device or, for the persisted `host-id`, a symbolic link. It
+    /// was left untouched.
+    Invalid,
+    /// A source that comes before the one of this process now holds
+    /// another identity (a machine-id written after the boot): the next
+    /// start uses it. Nothing was written.
+    Superseded,
     /// Nothing to check: `DODO_HOST_ID`, no identity resolved yet, or a
     /// platform without the check.
     NotVerified,

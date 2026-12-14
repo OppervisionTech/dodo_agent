@@ -763,9 +763,13 @@ fn a_host_id_broken_while_running_keeps_the_boot_identity() {
         }
         assert_eq!(machine_id(&f).as_deref(), Some("boot-host-id"), "{case}");
         let before = what_is_at(&state);
+        let expected = match case {
+            "unreadable" => HostIdentityCheck::Unreadable,
+            _ => HostIdentityCheck::Invalid,
+        };
         assert_eq!(
             f.platform.verify_host_identity().ok(),
-            Some(HostIdentityCheck::Unreadable),
+            Some(expected),
             "{case}"
         );
         assert_eq!(what_is_at(&state), before, "{case}");

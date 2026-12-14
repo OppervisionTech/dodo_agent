@@ -300,6 +300,7 @@ mod tests {
                 ..TestPlatform::default()
             });
             let collector = InventoryCollector::new(platform.clone());
+            let (logs, _guard) = crate::test_logs::capture();
             for pass in 1..=3 {
                 let envelopes = collector.collect().await.unwrap();
                 let payloads: Vec<serde_json::Value> = envelopes
@@ -317,6 +318,14 @@ mod tests {
                 );
                 assert_eq!(payloads[0]["data"]["machine_id"], "mock-machine-id-12345");
                 assert_eq!(TestPlatform::calls(&platform.verify_calls), pass);
+            }
+            // One WARN per failed check, with the error; none otherwise.
+            let warns = logs.agent_at("WARN");
+            let expected = if verify_fails { 3 } else { 0 };
+            assert_eq!(warns.len(), expected, "{warns:?}");
+            for warn in warns {
+                assert!(warn.contains("could not verify the host identity"), "{warn}");
+                assert!(warn.contains("error="), "{warn}");
             }
         }
     }
