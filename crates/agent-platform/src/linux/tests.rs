@@ -19,15 +19,24 @@ impl Fixture {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("dodo-proc-fixture-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("bin")).unwrap();
-        let platform = LinuxPlatform {
-            root: root.clone(),
-            command_dir: Some(root.join("bin")),
-        };
         Self {
+            platform: Self::platform(&root),
             root,
-            platform,
             _serial: serial,
         }
+    }
+
+    fn platform(root: &std::path::Path) -> LinuxPlatform {
+        LinuxPlatform {
+            root: root.to_path_buf(),
+            command_dir: Some(root.join("bin")),
+        }
+    }
+
+    /// A new start of the agent on the same host (HU301 D9): a new instance
+    /// over the same root resolves the identity again.
+    fn restart(&mut self) {
+        self.platform = Self::platform(&self.root);
     }
 
     fn write(&self, path: &str, content: &str) {
@@ -123,15 +132,17 @@ fn host_identity_counters_and_units_are_read_from_an_isolated_snapshot() {
 
 #[test]
 fn host_fallbacks_persist_identity_and_reject_incomplete_proc_data() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     assert!(matches!(f.platform.info(), Err(PlatformError::Io(_))));
     f.host();
     fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
     f.write("/var/lib/dbus/machine-id", " dbus-id \n");
     assert_eq!(f.platform.info().unwrap().machine_id, "dbus-id");
     f.write("/var/lib/dbus/machine-id", "\n");
+    f.restart();
     let generated = f.platform.info().unwrap().machine_id;
     assert!(uuid::Uuid::parse_str(&generated).is_ok());
+    f.restart();
     assert_eq!(f.platform.info().unwrap().machine_id, generated);
     fs::remove_file(f.platform.path("/etc/os-release")).unwrap();
     fs::remove_file(f.root.join("bin/uname")).unwrap();
@@ -557,7 +568,7 @@ fn cloud_provider_fallbacks_validate_headers_and_accept_standard_json_whitespace
 
 #[test]
 fn fallback_identity_uses_persistent_state_migrates_legacy_and_fails_on_unwritable_state() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.host();
     fs::remove_file(f.platform.path("/etc/machine-id")).unwrap();
     f.write(LEGACY_HOST_ID_PATH, "legacy-host-id\n");
@@ -570,8 +581,10 @@ fn fallback_identity_uses_persistent_state_migrates_legacy_and_fails_on_unwritab
         0o600
     );
     fs::remove_file(f.platform.path(LEGACY_HOST_ID_PATH)).unwrap();
+    f.restart();
     assert_eq!(f.platform.info().unwrap().machine_id, "legacy-host-id");
     fs::write(&state, "").unwrap();
+    f.restart();
     assert!(
         f.platform.info().is_err(),
         "empty identity must not silently rotate"
@@ -579,6 +592,7 @@ fn fallback_identity_uses_persistent_state_migrates_legacy_and_fails_on_unwritab
     fs::remove_file(&state).unwrap();
     fs::remove_dir(f.platform.path("/var/lib/aegis")).unwrap();
     f.write("/var/lib/aegis", "not a writable state directory");
+    f.restart();
     assert!(matches!(f.platform.info(), Err(PlatformError::Io(_))));
 }
 
