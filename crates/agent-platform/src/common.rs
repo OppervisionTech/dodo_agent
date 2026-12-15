@@ -690,6 +690,76 @@ fn is_empty_file(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
 }
 
+/// Creates `path` with `contents`, private to its owner, only if nothing is
+/// there yet: `false` means another writer got there first and the file was
+/// left as it is (HU306).
+pub fn publish_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<bool> {
+    Ok(publish_new_file(path, contents, SYSTEM_FILE_OPS)? == Published::Created)
+}
+
+/// The agent id persisted at `path`, generated on the first start. Concurrent
+/// first starts all get the one that was persisted. A file that is there but
+/// holds no usable id is an error, never a reason for a new one (HU306).
+pub fn read_or_create_agent_id(path: &str) -> PlatformResult<String> {
+    let path = std::path::Path::new(path);
+    if let Some(id) = read_agent_id(path)? {
+        return Ok(id);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    if publish_private_file(path, id.as_bytes())? {
+        tracing::info!(agent_id = %id, path = %path.display(), "generated new agent_id");
+        return Ok(id);
+    }
+    read_agent_id(path)?.ok_or_else(|| agent_id_error(path, "gone"))
+}
+
+fn read_agent_id(path: &std::path::Path) -> PlatformResult<Option<String>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Symlinks are followed, as before HU306. O_NONBLOCK: opening a FIFO
+    // without a writer would block forever.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let io_error = |error: std::io::Error| {
+        PlatformError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "reading agent id {}: {error}{}",
+                path.display(),
+                permission_hint(path, &error)
+            ),
+        ))
+    };
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(agent_id_error(path, "not a regular file"));
+    }
+    let bytes = read_bounded(file).map_err(io_error)?;
+    if bytes.len() as u64 > MAX_IDENTITY_FILE_BYTES {
+        return Err(agent_id_error(path, "too large"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| agent_id_error(path, "not UTF-8"))?;
+    match text.trim() {
+        "" => Err(agent_id_error(path, "empty")),
+        id if !is_valid_host_id(id) => Err(agent_id_error(path, "not a valid id")),
+        id => Ok(Some(id.to_string())),
+    }
+}
+
+fn agent_id_error(path: &std::path::Path, problem: &str) -> PlatformError {
+    PlatformError::Parse(format!(
+        "agent id file {} is {problem}: restore it; delete it only to register this agent again as a new one",
+        path.display()
+    ))
+}
+
 /// Outcome of [`publish_new_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Published {

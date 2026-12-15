@@ -487,26 +487,7 @@ fn set_log_level(handle: &LogLevelHandle, level: &str) -> Result<(), String> {
 }
 
 fn load_or_create_agent_id(path: &str) -> Result<String> {
-    // Try to read existing agent_id
-    if let Ok(id) = std::fs::read_to_string(path) {
-        let id = id.trim().to_string();
-        if !id.is_empty() {
-            return Ok(id);
-        }
-    }
-
-    // Generate new UUID v4
-    let id = uuid::Uuid::new_v4().to_string();
-
-    // Ensure parent directory exists
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    // Write to disk
-    std::fs::write(path, &id)?;
-    info!(agent_id = %id, path = path, "generated new agent_id");
-    Ok(id)
+    Ok(agent_platform::common::read_or_create_agent_id(path)?)
 }
 
 /// Build the collector for one config entry; `None` for an unknown name.
@@ -1734,6 +1715,29 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_first_starts_agree_on_one_agent_id() {
+        // HU306: each start used to write its own id over the other's.
+        for round in 0..50 {
+            let directory = test_network::Directory::new();
+            let path = directory.0.join("state/agent-id");
+            let barrier = std::sync::Barrier::new(8);
+            let ids: std::collections::HashSet<String> = std::thread::scope(|scope| {
+                let starts: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            load_or_create_agent_id(path.to_str().unwrap()).unwrap()
+                        })
+                    })
+                    .collect();
+                starts.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            assert_eq!(ids.len(), 1, "round {round}: {ids:?}");
+            assert!(ids.contains(&std::fs::read_to_string(&path).unwrap()));
+        }
+    }
+
+    #[test]
     fn identity_persists_and_acknowledged_rejections_are_counted_separately() {
         let directory = test_network::Directory::new();
         let path = directory.0.join("nested/agent-id");
@@ -1743,11 +1747,13 @@ mod tests {
             load_or_create_agent_id(path.to_str().unwrap()).unwrap(),
             first
         );
-        std::fs::write(&path, " \n").unwrap();
-        assert_ne!(
-            load_or_create_agent_id(path.to_str().unwrap()).unwrap(),
-            first
-        );
+        // HU306: an empty, invalid or non-UTF-8 file is an error and stays
+        // as it is; it is never replaced by a new identity.
+        for bad in [&b" \n"[..], b"two words", &[0xff, 0xfe], &[b'a'; 4096]] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(load_or_create_agent_id(path.to_str().unwrap()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
         assert!(load_or_create_agent_id(directory.0.to_str().unwrap()).is_err());
         assert!(matches!(
             agent_variant(),

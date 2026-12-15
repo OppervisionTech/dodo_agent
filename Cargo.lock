@@ -164,6 +164,7 @@ name = "agent-transport"
 version = "0.3.5"
 dependencies = [
  "agent-core",
+ "agent-platform",
  "anyhow",
  "base64 0.22.1",
  "h2",

@@ -111,10 +111,8 @@ fn generate_csr(agent_id: &str, existing_key: Option<&str>) -> Result<(String, S
     Ok((key_pem, csr_pem))
 }
 
-/// Writes CA cert, agent cert, and private key to `certs_dir`.
-/// The private key file is created with mode 0600 on Unix.
-fn write_private_file(path: &str, bytes: &[u8]) -> Result<()> {
-    let path = std::path::Path::new(path);
+/// The directory of `path`, created and private to the agent's user.
+fn private_parent(path: &std::path::Path) -> Result<&std::path::Path> {
     let parent = path.parent().context("state file requires parent")?;
     std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
@@ -122,6 +120,32 @@ fn write_private_file(path: &str, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(parent)
+}
+
+/// The enrolled private key, created once and never replaced by another one:
+/// concurrent starts sharing `certs_dir` all use the same key, so whichever
+/// certificate ends up on disk belongs to it (HU306).
+fn load_or_create_key(key_path: &str, agent_id: &str) -> Result<String> {
+    let path = std::path::Path::new(key_path);
+    let read = || std::fs::read_to_string(path);
+    match read() {
+        Ok(key) => return Ok(key),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("reading enrolled private key"),
+    }
+    let (key_pem, _) = generate_csr(agent_id, None).context("generating key pair")?;
+    private_parent(path)?;
+    if agent_platform::common::publish_private_file(path, key_pem.as_bytes())? {
+        return Ok(key_pem);
+    }
+    read().context("reading enrolled private key")
+}
+
+/// Replaces the file at `path` in one step, with mode 0600 on Unix.
+fn write_private_file(path: &str, bytes: &[u8]) -> Result<()> {
+    let path = std::path::Path::new(path);
+    let parent = private_parent(path)?;
     let tmp = parent.join(format!(
         ".state-{}-{}",
         std::process::id(),
@@ -143,6 +167,7 @@ fn write_private_file(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Writes the private key, the CA cert and the agent cert to `certs_dir`.
 fn write_certs(ca_pem: &str, cert_pem: &str, key_pem: &str, certs_dir: &str) -> Result<()> {
     // Key is stable across renewals; readers never observe a truncated file.
     write_private_file(&format!("{certs_dir}/agent-key.pem"), key_pem.as_bytes())?;
@@ -234,17 +259,11 @@ pub async fn enroll_if_needed(
     );
 
     let key_path = format!("{certs_dir}/agent-key.pem");
-    let existing_key = match std::fs::read_to_string(&key_path) {
-        Ok(key) => Some(key),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).context("reading enrolled private key"),
-    };
+    // Persisted before the request: retries after a crash must prove the
+    // same key.
+    let existing_key = load_or_create_key(&key_path, agent_id)?;
     let (key_pem, csr_pem) =
-        generate_csr(agent_id, existing_key.as_deref()).context("generating CSR")?;
-    // Persist before the request: retries after a crash must prove the same key.
-    if existing_key.is_none() {
-        write_private_file(&key_path, key_pem.as_bytes())?;
-    }
+        generate_csr(agent_id, Some(&existing_key)).context("generating CSR")?;
 
     let client = http_client(configured_ca_file().as_deref())?;
 
@@ -522,6 +541,31 @@ mod tests {
         let ca = Certificate::from_params(CertificateParams::default()).unwrap();
         std::fs::write(&path, ca.serialize_pem().unwrap()).unwrap();
         assert!(http_client(Some(&path)).is_ok());
+    }
+
+    #[test]
+    fn concurrent_first_starts_share_one_private_key() {
+        // HU306: each start used to write its own key over the other's, and
+        // the certificate on disk could belong to the key that was lost.
+        for round in 0..20 {
+            let directory = crate::test_network::Directory::new();
+            let path = directory.0.join("certs/agent-key.pem");
+            let path = path.to_str().unwrap();
+            let barrier = std::sync::Barrier::new(8);
+            let keys: std::collections::HashSet<String> = std::thread::scope(|scope| {
+                let starts: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            load_or_create_key(path, "agent").unwrap()
+                        })
+                    })
+                    .collect();
+                starts.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            assert_eq!(keys.len(), 1, "round {round}");
+            assert!(keys.contains(&std::fs::read_to_string(path).unwrap()));
+        }
     }
 
     #[tokio::test]

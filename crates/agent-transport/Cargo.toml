@@ -6,6 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 agent-core = { workspace = true }
+# Publishing the private key without replacing another writer's (HU306).
+agent-platform = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 prost = { workspace = true }
