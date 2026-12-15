@@ -137,11 +137,16 @@ async fn main() -> Result<()> {
     let cancel_token = CancellationToken::new();
 
     // Health probes: /healthz from now on, /readyz once startup completes.
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readiness = Arc::new(std::sync::atomic::AtomicU8::new(
+        health::Readiness::Starting as u8,
+    ));
+    // One listener for the whole run: polled during a refused boot, then below.
+    let shutdown = agent_core::wait_for_shutdown();
+    tokio::pin!(shutdown);
     if config.health.enabled {
         tokio::spawn(health::serve(
             config.health.listen.clone(),
-            ready.clone(),
+            readiness.clone(),
             cancel_token.clone(),
         ));
     }
@@ -248,7 +253,7 @@ async fn main() -> Result<()> {
             .and_then(|p| p.to_str())
             .unwrap_or("/var/lib/aegis/certs")
             .to_string();
-        enroll_with_retry(
+        if let Err(e) = enroll_with_retry(
             &config.enrollment_endpoint,
             &api_key,
             &agent_state.agent_id,
@@ -257,11 +262,46 @@ async fn main() -> Result<()> {
             &certs_dir,
             &agent_jwt,
         )
-        .await?;
+        .await
+        {
+            if !agent_transport::enrollment::is_refusal(&e) {
+                return Err(e);
+            }
+            // Exiting would only have the supervisor ask again every few
+            // seconds (HU307).
+            readiness.store(
+                health::Readiness::Refused as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            error!(
+                error = %e,
+                "enrollment refused: staying up without sending, asking again from every 30 s to every 15 min"
+            );
+            tokio::select! {
+                _ = enroll_after_refusal(
+                    &config.enrollment_endpoint,
+                    &api_key,
+                    &agent_state.agent_id,
+                    &agent_state.host_id,
+                    &config.tls.client_cert_path,
+                    &certs_dir,
+                    &agent_jwt,
+                    agent_transport::retry::REFUSAL_CURVE,
+                ) => {}
+                reason = &mut shutdown => {
+                    info!(reason = ?reason, "shutdown signal received while refused");
+                    cancel_token.cancel();
+                    return Ok(());
+                }
+            }
+        }
     }
 
     // Enrollment attempted and pipeline about to start: report ready.
-    ready.store(true, std::sync::atomic::Ordering::Relaxed);
+    readiness.store(
+        health::Readiness::Ready as u8,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     // Spawn batch consumer (transport layer)
     let transport_config = agent_transport::TransportConfig {
@@ -371,7 +411,7 @@ async fn main() -> Result<()> {
     };
 
     // Wait for shutdown signal
-    let shutdown_reason = agent_core::wait_for_shutdown().await;
+    let shutdown_reason = shutdown.await;
     info!(reason = ?shutdown_reason, "shutdown signal received");
 
     // Begin graceful shutdown sequence
@@ -951,6 +991,42 @@ async fn enroll_with_retry(
         }
     }
     anyhow::bail!("enrollment exhausted")
+}
+
+/// After a refused boot enrollment: asks again on `curve` until it is accepted.
+/// Any failure keeps waiting, so the process never exits from here (HU307).
+#[allow(clippy::too_many_arguments)]
+async fn enroll_after_refusal(
+    enrollment_endpoint: &str,
+    api_key: &str,
+    agent_id: &str,
+    host_id: &str,
+    client_cert_path: &str,
+    certs_dir: &str,
+    token: &agent_transport::SharedToken,
+    curve: agent_transport::retry::BackoffCurve,
+) {
+    let mut backoff = agent_transport::retry::Backoff::new(curve, agent_id);
+    loop {
+        let wait = backoff.next_wait();
+        tokio::time::sleep(wait).await;
+        match agent_transport::enrollment::enroll_if_needed(
+            enrollment_endpoint,
+            api_key,
+            agent_id,
+            host_id,
+            client_cert_path,
+            certs_dir,
+            token,
+        )
+        .await
+        {
+            Ok(()) => return,
+            Err(e) => {
+                warn!(error = %e, waited_s = wait.as_secs(), "still not enrolled; asking again later")
+            }
+        }
+    }
 }
 
 /// Keeps `token` populated with a live agent JWT for as long as the agent
@@ -2777,6 +2853,52 @@ mod tests {
             cancel,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_boot_enrollment_waits_and_asks_again_until_accepted() {
+        // HU307: the process used to exit, and systemd or Kubernetes started
+        // it again for ever, about 12 requests every 50 s.
+        let directory = test_network::Directory::new();
+        let certificate = rcgen::generate_simple_self_signed(vec!["agent".into()])
+            .unwrap()
+            .serialize_pem()
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let server = test_network::http(move |_| match seen.fetch_add(1, Ordering::SeqCst) {
+            0 => (409, b"agent identity conflict".to_vec()),
+            // Not a verdict: still no exit.
+            1 => (503, b"busy".to_vec()),
+            2 => (402, Vec::new()),
+            _ => (
+                200,
+                serde_json::to_vec(&serde_json::json!({"ca_cert_pem":certificate,
+                    "agent_cert_pem":certificate, "expires_at":"future"}))
+                .unwrap(),
+            ),
+        })
+        .await;
+        let certs = directory.0.join("certs");
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            enroll_after_refusal(
+                &format!("http://{}/v1/enroll", server.address),
+                "synthetic-key",
+                "agent",
+                "host",
+                certs.join("agent.pem").to_str().unwrap(),
+                certs.to_str().unwrap(),
+                &Default::default(),
+                curve(100, 400),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // 100 + 200 + 400 + 400 ms, each at least 80% of it.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(880));
     }
 
     /// Runs refresh_loop over scripted outcomes with paused time and returns
