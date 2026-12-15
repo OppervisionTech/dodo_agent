@@ -89,17 +89,36 @@ impl PortMemory {
 
     fn save(&self, path: Option<&PathBuf>) {
         let Some(path) = path else { return };
-        let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec(self).unwrap_or_default())?;
-            std::fs::rename(&tmp, path)
-        })();
-        if let Err(e) = result {
+        if let Err(e) = self.persist(path) {
             tracing::warn!(path = %path.display(), error = %e, "could not persist seen ports");
         }
+    }
+
+    /// Replaces the file in one step, through a temporary of this writer alone
+    /// that is synced first: no reader sees a torn file (HU306).
+    fn persist(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&serde_json::to_vec(self)?)?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 
     fn learning(&self, window: Duration) -> bool {
@@ -551,5 +570,27 @@ mod tests {
             "x"
         ));
         assert!(allow.should_alert(&mut mem, &key(9001), "x"));
+    }
+
+    #[test]
+    fn concurrent_saves_of_seen_ports_never_collide() {
+        // HU306: one temporary name shared by every writer.
+        let directory = std::env::temp_dir().join(format!("dodo-ports-{}", uuid::Uuid::new_v4()));
+        let path = directory.join("seen-ports.json");
+        let memory = PortMemory::load(None);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..100 {
+                        memory.persist(&path).unwrap();
+                    }
+                });
+            }
+        });
+        serde_json::from_slice::<PortMemory>(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
