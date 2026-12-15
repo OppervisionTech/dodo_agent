@@ -13,6 +13,18 @@ pub mod lite;
 #[path = "../../../tests/support/logs.rs"]
 mod test_logs;
 
+/// Held by every test that forks while another test may have an executable
+/// fixture open for writing: the child inherits that descriptor and the exec
+/// of the fixture fails with ETXTBSY (HU305).
+#[cfg(all(test, unix))]
+pub(crate) static FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(test, unix))]
+pub(crate) fn fork_lock() -> std::sync::MutexGuard<'static, ()> {
+    // A failed test poisons the lock; the next test still runs.
+    FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]

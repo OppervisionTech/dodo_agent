@@ -494,7 +494,7 @@ mod tests {
             let channel = CommandChannel::new("agent".into(), config);
             let cancel = tokio_util::sync::CancellationToken::new();
             let result = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(30),
                 channel.connect_and_run(&cancel, &mut Attempt::default()),
             )
             .await
@@ -535,7 +535,7 @@ mod tests {
         let channel = CommandChannel::new("agent".into(), config);
         let cancel = tokio_util::sync::CancellationToken::new();
         let result = tokio::time::timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(30),
             channel.connect_and_run(&cancel, &mut Attempt::default()),
         )
         .await

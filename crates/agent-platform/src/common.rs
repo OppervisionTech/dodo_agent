@@ -1657,10 +1657,13 @@ mod tests {
         let directory = fresh_directory("host-id-fifo");
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("host-id");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap();
+        let made = {
+            let _fork = crate::fork_lock();
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+        };
         assert!(made.success());
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader_path = path.clone();
@@ -1719,6 +1722,8 @@ mod tests {
         for round in 0..100 {
             let directory = fresh_directory("host-id-processes");
             let path = directory.join("host-id");
+            // Only the spawns fork; the children run without the lock.
+            let fork = crate::fork_lock();
             let mut children: Vec<_> = (0..2)
                 .map(|_| {
                     std::process::Command::new(&executable)
@@ -1737,6 +1742,7 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
+            drop(fork);
             let mut readers: Vec<_> = children
                 .iter_mut()
                 .map(|child| std::io::BufReader::new(child.stdout.take().unwrap()))
