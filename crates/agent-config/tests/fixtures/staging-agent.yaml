@@ -1,0 +1,66 @@
+# Cópia do agent.yaml do ConfigMap do staging (dodo_gitops, 2026-12-09), com os
+# hosts trocados por *.example.test. Fixture do teste de referência do parser (HU279).
+enrollment_endpoint: "https://api.stg.example.test:443/v1/enroll"
+
+endpoint:
+  address: "grpc.stg.example.test:443"
+  timeout_ms: 5000
+  retry_max: 3
+  retry_backoff_ms: 1000
+
+# Enrolled certs live on a hostPath so a pod restart does not re-enroll.
+tls:
+  enabled: true
+  verify_server: true
+  ca_cert_path: "/var/lib/aegis/certs/ca.pem"
+  client_cert_path: "/var/lib/aegis/certs/agent.pem"
+  client_key_path: "/var/lib/aegis/certs/agent-key.pem"
+
+buffer:
+  path: "/var/lib/aegis/buffer"
+  max_size_bytes: 67108864   # 64MB per node
+  flush_interval_ms: 5000
+  max_batch_size: 500
+
+logging:
+  level: "info"
+  output: "stdout"
+
+# Node-wide view: host metrics, cluster state and pod logs. OTLP stays in
+# app sidecars: the agent only listens for OTLP on 127.0.0.1.
+collectors:
+  - name: cpu
+    enabled: true
+    interval_seconds: 15
+  - name: memory
+    enabled: true
+    interval_seconds: 15
+  - name: disk
+    enabled: false
+  - name: network
+    enabled: false
+  - name: process
+    enabled: false
+  - name: kubernetes
+    enabled: true
+    interval_seconds: 30
+  - name: logs
+    enabled: true
+    interval_seconds: 5
+    parameters:
+      paths: "/host/var/log/pods/staging_*/*/*.log,/host/var/log/pods/kong_*/*/*.log,/host/var/log/pods/flux-system_*/*/*.log"
+      max_lines_per_sec: "500"
+  - name: heartbeat
+    enabled: true
+    interval_seconds: 30
+  # Hardware/OS/packages for the Hosts page.
+  - name: inventory
+    enabled: true
+    interval_seconds: 3600
+  - name: self_metrics
+    enabled: true
+    interval_seconds: 30
+  - name: otel
+    enabled: false
+  - name: security
+    enabled: false

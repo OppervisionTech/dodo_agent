@@ -37,6 +37,12 @@ const STATUS_SQL: &str =
 const MAX_CONNECTIONS_SQL: &str = "SELECT VARIABLE_NAME, VARIABLE_VALUE \
      FROM performance_schema.global_variables WHERE VARIABLE_NAME = 'max_connections'";
 /// Totals over every SQL statement type. SUM_TIMER_WAIT is in picoseconds.
+/// Top digests (already normalized by MySQL; sql_stats normalizes again).
+/// SUM_TIMER_WAIT is in picoseconds.
+const DIGESTS_SQL: &str = "SELECT DIGEST_TEXT, CAST(COUNT_STAR AS CHAR), \
+     CAST(SUM_TIMER_WAIT AS CHAR), CAST(SUM_ROWS_SENT + SUM_ROWS_AFFECTED AS CHAR) \
+     FROM performance_schema.events_statements_summary_by_digest \
+     WHERE DIGEST_TEXT IS NOT NULL ORDER BY SUM_TIMER_WAIT DESC LIMIT 300";
 const STATEMENTS_SQL: &str = "SELECT CAST(SUM(COUNT_STAR) AS CHAR), \
      CAST(SUM(SUM_TIMER_WAIT) AS CHAR), CAST(SUM(SUM_ERRORS) AS CHAR) \
      FROM performance_schema.events_statements_summary_global_by_event_name \
@@ -135,6 +141,7 @@ fn derive(cur: &Sample, prev: Option<(&Sample, f64)>) -> Vec<(&'static str, f64)
 struct State {
     conn: Option<Conn>,
     previous: Option<(Sample, Instant)>,
+    digests: crate::sql_stats::Tracker,
 }
 
 pub struct MysqlCollector {
@@ -223,10 +230,28 @@ impl MysqlCollector {
             ("host_id", self.host_id.as_str()),
             ("service", "mysql"),
         ];
-        Ok(metrics
+        let mut envelopes: Vec<Envelope> = metrics
             .into_iter()
             .map(|(name, v)| helpers::metric_envelope(name, v, &labels, "gauge"))
-            .collect())
+            .collect();
+
+        // Per-statement stats; without the grant the query fails and is skipped.
+        if let Some(conn) = state.conn.as_mut() {
+            let rows = tokio::time::timeout(
+                TIMEOUT,
+                conn.query::<(Option<String>, String, String, String), _>(DIGESTS_SQL),
+            )
+            .await;
+            if let Ok(Ok(rows)) = rows {
+                let num = |s: &str| s.parse::<f64>().ok();
+                let stats =
+                    crate::sql_stats::merge(rows.into_iter().filter_map(|(t, c, ps, r)| {
+                        Some((t?, num(&c)?, num(&ps)? / 1e9, num(&r)?))
+                    }));
+                envelopes.extend(state.digests.observe("mysql", &self.host_id, stats));
+            }
+        }
+        Ok(envelopes)
     }
 }
 

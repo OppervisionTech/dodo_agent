@@ -7,6 +7,7 @@
 pub mod client_config;
 pub mod delta;
 pub mod helpers;
+pub mod sql_stats;
 
 pub mod certs;
 pub mod cpu;
@@ -22,6 +23,8 @@ pub mod otel;
 pub mod process;
 pub mod security;
 pub mod self_metrics;
+#[cfg(test)]
+mod test_platform;
 
 // Feature-gated collectors (HU260-263)
 #[cfg(feature = "docker")]
@@ -40,6 +43,10 @@ pub mod nginx;
 pub mod postgres;
 #[cfg(feature = "redis-collector")]
 pub mod redis_collector;
+
+#[cfg(test)]
+#[path = "../../../tests/support/logs.rs"]
+mod test_logs;
 
 // Re-export collector structs for convenient access
 pub use certs::CertsCollector;

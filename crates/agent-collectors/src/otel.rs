@@ -899,6 +899,43 @@ mod hex {
 // gRPC server (tonic)
 // ---------------------------------------------------------------------------
 
+/// Bind `addr`, retrying while the port is taken: on a hot reload the new OTLP
+/// servers start before the old ones let the port go (HU280). Retries until
+/// `cancel` fires, backing off up to 1 s, and warns once if the port stays
+/// taken past a few seconds (another process may own it).
+#[cfg(feature = "otel")]
+async fn bind_with_retry(
+    addr: std::net::SocketAddr,
+    cancel: CancellationToken,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let mut pause = std::time::Duration::from_millis(50);
+    let mut waited = std::time::Duration::ZERO;
+    let mut warned = false;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if !warned && waited >= std::time::Duration::from_secs(5) {
+                    warn!(addr = %addr, "OTLP port still in use; retrying until it is free");
+                    warned = true;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "cancelled while waiting for the port",
+                        ));
+                    }
+                    _ = tokio::time::sleep(pause) => {}
+                }
+                waited += pause;
+                pause = (pause * 2).min(std::time::Duration::from_secs(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(feature = "otel")]
 mod grpc_server {
     use super::*;
@@ -927,7 +964,7 @@ mod grpc_server {
         });
 
         // Use raw hyper to handle gRPC (simpler than building full tonic services)
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = super::bind_with_retry(addr, cancel.clone()).await?;
         info!(addr = %addr, "OTEL gRPC listener started");
 
         loop {
@@ -1165,7 +1202,7 @@ mod http_server {
             .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
             .with_state(shared);
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = super::bind_with_retry(addr, cancel.clone()).await?;
         info!(addr = %addr, "OTEL HTTP listener started");
 
         axum::serve(listener, app)
@@ -1574,6 +1611,37 @@ impl Drop for OtelCollector {
 mod tests {
     use super::*;
     use crate::helpers::{log_level, LogPayload, MetricPayload, MetricType};
+
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn listener_bind_waits_for_the_previous_owner_to_release_the_port() {
+        // HU280: on a hot reload the new OTLP servers start before the old
+        // ones stop, so the port is briefly taken.
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = first.local_addr().expect("addr");
+        let waiting = tokio::spawn(bind_with_retry(addr, CancellationToken::new()));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "must wait while the port is taken");
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+            .await
+            .expect("bound in time")
+            .expect("join")
+            .expect("bound");
+        assert_eq!(second.local_addr().expect("addr"), addr);
+
+        // Cancellation ends the wait with an error.
+        let cancel = CancellationToken::new();
+        let waiting = tokio::spawn(bind_with_retry(addr, cancel.clone()));
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("stops when cancelled")
+            .expect("join");
+        assert!(result.is_err());
+    }
     use prost::Message;
 
     fn shared(capacity: usize, rate: u64) -> (OtelShared, mpsc::Receiver<Envelope>) {

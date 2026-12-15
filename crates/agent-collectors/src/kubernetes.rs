@@ -22,7 +22,6 @@
 //!   server's certificate is verified against that CA (no system roots).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,8 +32,13 @@ use serde_json::{json, Value};
 use crate::kubernetes_state;
 
 const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
-/// Pod/node resource metrics every Nth tick (15s ticks → once a minute).
-const RESOURCES_EVERY: u64 = 4;
+/// Pod/node resources and cluster state go out once a minute by the clock,
+/// whatever the pass interval; from a minute up, on every pass (HU286 D5).
+const RESOURCES_EVERY: Duration = Duration::from_secs(60);
+/// A pass this close to the minute counts. The clock is the start of the
+/// pass (HU286 review I2), so this only covers the tick's imprecision: a pass
+/// starts on its tick give or take the timer and the runtime's scheduling.
+const RESOURCES_SLACK: Duration = Duration::from_secs(1);
 const WORKLOAD_KINDS: [(&str, &str); 3] = [
     ("Deployment", "/apis/apps/v1/deployments?limit=500"),
     ("StatefulSet", "/apis/apps/v1/statefulsets?limit=500"),
@@ -131,7 +135,9 @@ pub struct KubernetesCollector {
     workloads: Mutex<Option<HashMap<String, WorkloadState>>>,
     /// Pods and container restart counts seen in the last scan of this node.
     pods: Mutex<Option<PodLifecycle>>,
-    ticks: AtomicU64,
+    /// When the resources block last went out (tokio clock, so tests can
+    /// drive it); None until the first pass.
+    resources_sent: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl KubernetesCollector {
@@ -174,13 +180,33 @@ impl KubernetesCollector {
             api,
             workloads: Mutex::new(None),
             pods: Mutex::new(None),
-            ticks: AtomicU64::new(0),
+            resources_sent: Mutex::new(None),
         }
     }
 
     /// Whether the agent detected a Kubernetes environment.
     pub fn is_kubernetes(&self) -> bool {
         self.in_kubernetes
+    }
+
+    /// Whether the pass that started at `now` sends the pod/node resources
+    /// and the cluster state: the first pass, then once [`RESOURCES_EVERY`]
+    /// has gone by. `now` is the start of the pass, read before the workload
+    /// scan, whose latency varies (HU286 review I2).
+    fn resources_due(&self, now: tokio::time::Instant) -> bool {
+        let mut sent = match self.resources_sent.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let due = sent.map_or(true, |at| {
+            now.saturating_duration_since(at)
+                .saturating_add(RESOURCES_SLACK)
+                >= RESOURCES_EVERY
+        });
+        if due {
+            *sent = Some(now);
+        }
+        due
     }
 
     async fn scan_workloads(&self, api: &K8sApi) -> Vec<Envelope> {
@@ -334,6 +360,8 @@ impl Collector for KubernetesCollector {
         Box<dyn std::future::Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>,
     > {
         Box::pin(async move {
+            // The pass starts here: the resources block goes by this instant.
+            let started = tokio::time::Instant::now();
             if !self.in_kubernetes {
                 // Not in K8s — silently return empty (not an error).
                 return Ok(Vec::new());
@@ -359,8 +387,7 @@ impl Collector for KubernetesCollector {
             };
             envelopes.extend(self.scan_workloads(api).await);
 
-            let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
-            if tick % RESOURCES_EVERY == 0 {
+            if self.resources_due(started) {
                 envelopes.extend(self.scan_state(api).await);
                 if let Some(node) = self.node_name.as_deref() {
                     envelopes.extend(self.scan_resources(api, node).await);
@@ -946,6 +973,160 @@ mod tests {
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new());
         let collector = KubernetesCollector::new(platform);
         assert_eq!(collector.name(), "kubernetes");
+    }
+
+    fn mock_collector() -> KubernetesCollector {
+        KubernetesCollector::new(Arc::new(MockPlatform::new()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_go_out_once_a_minute_at_any_interval() {
+        // HU286 AC6, D5: the block follows the clock, not the pass count.
+        for interval in [15, 30] {
+            let collector = mock_collector();
+            let start = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            while start.elapsed() < Duration::from_secs(300) {
+                if collector.resources_due(tokio::time::Instant::now()) {
+                    sent.push(start.elapsed().as_secs());
+                }
+                tokio::time::advance(Duration::from_secs(interval)).await;
+            }
+            assert_eq!(sent, [0, 60, 120, 180, 240], "passes of {interval} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_go_out_every_pass_from_a_minute_up() {
+        let collector = mock_collector();
+        for pass in 0..3 {
+            assert!(
+                collector.resources_due(tokio::time::Instant::now()),
+                "pass {pass} of 90 s"
+            );
+            tokio::time::advance(Duration::from_secs(90)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_a_hair_before_the_minute_still_counts() {
+        // One second of slack for the tick's imprecision: a pass starts on
+        // its tick give or take the timer and the runtime's scheduling.
+        let collector = mock_collector();
+        assert!(collector.resources_due(tokio::time::Instant::now()));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            !collector.resources_due(tokio::time::Instant::now()),
+            "30 s"
+        );
+        tokio::time::advance(Duration::from_millis(29_600)).await;
+        assert!(
+            collector.resources_due(tokio::time::Instant::now()),
+            "59.6 s"
+        );
+        tokio::time::advance(Duration::from_secs(58)).await;
+        assert!(
+            !collector.resources_due(tokio::time::Instant::now()),
+            "58 s"
+        );
+    }
+
+    /// A minimal HTTP/1.1 stand-in for the kube-apiserver: every GET gets an
+    /// empty list. The first request after `delay` is set waits that long,
+    /// and every path is recorded.
+    struct FakeApi {
+        base: String,
+        delay: Arc<Mutex<Duration>>,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn fake_api() -> FakeApi {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let delay = Arc::new(Mutex::new(Duration::ZERO));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let (d, p) = (delay.clone(), paths.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (d, p) = (d.clone(), p.clone());
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&pending[..end]).to_string();
+                            pending.drain(..end + 4);
+                            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                            p.lock().unwrap().push(path);
+                            let wait = std::mem::take(&mut *d.lock().unwrap());
+                            tokio::time::sleep(wait).await;
+                            let body = r#"{"items":[]}"#;
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if socket.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        FakeApi { base, delay, paths }
+    }
+
+    /// A collector in a fake cluster: no reporter election (no namespace or
+    /// pod), and a node, so the resources block asks for that node.
+    fn fake_cluster_collector(api: &FakeApi) -> KubernetesCollector {
+        let mut collector = mock_collector();
+        collector.in_kubernetes = true;
+        collector.namespace = None;
+        collector.pod_name = None;
+        collector.node_name = Some("node-1".into());
+        collector.api = Some(K8sApi {
+            base: api.base.clone(),
+            token: String::new(),
+            client: reqwest::Client::new(),
+        });
+        collector
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_follow_the_pass_start_whatever_the_scan_latency() {
+        // HU286 review I2: the block's clock is the start of the pass. The
+        // workload scan comes first and its latency varies: a first pass
+        // 2.2 s slower than the next ones made the minute's pass miss the
+        // block (15 s: 0, 75, 135 s).
+        for interval in [15u64, 30, 60] {
+            let api = fake_api().await;
+            let collector = fake_cluster_collector(&api);
+            let start = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            for k in 0..=(300 / interval) {
+                tokio::time::sleep_until(start + Duration::from_secs(interval * k)).await;
+                let latency = if k == 0 { 2_500 } else { 300 };
+                *api.delay.lock().unwrap() = Duration::from_millis(latency);
+                let before = api.paths.lock().unwrap().len();
+                collector.collect().await.unwrap();
+                let paths = api.paths.lock().unwrap();
+                if paths[before..].iter().any(|p| p == "/api/v1/nodes/node-1") {
+                    sent.push(interval * k);
+                }
+            }
+            assert_eq!(sent, [0, 60, 120, 180, 240, 300], "passes of {interval} s");
+        }
     }
 
     #[test]

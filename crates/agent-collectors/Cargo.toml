@@ -54,3 +54,5 @@ mysql_async = { workspace = true, optional = true }
 [dev-dependencies]
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+# Log capture in tests, tests/support/logs.rs (HU300).
+tracing-subscriber = { workspace = true }

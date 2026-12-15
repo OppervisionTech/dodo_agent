@@ -37,6 +37,11 @@ labels: {}
 
 redaction_patterns: []
 
+# interval_seconds is optional: without it a collector runs at its own
+# default. Each collector accepts a range (for example cpu 1-3600, logs 1-60,
+# heartbeat 10-30, kubernetes 15-300, otel only 1); a value outside it is a
+# validation error and the config is refused. A change applies without a
+# restart, except on security. Ranges: crates/agent-config/src/intervals.rs.
 collectors:
   - name: cpu
     enabled: true
@@ -70,6 +75,10 @@ collectors:
     parameters:
       scan_paths: "/etc/ssl/certs,/etc/pki/tls/certs"
 
+  # max_lines_per_sec (default 10000) holds per second of elapsed time, and a
+  # pass never takes more than 100000 lines: the effective limit is the lower
+  # of max_lines_per_sec and 100000 / interval_seconds. At 10000 lines/s, an
+  # interval above 10 s drops lines below max_lines_per_sec.
   - name: logs
     enabled: true
     interval_seconds: 1

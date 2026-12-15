@@ -1,0 +1,168 @@
+{
+  "agent_id_path": "/var/lib/aegis/agent_id",
+  "buffer": {
+    "flush_interval_ms": 5000,
+    "max_batch_size": 200,
+    "max_size_bytes": 536870912,
+    "path": "/var/lib/aegis/buffer"
+  },
+  "collectors": [
+    {
+      "enabled": true,
+      "interval_seconds": 5,
+      "name": "cpu",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 5,
+      "name": "memory",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "disk",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 5,
+      "name": "network",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "process",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 15,
+      "name": "security",
+      "parameters": {
+        "monitored_files": "/etc/passwd,/etc/shadow,/etc/sudoers,/etc/ssh/sshd_config"
+      }
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 3600,
+      "name": "certs",
+      "parameters": {
+        "scan_paths": "/etc/ssl/certs,/etc/pki/tls/certs"
+      }
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 1,
+      "name": "logs",
+      "parameters": {
+        "max_line_bytes": "16384",
+        "paths": "/var/log/syslog,/var/log/messages"
+      }
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 1,
+      "name": "otel",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "kubernetes",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 3600,
+      "name": "inventory",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 30,
+      "name": "self_metrics",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 30,
+      "name": "heartbeat",
+      "parameters": {}
+    },
+    {
+      "enabled": true,
+      "interval_seconds": 10,
+      "name": "docker",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "postgres",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "mongodb",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 10,
+      "name": "redis",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "nginx",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 15,
+      "name": "mysql",
+      "parameters": {}
+    },
+    {
+      "enabled": false,
+      "interval_seconds": 30,
+      "name": "kafka",
+      "parameters": {}
+    }
+  ],
+  "config_pull_interval_seconds": 60,
+  "endpoint": {
+    "address": "grpc.example.test:443",
+    "retry_backoff_ms": 1000,
+    "retry_max": 3,
+    "timeout_ms": 15000
+  },
+  "enrollment_endpoint": "https://api.example.test/v1/enroll",
+  "env": null,
+  "health": {
+    "enabled": true,
+    "listen": "127.0.0.1:9090"
+  },
+  "labels": {
+    "environment": "production"
+  },
+  "logging": {
+    "file_path": "",
+    "level": "info",
+    "output": "stdout"
+  },
+  "redaction_patterns": [],
+  "tls": {
+    "ca_cert_path": "/var/lib/aegis/certs/ca.pem",
+    "client_cert_path": "/var/lib/aegis/certs/agent.pem",
+    "client_key_path": "/var/lib/aegis/certs/agent-key.pem",
+    "enabled": true,
+    "verify_server": true
+  },
+  "version": null
+}
