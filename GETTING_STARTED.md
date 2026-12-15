@@ -310,6 +310,8 @@ sudo systemctl reload aegis-agent
 ls -lh /var/lib/aegis/buffer/
 
 # Desinstalar completamente
+# Antes: no dashboard, em Configurações → API keys, revogue o agent. Desinstalar
+# não avisa o servidor, e o host continua contando no plano até ser revogado.
 sudo systemctl stop aegis-agent && sudo systemctl disable aegis-agent
 sudo rm -rf /etc/aegis /var/lib/aegis /var/log/aegis /usr/local/bin/aegis-agent
 sudo rm /etc/systemd/system/aegis-agent.service && sudo systemctl daemon-reload
