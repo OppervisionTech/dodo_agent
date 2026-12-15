@@ -3,6 +3,7 @@
 //! Connects on startup, reconnects with exponential backoff on failure.
 //! Reads AgentCommand from server, dispatches to CommandExecutor, sends results back.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ pub struct CommandChannel {
     agent_id: String,
     config: TransportConfig,
     executor: Arc<CommandExecutor>,
+    /// How often the open stream checks whether the agent JWT was renewed.
+    token_check: Duration,
 }
 
 /// Normal reconnect backoff: 1 s, doubling up to 60 s.
@@ -192,6 +195,144 @@ mod tests {
     use super::*;
     use prost::Message;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The `authorization` of each stream and the messages it sent, recorded
+    /// once the client half-closes. Like the ingestor, it sends headers only
+    /// with a command: here one, on the first stream.
+    type Streams = Arc<std::sync::Mutex<Vec<(String, Vec<AgentCommandResult>)>>>;
+
+    async fn command_server() -> (String, Streams, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let ended: Streams = Default::default();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (streams, count) = (ended.clone(), opened.clone());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (streams, count) = (streams.clone(), count.clone());
+                tokio::spawn(async move {
+                    let mut connection = h2::server::handshake(socket).await.unwrap();
+                    while let Some(Ok((request, mut response))) = connection.accept().await {
+                        let (streams, count) = (streams.clone(), count.clone());
+                        tokio::spawn(async move {
+                            let (parts, mut body) = request.into_parts();
+                            let token = parts.headers["authorization"].to_str().unwrap().into();
+                            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                            let headers = http::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let mut reply = None;
+                            if first {
+                                let command = agent_transport::proto::AgentCommand {
+                                    command_id: "command".into(),
+                                    ..Default::default()
+                                }
+                                .encode_to_vec();
+                                let mut frame = vec![0];
+                                frame.extend_from_slice(&(command.len() as u32).to_be_bytes());
+                                frame.extend_from_slice(&command);
+                                let mut stream =
+                                    response.send_response(headers.clone(), false).unwrap();
+                                stream.send_data(frame.into(), false).unwrap();
+                                reply = Some(stream);
+                            }
+                            let mut data = Vec::new();
+                            while let Some(Ok(bytes)) = body.data().await {
+                                data.extend_from_slice(&bytes);
+                                let _ = body.flow_control().release_capacity(bytes.len());
+                            }
+                            let mut messages = Vec::new();
+                            let mut rest = &data[..];
+                            while rest.len() >= 5 {
+                                let end =
+                                    5 + u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+                                messages.push(AgentCommandResult::decode(&rest[5..end]).unwrap());
+                                rest = &rest[end..];
+                            }
+                            streams.lock().unwrap().push((token, messages));
+                            let mut reply = reply
+                                .unwrap_or_else(|| response.send_response(headers, false).unwrap());
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            let _ = reply.send_trailers(trailers);
+                        });
+                    }
+                });
+            }
+        });
+        (address, ended, opened)
+    }
+
+    async fn until(mut condition: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_renewed_token_reopens_the_stream_after_the_results_are_sent() {
+        // HU311: the stream kept the token it was opened with, so commands
+        // stopped working once that token expired.
+        let (address, ended, opened) = command_server().await;
+        let config = TransportConfig {
+            endpoint_address: address,
+            tls_enabled: false,
+            ..Default::default()
+        };
+        let token = config.agent_jwt.clone();
+        *token.write().unwrap() = Some("first".into());
+        let mut channel = CommandChannel::new("agent".into(), config);
+        channel.token_check = Duration::from_millis(20);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(channel.run(cancel.clone()));
+        assert!(until(|| opened.load(Ordering::SeqCst) == 1).await);
+        // Time for the command to arrive and be answered; the same token
+        // keeps the stream open.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(ended.lock().unwrap().is_empty());
+
+        *token.write().unwrap() = Some("second".into());
+        assert!(
+            until(|| opened.load(Ordering::SeqCst) == 2).await,
+            "the stream was not reopened"
+        );
+        *token.write().unwrap() = Some("third".into());
+        assert!(until(|| ended.lock().unwrap().len() == 2).await);
+        cancel.cancel();
+        task.await.unwrap();
+
+        let ended = ended.lock().unwrap();
+        assert_eq!(ended[0].0, "Bearer first");
+        let answered: Vec<_> = ended[0].1.iter().map(|m| m.command_id.as_str()).collect();
+        assert_eq!(answered, ["", "command"], "registration, then the result");
+        assert_eq!(ended[1].0, "Bearer second");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_is_not_reopened_while_a_command_runs() {
+        let token = agent_transport::SharedToken::default();
+        *token.write().unwrap() = Some("second".into());
+        let used = Some("first".to_string());
+        let running = AtomicUsize::new(1);
+        let renewed = token_renewed(&token, &used, &running, Duration::from_secs(1));
+        tokio::pin!(renewed);
+        let hour = Duration::from_secs(3600);
+        assert!(tokio::time::timeout(hour, &mut renewed).await.is_err());
+        running.store(0, Ordering::SeqCst);
+        assert!(tokio::time::timeout(hour, &mut renewed).await.is_ok());
+
+        // A token that was not renewed (same, or gone) never reopens it.
+        for current in [Some("first".to_string()), None] {
+            *token.write().unwrap() = current;
+            let idle = token_renewed(&token, &used, &running, Duration::from_secs(1));
+            assert!(tokio::time::timeout(hour, idle).await.is_err());
+        }
+    }
 
     #[test]
     fn reconnects_follow_the_refusal_curve_only_while_refused() {
@@ -626,6 +767,7 @@ impl CommandChannel {
             agent_id,
             config,
             executor: Arc::new(CommandExecutor::default()),
+            token_check: Duration::from_secs(1),
         }
     }
 
@@ -702,73 +844,134 @@ impl CommandChannel {
             .map_err(|_| CommandError::Transport("result channel closed".into()))?;
 
         let outbound = ReceiverStream::new(result_rx);
+        // Taking the sender half-closes the stream once the results in
+        // flight are sent (HU311).
+        let results = std::sync::Mutex::new(Some(result_tx));
+        let running = Arc::new(AtomicUsize::new(0));
+        let used = current_token(&self.config.agent_jwt);
         let mut request = tonic::Request::new(outbound);
         agent_transport::attach_auth_metadata(&mut request, &self.config);
 
-        attempt.asked = Some(tokio::time::Instant::now());
-        let response = client
-            .command_stream(request)
-            .await
-            .map_err(|status| stream_error(&status, false))?;
+        let serve = async {
+            attempt.asked = Some(tokio::time::Instant::now());
+            let response = client
+                .command_stream(request)
+                .await
+                .map_err(|status| stream_error(&status, false))?;
 
-        // gRPC headers: the server accepted this agent, so the caller ends a
-        // refusal and resets the backoff (HU285 review I3). A gateway's HTTP
-        // error also gets here, without them; its status comes with the
-        // first message.
-        attempt.answered = answered_by_grpc(response.metadata());
-        if attempt.answered {
-            info!(agent_id = %self.agent_id, "CommandStream established");
-        }
-        let mut inbound = response.into_inner();
+            // gRPC headers: the server accepted this agent, so the caller ends a
+            // refusal and resets the backoff (HU285 review I3). A gateway's HTTP
+            // error also gets here, without them; its status comes with the
+            // first message.
+            attempt.answered = answered_by_grpc(response.metadata());
+            if attempt.answered {
+                info!(agent_id = %self.agent_id, "CommandStream established");
+            }
+            let mut inbound = response.into_inner();
 
-        let mut delivered = false;
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
-                result = inbound.message() => {
-                    match result {
-                        Ok(Some(cmd)) => {
-                            delivered = true;
-                            let agent_id = self.agent_id.clone();
-                            let executor = self.executor.clone();
-                            let tx = result_tx.clone();
+            let mut delivered = false;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    result = inbound.message() => {
+                        match result {
+                            Ok(Some(cmd)) => {
+                                delivered = true;
+                                let Some(tx) = results.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                                    warn!(command_id = %cmd.command_id, "command arrived while the CommandStream was reopening: not executed");
+                                    continue;
+                                };
+                                let guard = Running::new(running.clone());
+                                let agent_id = self.agent_id.clone();
+                                let executor = self.executor.clone();
 
-                            tokio::spawn(async move {
-                                let command_id = cmd.command_id.clone();
-                                let timeout_s = cmd.timeout_s;
+                                tokio::spawn(async move {
+                                    let command_id = cmd.command_id.clone();
+                                    let timeout_s = cmd.timeout_s;
 
-                                let (success, output, error) = if let Some(ref payload) = cmd.payload {
-                                    match executor.execute(payload, timeout_s).await {
-                                        Ok(out) => (true, out, String::new()),
-                                        Err(e) => (false, String::new(), e.to_string()),
+                                    let (success, output, error) = if let Some(ref payload) = cmd.payload {
+                                        match executor.execute(payload, timeout_s).await {
+                                            Ok(out) => (true, out, String::new()),
+                                            Err(e) => (false, String::new(), e.to_string()),
+                                        }
+                                    } else {
+                                        (false, String::new(), "no command payload".into())
+                                    };
+
+                                    let result = AgentCommandResult {
+                                        command_id,
+                                        agent_id,
+                                        success,
+                                        output,
+                                        error,
+                                    };
+
+                                    if let Err(e) = tx.send(result).await {
+                                        error!(error = %e, "failed to send command result");
                                     }
-                                } else {
-                                    (false, String::new(), "no command payload".into())
-                                };
-
-                                let result = AgentCommandResult {
-                                    command_id,
-                                    agent_id,
-                                    success,
-                                    output,
-                                    error,
-                                };
-
-                                if let Err(e) = tx.send(result).await {
-                                    error!(error = %e, "failed to send command result");
-                                }
-                            });
-                        }
-                        Ok(None) => {
-                            info!(agent_id = %self.agent_id, "CommandStream server closed");
-                            return Ok(());
-                        }
-                        Err(status) => {
-                            return Err(stream_error(&status, delivered));
+                                    drop(guard);
+                                });
+                            }
+                            Ok(None) => {
+                                info!(agent_id = %self.agent_id, "CommandStream server closed");
+                                return Ok(());
+                            }
+                            Err(status) => {
+                                return Err(stream_error(&status, delivered));
+                            }
                         }
                     }
                 }
             }
+        };
+        // The stream keeps the token it was opened with, and the ingestor
+        // checks it on every command and result: reopen once it is renewed.
+        let reopen = async {
+            token_renewed(&self.config.agent_jwt, &used, &running, self.token_check).await;
+            info!(agent_id = %self.agent_id, "agent token renewed: reopening CommandStream");
+            results.lock().unwrap_or_else(|e| e.into_inner()).take();
+            std::future::pending().await
+        };
+        tokio::select! {
+            result = serve => result,
+            never = reopen => never,
         }
+    }
+}
+
+fn current_token(token: &agent_transport::SharedToken) -> Option<String> {
+    token.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Completes once there is a token other than `used` and no command is
+/// running, so no result is left to go out on the old stream.
+async fn token_renewed(
+    token: &agent_transport::SharedToken,
+    used: &Option<String>,
+    running: &AtomicUsize,
+    check: Duration,
+) {
+    loop {
+        tokio::time::sleep(check).await;
+        let current = current_token(token);
+        if current.is_some() && current != *used && running.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+    }
+}
+
+/// Counts a command as running until dropped, also if its task panics.
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
