@@ -263,7 +263,7 @@ pub async fn enroll_if_needed(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        bail!("enrollment endpoint returned {status}");
+        return Err(EnrollRejected(status).into());
     }
 
     let enroll: EnrollResponse = resp.json().await.context("decoding enrollment response")?;
@@ -289,6 +289,20 @@ pub async fn enroll_if_needed(
     }
 
     Ok(())
+}
+
+/// The enrollment endpoint answered with a non-success status.
+#[derive(Debug, thiserror::Error)]
+#[error("enrollment endpoint returned {0}")]
+pub struct EnrollRejected(pub reqwest::StatusCode);
+
+/// Whether an [`enroll_if_needed`] failure is the server refusing this agent or
+/// its key: invalid key (401), limit reached (402), not allowed (403) or
+/// identity conflict (409). Asking again soon does not change it (HU307).
+pub fn is_refusal(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<EnrollRejected>()
+        .is_some_and(|rejected| matches!(rejected.0.as_u16(), 401 | 402 | 403 | 409))
 }
 
 /// Why a token refresh produced no JWT (HU285 D6).
@@ -522,6 +536,37 @@ mod tests {
         let ca = Certificate::from_params(CertificateParams::default()).unwrap();
         std::fs::write(&path, ca.serialize_pem().unwrap()).unwrap();
         assert!(http_client(Some(&path)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refused_enrollment_is_told_apart_by_its_status() {
+        // HU307: only an answer about this agent or its key is a refusal.
+        for (status, refused) in [
+            (401u16, true),
+            (402, true),
+            (403, true),
+            (409, true),
+            (400, false),
+            (429, false),
+            (500, false),
+            (503, false),
+        ] {
+            let directory = crate::test_network::Directory::new();
+            let server = crate::test_network::http(move |_| (status, Vec::new())).await;
+            let certs = directory.0.join("certs");
+            let error = enroll_if_needed(
+                &format!("http://{}/v1/enroll", server.address),
+                "synthetic-key",
+                "agent",
+                "host",
+                certs.join("agent.pem").to_str().unwrap(),
+                certs.to_str().unwrap(),
+                &Default::default(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(is_refusal(&error), refused, "{status}: {error}");
+        }
     }
 
     #[tokio::test]
