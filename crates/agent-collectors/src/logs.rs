@@ -655,7 +655,7 @@ mod tests {
         let file = dir.join("var/log/pods/staging_api-1_uid9/api/0.log");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "ERROR boom\n").unwrap();
-        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let platform = Arc::<dyn Platform>::from(agent_platform::create_platform());
         let collector = LogsCollector::new(platform, vec![file.display().to_string()], None);
         let envelopes = collector.collect().await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -689,7 +689,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("app.log");
         std::fs::write(&file, "").unwrap();
-        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let platform = Arc::<dyn Platform>::from(agent_platform::create_platform());
         let collector = LogsCollector::new(platform, vec![file.display().to_string()], Some(rate));
         (dir, collector)
     }
@@ -753,7 +753,7 @@ mod tests {
         for file in &files {
             std::fs::write(file, "").unwrap();
         }
-        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let platform = Arc::<dyn Platform>::from(agent_platform::create_platform());
         let paths = files.iter().map(|f| f.display().to_string()).collect();
         let collector = LogsCollector::new(platform, paths, Some(500));
         collector.collect().await.unwrap();

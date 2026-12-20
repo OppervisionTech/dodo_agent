@@ -501,7 +501,8 @@ mod tests {
         // line break included), without one (trailers only), or an HTTP 403
         // with no gRPC status at all is a refusal, sent once.
         use crate::test_network::Reply;
-        let cases: [(fn() -> Reply, &str); 3] = [
+        type Case = (fn() -> Reply, &'static str);
+        let cases: [Case; 3] = [
             (
                 || Reply::Grpc {
                     status: 7,

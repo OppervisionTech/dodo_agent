@@ -33,6 +33,108 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
+/// Build a tonic Channel for connecting to the ingestor.
+///
+/// When TLS is enabled (production), uses mTLS with PEM certificates.
+/// When TLS is disabled (local dev), uses plaintext gRPC.
+pub async fn build_grpc_channel(
+    config: &TransportConfig,
+) -> TransportResult<tonic::transport::Channel> {
+    if !config.tls_enabled {
+        // Plaintext gRPC for local development
+        let mut endpoint =
+            tonic::transport::Channel::from_shared(format!("http://{}", config.endpoint_address))
+                .map_err(|e| TransportError::Connection(format!("invalid endpoint: {e}")))?
+                .keep_alive_timeout(std::time::Duration::from_secs(30))
+                .http2_keep_alive_interval(std::time::Duration::from_secs(30));
+        if config.timeout_ms > 0 {
+            endpoint = endpoint.timeout(std::time::Duration::from_millis(config.timeout_ms as u64));
+        }
+        // tonic applies connect_timeout to the TCP connect only; connect()
+        // below bounds the whole connect (HU281).
+        endpoint = endpoint.connect_timeout(CONNECT_DEADLINE);
+
+        return connect(endpoint, &config.endpoint_address).await;
+    }
+
+    // mTLS for production (via Kong)
+    //
+    // Kong's server certificate is a normal publicly-issued one (Let's
+    // Encrypt), verified against the OS/Mozilla root store — NOT against
+    // `ca_cert_path`, which is the AegisOps internal CA that *issues this
+    // agent's own client certificate* (so Kong can verify us), unrelated to
+    // verifying Kong's server cert. tonic only trusts what you explicitly
+    // add: without `.with_native_roots()`, the connection had exactly one
+    // trusted issuer (the internal CA), so Kong's real cert could never
+    // validate — every gRPC connect failed here, silently, with no TLS
+    // alert (confirmed live: curl using the system trust store connected
+    // fine against the same host/cert every time; this channel never did).
+    let mut tls = tonic::transport::ClientTlsConfig::new().with_native_roots();
+
+    // Internal AegisOps CA — kept as an additional trusted issuer (harmless,
+    // and covers the case Kong ever sits behind a private CA instead), but
+    // NOT a substitute for the native roots above.
+    if !config.ca_cert_path.is_empty() {
+        let ca_pem = load_pem_bytes(&config.ca_cert_path, "CA cert")?;
+        check_ca_pem(&ca_pem)?;
+        let ca_cert = tonic::transport::Certificate::from_pem(ca_pem);
+        tls = tls.ca_certificate(ca_cert);
+    }
+
+    // Client certificate + key for mTLS
+    if !config.client_cert_path.is_empty() && !config.client_key_path.is_empty() {
+        let cert_pem = load_pem_bytes(&config.client_cert_path, "client cert")?;
+        let key_pem = load_pem_bytes(&config.client_key_path, "client key")?;
+        let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
+        tls = tls.identity(identity);
+    }
+
+    let mut endpoint =
+        tonic::transport::Channel::from_shared(format!("https://{}", config.endpoint_address))
+            .map_err(|e| TransportError::Connection(format!("invalid endpoint: {e}")))?
+            .tls_config(tls)
+            .map_err(|e| TransportError::Tls(format!("TLS config error: {e}")))?
+            .keep_alive_timeout(std::time::Duration::from_secs(30))
+            .http2_keep_alive_interval(std::time::Duration::from_secs(30));
+    if config.timeout_ms > 0 {
+        endpoint = endpoint.timeout(std::time::Duration::from_millis(config.timeout_ms as u64));
+    }
+    // TCP only, as above; connect() bounds TLS and HTTP/2 as well.
+    endpoint = endpoint.connect_timeout(CONNECT_DEADLINE);
+
+    connect(endpoint, &config.endpoint_address).await
+}
+
+/// Deadline for the initial connect: TCP and the TLS handshake (HU281).
+/// Without it a server that accepts TCP and never answers the handshake (a
+/// stuck LB or Kong) held the connect forever, and the transport loop, the
+/// channel lock and the command channel with it. What it does not cover:
+/// tonic's connect does not wait for the server's HTTP/2 answer (a stall
+/// there holds the first call, bounded by `timeout_ms` or, for the command
+/// stream, by the HTTP/2 keepalive), and the cached channel's own reconnects
+/// happen later, inside calls; `GrpcClient` bounds each attempt for those.
+pub(crate) const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Connect within [`CONNECT_DEADLINE`]. Running out of time is
+/// [`TransportError::Unresponsive`]: no fallback, and the retry policy does not
+/// repeat it; the callers buffer to disk and back off.
+async fn connect(
+    endpoint: tonic::transport::Endpoint,
+    address: &str,
+) -> TransportResult<tonic::transport::Channel> {
+    match tokio::time::timeout(CONNECT_DEADLINE, endpoint.connect()).await {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(e)) => Err(TransportError::Connection(format!(
+            "failed to connect to {address}: {}",
+            error_chain(&e)
+        ))),
+        Err(_) => Err(TransportError::Unresponsive(format!(
+            "failed to connect to {address}: timed out after {}s",
+            CONNECT_DEADLINE.as_secs()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,107 +430,5 @@ mod tests {
             build_grpc_channel(&config).await,
             Err(TransportError::Connection(_))
         ));
-    }
-}
-
-/// Build a tonic Channel for connecting to the ingestor.
-///
-/// When TLS is enabled (production), uses mTLS with PEM certificates.
-/// When TLS is disabled (local dev), uses plaintext gRPC.
-pub async fn build_grpc_channel(
-    config: &TransportConfig,
-) -> TransportResult<tonic::transport::Channel> {
-    if !config.tls_enabled {
-        // Plaintext gRPC for local development
-        let mut endpoint =
-            tonic::transport::Channel::from_shared(format!("http://{}", config.endpoint_address))
-                .map_err(|e| TransportError::Connection(format!("invalid endpoint: {e}")))?
-                .keep_alive_timeout(std::time::Duration::from_secs(30))
-                .http2_keep_alive_interval(std::time::Duration::from_secs(30));
-        if config.timeout_ms > 0 {
-            endpoint = endpoint.timeout(std::time::Duration::from_millis(config.timeout_ms as u64));
-        }
-        // tonic applies connect_timeout to the TCP connect only; connect()
-        // below bounds the whole connect (HU281).
-        endpoint = endpoint.connect_timeout(CONNECT_DEADLINE);
-
-        return connect(endpoint, &config.endpoint_address).await;
-    }
-
-    // mTLS for production (via Kong)
-    //
-    // Kong's server certificate is a normal publicly-issued one (Let's
-    // Encrypt), verified against the OS/Mozilla root store — NOT against
-    // `ca_cert_path`, which is the AegisOps internal CA that *issues this
-    // agent's own client certificate* (so Kong can verify us), unrelated to
-    // verifying Kong's server cert. tonic only trusts what you explicitly
-    // add: without `.with_native_roots()`, the connection had exactly one
-    // trusted issuer (the internal CA), so Kong's real cert could never
-    // validate — every gRPC connect failed here, silently, with no TLS
-    // alert (confirmed live: curl using the system trust store connected
-    // fine against the same host/cert every time; this channel never did).
-    let mut tls = tonic::transport::ClientTlsConfig::new().with_native_roots();
-
-    // Internal AegisOps CA — kept as an additional trusted issuer (harmless,
-    // and covers the case Kong ever sits behind a private CA instead), but
-    // NOT a substitute for the native roots above.
-    if !config.ca_cert_path.is_empty() {
-        let ca_pem = load_pem_bytes(&config.ca_cert_path, "CA cert")?;
-        check_ca_pem(&ca_pem)?;
-        let ca_cert = tonic::transport::Certificate::from_pem(ca_pem);
-        tls = tls.ca_certificate(ca_cert);
-    }
-
-    // Client certificate + key for mTLS
-    if !config.client_cert_path.is_empty() && !config.client_key_path.is_empty() {
-        let cert_pem = load_pem_bytes(&config.client_cert_path, "client cert")?;
-        let key_pem = load_pem_bytes(&config.client_key_path, "client key")?;
-        let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-        tls = tls.identity(identity);
-    }
-
-    let mut endpoint =
-        tonic::transport::Channel::from_shared(format!("https://{}", config.endpoint_address))
-            .map_err(|e| TransportError::Connection(format!("invalid endpoint: {e}")))?
-            .tls_config(tls)
-            .map_err(|e| TransportError::Tls(format!("TLS config error: {e}")))?
-            .keep_alive_timeout(std::time::Duration::from_secs(30))
-            .http2_keep_alive_interval(std::time::Duration::from_secs(30));
-    if config.timeout_ms > 0 {
-        endpoint = endpoint.timeout(std::time::Duration::from_millis(config.timeout_ms as u64));
-    }
-    // TCP only, as above; connect() bounds TLS and HTTP/2 as well.
-    endpoint = endpoint.connect_timeout(CONNECT_DEADLINE);
-
-    connect(endpoint, &config.endpoint_address).await
-}
-
-/// Deadline for the initial connect: TCP and the TLS handshake (HU281).
-/// Without it a server that accepts TCP and never answers the handshake (a
-/// stuck LB or Kong) held the connect forever, and the transport loop, the
-/// channel lock and the command channel with it. What it does not cover:
-/// tonic's connect does not wait for the server's HTTP/2 answer (a stall
-/// there holds the first call, bounded by `timeout_ms` or, for the command
-/// stream, by the HTTP/2 keepalive), and the cached channel's own reconnects
-/// happen later, inside calls; `GrpcClient` bounds each attempt for those.
-pub(crate) const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Connect within [`CONNECT_DEADLINE`]. Running out of time is
-/// [`TransportError::Unresponsive`]: no fallback, and the retry policy does not
-/// repeat it; the callers buffer to disk and back off.
-async fn connect(
-    endpoint: tonic::transport::Endpoint,
-    address: &str,
-) -> TransportResult<tonic::transport::Channel> {
-    match tokio::time::timeout(CONNECT_DEADLINE, endpoint.connect()).await {
-        Ok(Ok(channel)) => Ok(channel),
-        Ok(Err(e)) => Err(TransportError::Connection(format!(
-            "failed to connect to {address}: {}",
-            error_chain(&e)
-        ))),
-        Err(_) => Err(TransportError::Unresponsive(format!(
-            "failed to connect to {address}: timed out after {}s",
-            CONNECT_DEADLINE.as_secs()
-        ))),
     }
 }

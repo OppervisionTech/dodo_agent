@@ -190,6 +190,221 @@ fn stream_error(status: &tonic::Status, delivered: bool) -> CommandError {
     }
 }
 
+impl CommandChannel {
+    pub fn new(agent_id: String, config: TransportConfig) -> Self {
+        Self {
+            agent_id,
+            config,
+            executor: Arc::new(CommandExecutor::default()),
+            token_check: Duration::from_secs(1),
+        }
+    }
+
+    /// Run the command channel loop. Reconnects automatically.
+    /// Exits only when the cancellation token is triggered.
+    pub async fn run(self, cancel: tokio_util::sync::CancellationToken) {
+        let mut reconnect = Reconnect::new(&self.agent_id, self.config.credentials.clone());
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    info!(agent_id = %self.agent_id, "CommandChannel shutting down");
+                    return;
+                }
+                _ = async {} => {}
+            }
+
+            info!(agent_id = %self.agent_id, "connecting CommandStream");
+
+            // A hung DNS/TCP/TLS handshake inside connect_and_run is otherwise
+            // uninterruptible: tls.rs's connect_timeout bounds it eventually,
+            // but shutdown must not have to wait that long — select against
+            // cancellation so a shutdown mid-connect returns immediately.
+            let mut attempt = Attempt::default();
+            let connect_result = tokio::select! {
+                _ = cancel.cancelled() => {
+                    info!(agent_id = %self.agent_id, "CommandChannel shutting down mid-connect");
+                    return;
+                }
+                result = self.connect_and_run(&cancel, &mut attempt) => result,
+            };
+
+            if connect_result.is_ok() {
+                info!(agent_id = %self.agent_id, "CommandStream closed cleanly");
+            }
+            if cancel.is_cancelled() {
+                return;
+            }
+            let wait = reconnect.after(&self.agent_id, attempt.established(), &connect_result);
+
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    /// One connection. `attempt` records what the server answered, for the
+    /// caller to tell an accepted stream from a refused one.
+    async fn connect_and_run(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        attempt: &mut Attempt,
+    ) -> Result<(), CommandError> {
+        let channel = build_grpc_channel(&self.config)
+            .await
+            .map_err(|e| CommandError::Transport(e.to_string()))?;
+
+        let mut client = CommandServiceClient::new(channel);
+
+        // Channel for result messages from executor → stream sender
+        let (result_tx, result_rx) = mpsc::channel::<AgentCommandResult>(32);
+
+        // Send a registration ping so the server learns our agent_id
+        result_tx
+            .send(AgentCommandResult {
+                command_id: String::new(),
+                agent_id: self.agent_id.clone(),
+                success: true,
+                output: String::new(),
+                error: String::new(),
+            })
+            .await
+            .map_err(|_| CommandError::Transport("result channel closed".into()))?;
+
+        let outbound = ReceiverStream::new(result_rx);
+        // Taking the sender half-closes the stream once the results in
+        // flight are sent (HU311).
+        let results = std::sync::Mutex::new(Some(result_tx));
+        let running = Arc::new(AtomicUsize::new(0));
+        let used = current_token(&self.config.agent_jwt);
+        let mut request = tonic::Request::new(outbound);
+        agent_transport::attach_auth_metadata(&mut request, &self.config);
+
+        let serve = async {
+            attempt.asked = Some(tokio::time::Instant::now());
+            let response = client
+                .command_stream(request)
+                .await
+                .map_err(|status| stream_error(&status, false))?;
+
+            // gRPC headers: the server accepted this agent, so the caller ends a
+            // refusal and resets the backoff (HU285 review I3). A gateway's HTTP
+            // error also gets here, without them; its status comes with the
+            // first message.
+            attempt.answered = answered_by_grpc(response.metadata());
+            if attempt.answered {
+                info!(agent_id = %self.agent_id, "CommandStream established");
+            }
+            let mut inbound = response.into_inner();
+
+            let mut delivered = false;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    result = inbound.message() => {
+                        match result {
+                            Ok(Some(cmd)) => {
+                                delivered = true;
+                                let Some(tx) = results.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                                    warn!(command_id = %cmd.command_id, "command arrived while the CommandStream was reopening: not executed");
+                                    continue;
+                                };
+                                let guard = Running::new(running.clone());
+                                let agent_id = self.agent_id.clone();
+                                let executor = self.executor.clone();
+
+                                tokio::spawn(async move {
+                                    let command_id = cmd.command_id.clone();
+                                    let timeout_s = cmd.timeout_s;
+
+                                    let (success, output, error) = if let Some(ref payload) = cmd.payload {
+                                        match executor.execute(payload, timeout_s).await {
+                                            Ok(out) => (true, out, String::new()),
+                                            Err(e) => (false, String::new(), e.to_string()),
+                                        }
+                                    } else {
+                                        (false, String::new(), "no command payload".into())
+                                    };
+
+                                    let result = AgentCommandResult {
+                                        command_id,
+                                        agent_id,
+                                        success,
+                                        output,
+                                        error,
+                                    };
+
+                                    if let Err(e) = tx.send(result).await {
+                                        error!(error = %e, "failed to send command result");
+                                    }
+                                    drop(guard);
+                                });
+                            }
+                            Ok(None) => {
+                                info!(agent_id = %self.agent_id, "CommandStream server closed");
+                                return Ok(());
+                            }
+                            Err(status) => {
+                                return Err(stream_error(&status, delivered));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        // The stream keeps the token it was opened with, and the ingestor
+        // checks it on every command and result: reopen once it is renewed.
+        let reopen = async {
+            token_renewed(&self.config.agent_jwt, &used, &running, self.token_check).await;
+            info!(agent_id = %self.agent_id, "agent token renewed: reopening CommandStream");
+            results.lock().unwrap_or_else(|e| e.into_inner()).take();
+            std::future::pending().await
+        };
+        tokio::select! {
+            result = serve => result,
+            never = reopen => never,
+        }
+    }
+}
+
+fn current_token(token: &agent_transport::SharedToken) -> Option<String> {
+    token.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Completes once there is a token other than `used` and no command is
+/// running, so no result is left to go out on the old stream.
+async fn token_renewed(
+    token: &agent_transport::SharedToken,
+    used: &Option<String>,
+    running: &AtomicUsize,
+    check: Duration,
+) {
+    loop {
+        tokio::time::sleep(check).await;
+        let current = current_token(token);
+        if current.is_some() && current != *used && running.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+    }
+}
+
+/// Counts a command as running until dropped, also if its task panics.
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,220 +973,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-}
-
-impl CommandChannel {
-    pub fn new(agent_id: String, config: TransportConfig) -> Self {
-        Self {
-            agent_id,
-            config,
-            executor: Arc::new(CommandExecutor::default()),
-            token_check: Duration::from_secs(1),
-        }
-    }
-
-    /// Run the command channel loop. Reconnects automatically.
-    /// Exits only when the cancellation token is triggered.
-    pub async fn run(self, cancel: tokio_util::sync::CancellationToken) {
-        let mut reconnect = Reconnect::new(&self.agent_id, self.config.credentials.clone());
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    info!(agent_id = %self.agent_id, "CommandChannel shutting down");
-                    return;
-                }
-                _ = async {} => {}
-            }
-
-            info!(agent_id = %self.agent_id, "connecting CommandStream");
-
-            // A hung DNS/TCP/TLS handshake inside connect_and_run is otherwise
-            // uninterruptible: tls.rs's connect_timeout bounds it eventually,
-            // but shutdown must not have to wait that long — select against
-            // cancellation so a shutdown mid-connect returns immediately.
-            let mut attempt = Attempt::default();
-            let connect_result = tokio::select! {
-                _ = cancel.cancelled() => {
-                    info!(agent_id = %self.agent_id, "CommandChannel shutting down mid-connect");
-                    return;
-                }
-                result = self.connect_and_run(&cancel, &mut attempt) => result,
-            };
-
-            if connect_result.is_ok() {
-                info!(agent_id = %self.agent_id, "CommandStream closed cleanly");
-            }
-            if cancel.is_cancelled() {
-                return;
-            }
-            let wait = reconnect.after(&self.agent_id, attempt.established(), &connect_result);
-
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(wait) => {}
-            }
-        }
-    }
-
-    /// One connection. `attempt` records what the server answered, for the
-    /// caller to tell an accepted stream from a refused one.
-    async fn connect_and_run(
-        &self,
-        cancel: &tokio_util::sync::CancellationToken,
-        attempt: &mut Attempt,
-    ) -> Result<(), CommandError> {
-        let channel = build_grpc_channel(&self.config)
-            .await
-            .map_err(|e| CommandError::Transport(e.to_string()))?;
-
-        let mut client = CommandServiceClient::new(channel);
-
-        // Channel for result messages from executor → stream sender
-        let (result_tx, result_rx) = mpsc::channel::<AgentCommandResult>(32);
-
-        // Send a registration ping so the server learns our agent_id
-        result_tx
-            .send(AgentCommandResult {
-                command_id: String::new(),
-                agent_id: self.agent_id.clone(),
-                success: true,
-                output: String::new(),
-                error: String::new(),
-            })
-            .await
-            .map_err(|_| CommandError::Transport("result channel closed".into()))?;
-
-        let outbound = ReceiverStream::new(result_rx);
-        // Taking the sender half-closes the stream once the results in
-        // flight are sent (HU311).
-        let results = std::sync::Mutex::new(Some(result_tx));
-        let running = Arc::new(AtomicUsize::new(0));
-        let used = current_token(&self.config.agent_jwt);
-        let mut request = tonic::Request::new(outbound);
-        agent_transport::attach_auth_metadata(&mut request, &self.config);
-
-        let serve = async {
-            attempt.asked = Some(tokio::time::Instant::now());
-            let response = client
-                .command_stream(request)
-                .await
-                .map_err(|status| stream_error(&status, false))?;
-
-            // gRPC headers: the server accepted this agent, so the caller ends a
-            // refusal and resets the backoff (HU285 review I3). A gateway's HTTP
-            // error also gets here, without them; its status comes with the
-            // first message.
-            attempt.answered = answered_by_grpc(response.metadata());
-            if attempt.answered {
-                info!(agent_id = %self.agent_id, "CommandStream established");
-            }
-            let mut inbound = response.into_inner();
-
-            let mut delivered = false;
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Ok(()),
-                    result = inbound.message() => {
-                        match result {
-                            Ok(Some(cmd)) => {
-                                delivered = true;
-                                let Some(tx) = results.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-                                    warn!(command_id = %cmd.command_id, "command arrived while the CommandStream was reopening: not executed");
-                                    continue;
-                                };
-                                let guard = Running::new(running.clone());
-                                let agent_id = self.agent_id.clone();
-                                let executor = self.executor.clone();
-
-                                tokio::spawn(async move {
-                                    let command_id = cmd.command_id.clone();
-                                    let timeout_s = cmd.timeout_s;
-
-                                    let (success, output, error) = if let Some(ref payload) = cmd.payload {
-                                        match executor.execute(payload, timeout_s).await {
-                                            Ok(out) => (true, out, String::new()),
-                                            Err(e) => (false, String::new(), e.to_string()),
-                                        }
-                                    } else {
-                                        (false, String::new(), "no command payload".into())
-                                    };
-
-                                    let result = AgentCommandResult {
-                                        command_id,
-                                        agent_id,
-                                        success,
-                                        output,
-                                        error,
-                                    };
-
-                                    if let Err(e) = tx.send(result).await {
-                                        error!(error = %e, "failed to send command result");
-                                    }
-                                    drop(guard);
-                                });
-                            }
-                            Ok(None) => {
-                                info!(agent_id = %self.agent_id, "CommandStream server closed");
-                                return Ok(());
-                            }
-                            Err(status) => {
-                                return Err(stream_error(&status, delivered));
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        // The stream keeps the token it was opened with, and the ingestor
-        // checks it on every command and result: reopen once it is renewed.
-        let reopen = async {
-            token_renewed(&self.config.agent_jwt, &used, &running, self.token_check).await;
-            info!(agent_id = %self.agent_id, "agent token renewed: reopening CommandStream");
-            results.lock().unwrap_or_else(|e| e.into_inner()).take();
-            std::future::pending().await
-        };
-        tokio::select! {
-            result = serve => result,
-            never = reopen => never,
-        }
-    }
-}
-
-fn current_token(token: &agent_transport::SharedToken) -> Option<String> {
-    token.read().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// Completes once there is a token other than `used` and no command is
-/// running, so no result is left to go out on the old stream.
-async fn token_renewed(
-    token: &agent_transport::SharedToken,
-    used: &Option<String>,
-    running: &AtomicUsize,
-    check: Duration,
-) {
-    loop {
-        tokio::time::sleep(check).await;
-        let current = current_token(token);
-        if current.is_some() && current != *used && running.load(Ordering::SeqCst) == 0 {
-            return;
-        }
-    }
-}
-
-/// Counts a command as running until dropped, also if its task panics.
-struct Running(Arc<AtomicUsize>);
-
-impl Running {
-    fn new(count: Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }

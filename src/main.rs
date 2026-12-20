@@ -39,6 +39,44 @@ fn usage() -> String {
     )
 }
 
+/// Closes the agent's state directories to every user but their owner (0700),
+/// so a root container that is compromised cannot leave a setuid binary that a
+/// local user of the node can reach (mFDVq41C). Only the state tree is touched
+/// (see `agent_platform::common::state_dirs_to_harden`); a failure only warns,
+/// since the agent works with the directories as they are.
+#[cfg(unix)]
+fn harden_state_dirs(config: &agent_config::LocalAgentConfig) {
+    use agent_platform::common::{harden_state_dir, state_dirs_to_harden, StateDirOutcome};
+    use std::path::Path;
+
+    let parent = |path: &str| Path::new(path).parent().map(Path::to_path_buf);
+    let candidates: Vec<std::path::PathBuf> = [
+        parent(&config.agent_id_path),
+        parent(&config.tls.client_cert_path),
+        Some(std::path::PathBuf::from(&config.buffer.path)),
+        parent(&config.buffer.path),
+        parent(agent_platform::common::FALLBACK_HOST_ID_PATH),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let candidates: Vec<&Path> = candidates.iter().map(std::path::PathBuf::as_path).collect();
+    for dir in state_dirs_to_harden(&candidates) {
+        match harden_state_dir(&dir) {
+            Ok(StateDirOutcome::Hardened(old_mode)) => {
+                info!(path = %dir.display(), old_mode = format!("{old_mode:o}"), "state directory closed to 0700");
+            }
+            Ok(StateDirOutcome::NotOwned) => {
+                warn!(path = %dir.display(), "state directory belongs to another user: left as it is");
+            }
+            Ok(StateDirOutcome::AlreadyPrivate | StateDirOutcome::Missing) => {}
+            Err(error) => {
+                warn!(path = %dir.display(), error = %error, "could not close the state directory to 0700");
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match parse_cli(std::env::args()) {
@@ -104,6 +142,9 @@ async fn main() -> Result<()> {
     // Load or generate agent_id
     let agent_id = load_or_create_agent_id(&config.agent_id_path)?;
     info!(agent_id = %agent_id, "agent identity loaded");
+
+    #[cfg(unix)]
+    harden_state_dirs(&config);
 
     // Initialize agent state
     let agent_state = Arc::new(agent_core::AgentState::new(
