@@ -794,6 +794,89 @@ fn sync_file(_path: &std::path::Path, file: &std::fs::File) -> std::io::Result<(
     file.sync_all()
 }
 
+/// What [`harden_state_dir`] did to one directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateDirOutcome {
+    /// The mode was wider than 0700 and is now 0700; carries the old mode.
+    Hardened(u32),
+    /// Already closed to everyone but the owner.
+    AlreadyPrivate,
+    /// The directory does not exist (yet).
+    Missing,
+    /// The directory belongs to another user, so it is not the agent's.
+    NotOwned,
+}
+
+/// Closes a state directory of the agent to every user but its owner (0700).
+///
+/// Hostpath directories are created by the kubelet as root 0755, and the
+/// service and Docker modes create theirs with the umask. In a root
+/// container, a compromised agent could leave a setuid root binary in a
+/// directory that any local user of the node can enter. Without the search
+/// permission on the directory nobody else can reach that file, so 0700 closes
+/// that path whatever the files inside are.
+///
+/// The directory is opened without following a symlink and the mode is set on
+/// the open descriptor, so a path swapped for a symlink between the check and
+/// the change is refused, not followed. Only a directory owned by the user the
+/// agent runs as is touched.
+#[cfg(unix)]
+pub fn harden_state_dir(path: &std::path::Path) -> std::io::Result<StateDirOutcome> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StateDirOutcome::Missing)
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Ok(StateDirOutcome::NotOwned);
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode == 0o700 {
+        return Ok(StateDirOutcome::AlreadyPrivate);
+    }
+    // SAFETY: the descriptor is open and valid for the call.
+    if unsafe { libc::fchmod(std::os::unix::io::AsRawFd::as_raw_fd(&file), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(StateDirOutcome::Hardened(mode))
+}
+
+/// The directories to close, from the state directories the agent uses: each
+/// one and its parents up to the first named `aegis*` (the state root:
+/// /var/lib/aegis, /var/lib/aegis-agent). A directory with no such parent (a
+/// custom location such as /tmp/x) yields none, so a configured path can never
+/// make the agent close a shared directory like /tmp or /var/lib.
+pub fn state_dirs_to_harden(dirs: &[&std::path::Path]) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    for dir in dirs {
+        let mut chain: Vec<std::path::PathBuf> = Vec::new();
+        for ancestor in dir.ancestors() {
+            let Some(name) = ancestor.file_name() else {
+                break;
+            };
+            chain.push(ancestor.to_path_buf());
+            if name.to_string_lossy().starts_with("aegis") {
+                for each in chain {
+                    if !found.contains(&each) {
+                        found.push(each);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// Publishes `contents` at `path` only if nothing is there yet. The bytes go
 /// to a private temporary in the same directory and are synced first; then
 /// link(2) makes them appear at `path` in one step, failing with EEXIST
@@ -1217,6 +1300,107 @@ mod tests {
 
     fn fresh_directory(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("dodo-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn make_dir_with_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// mFDVq41C: a state directory that the kubelet or the umask left open to
+    /// other users is closed to 0700, once.
+    #[cfg(unix)]
+    #[test]
+    fn harden_state_dir_closes_an_open_directory() {
+        let directory = fresh_directory("harden");
+        make_dir_with_mode(&directory, 0o755);
+        assert_eq!(
+            harden_state_dir(&directory).unwrap(),
+            StateDirOutcome::Hardened(0o755)
+        );
+        assert_eq!(mode_of(&directory), 0o700);
+        assert_eq!(
+            harden_state_dir(&directory).unwrap(),
+            StateDirOutcome::AlreadyPrivate
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The setgid and sticky bits go too: the result is exactly 0700.
+    #[cfg(unix)]
+    #[test]
+    fn harden_state_dir_drops_special_bits() {
+        let directory = fresh_directory("harden-bits");
+        make_dir_with_mode(&directory, 0o2775);
+        assert_eq!(
+            harden_state_dir(&directory).unwrap(),
+            StateDirOutcome::Hardened(0o2775)
+        );
+        assert_eq!(mode_of(&directory), 0o700);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A directory swapped for a symlink is refused, never followed: the
+    /// target keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn harden_state_dir_never_follows_a_symlink() {
+        let base = fresh_directory("harden-link");
+        let target = base.join("target");
+        make_dir_with_mode(&target, 0o755);
+        let link = base.join("aegis");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(harden_state_dir(&link).is_err());
+        assert_eq!(mode_of(&target), 0o755);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A file where a directory is expected is an error, and left alone.
+    #[cfg(unix)]
+    #[test]
+    fn harden_state_dir_refuses_a_file() {
+        let base = fresh_directory("harden-file");
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("aegis");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(harden_state_dir(&file).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harden_state_dir_skips_a_missing_directory() {
+        let directory = fresh_directory("harden-missing");
+        assert_eq!(
+            harden_state_dir(&directory).unwrap(),
+            StateDirOutcome::Missing
+        );
+        assert!(!directory.exists());
+    }
+
+    /// Only the state tree is closed: a configured path outside it, like /tmp
+    /// or /var/lib, selects nothing.
+    #[test]
+    fn state_dirs_stop_at_the_aegis_root() {
+        let p = std::path::Path::new;
+        assert_eq!(
+            state_dirs_to_harden(&[p("/var/lib/aegis/certs")]),
+            vec![p("/var/lib/aegis/certs"), p("/var/lib/aegis")]
+        );
+        assert_eq!(
+            state_dirs_to_harden(&[p("/var/lib/aegis-agent/buffer"), p("/var/lib/aegis-agent")]),
+            vec![p("/var/lib/aegis-agent/buffer"), p("/var/lib/aegis-agent")]
+        );
+        assert!(state_dirs_to_harden(&[p("/tmp/x"), p("/var/lib"), p("/")]).is_empty());
+        assert!(state_dirs_to_harden(&[p("relative/dir")]).is_empty());
     }
 
     /// Everything left in `directory` besides `host-id` (an orphaned
