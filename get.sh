@@ -1089,7 +1089,12 @@ verify_k8s() {
     printf "    --from-file=ca.crt=ca.pem \\\\\n"
     printf "    --from-file=tls.crt=agent.pem \\\\\n"
     printf "    --from-file=tls.key=agent-key.pem\n"
-    printf "  helm upgrade aegis-agent %s -n %s --reuse-values --set tls.secretName=aegis-tls\n" "${HELM_OCI_CHART}" "${DODO_NAMESPACE}"
+    # --reset-then-reuse-values (Helm 3.14+), not --reuse-values: the latter
+    # renders with only the old release's values, so a key added by a newer
+    # chart (a boolean the guard reads, for one) is missing and the upgrade
+    # fails or silently changes behavior (yQbqrJcW).
+    printf "  helm upgrade aegis-agent %s -n %s --reset-then-reuse-values --set tls.secretName=aegis-tls\n" "${HELM_OCI_CHART}" "${DODO_NAMESPACE}"
+    printf "  (needs Helm 3.14 or newer; with an older Helm, pass your values again with -f)\n"
   fi
   printf "\n"
 }

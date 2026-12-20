@@ -57,4 +57,19 @@ ln -s /etc "$data/agent_id"
   && fail 'symlinked agent_id was moved'
 [[ -L "$data/agent_id" ]] || fail 'symlink was touched'
 
+# yQbqrJcW: the air-gapped hint must not suggest --reuse-values, which renders
+# with only the old release's values and breaks on the keys a newer chart adds.
+hint=$(
+  kubectl() { :; }
+  sleep() { :; }
+  DODO_NAMESPACE=dodo DODO_TLS_SECRET=
+  verify_k8s 2>/dev/null
+)
+grep -q -- '--reset-then-reuse-values --set tls.secretName=aegis-tls' <<<"$hint" \
+  || fail 'the helm upgrade hint does not use --reset-then-reuse-values'
+if grep -Eq -- '(^|[[:space:]])--reuse-values' <<<"$hint"; then
+  fail 'the helm upgrade hint still suggests --reuse-values'
+fi
+grep -q 'Helm 3.14' <<<"$hint" || fail 'the hint does not say which Helm it needs'
+
 echo INSTALLER_CONTRACT_OK
