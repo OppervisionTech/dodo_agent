@@ -40,9 +40,39 @@ out=$("${script}" "${tmp}/Chart.yaml" 0.4.0-rc1 2>/dev/null)
 check "pre-release is not bumped" "changed=false" "${out}"
 check "pre-release leaves the file alone" 'appVersion: "0.3.4"' "$(grep '^appVersion' "${tmp}/Chart.yaml")"
 
+# Fake helm: "show chart <ref> --version <v>" succeeds only for the versions in
+# FAKE_PUBLISHED, like the real one against GHCR; every call is logged.
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/helm" <<'SH'
+#!/usr/bin/env bash
+echo "$*" >>"${FAKE_HELM_LOG}"
+[ "$1 $2" = "show chart" ] && [ "$4" = "--version" ] || exit 2
+printf '%s\n' ${FAKE_PUBLISHED:-} | grep -qx "$5"
+SH
+chmod +x "${tmp}/bin/helm"
+oci=oci://ghcr.io/oppervisiontech/charts/aegis-agent
+export FAKE_HELM_LOG="${tmp}/helm.log"
+
 chart 0.10.0 0.3.4
-warn=$(CHART_TAGS=$'aegis-agent-0.11.0\nother' "${script}" "${tmp}/Chart.yaml" 0.4.0 2>&1 >/dev/null || true)
-check "warns when the chart version already exists" "::warning::chart version 0.11.0 already exists in the charts repo; check it before merging" "${warn}"
+warn=$(PATH="${tmp}/bin:${PATH}" FAKE_PUBLISHED="0.10.0 0.11.0" CHART_OCI="${oci}" "${script}" "${tmp}/Chart.yaml" 0.4.0 2>&1 >/dev/null || true)
+check "warns when the chart version is already published in the OCI registry" "::warning::chart version 0.11.0 is already published at ${oci}; helm-publish skips it, bump the chart version before merging" "${warn}"
+check "asks helm for the computed version at the OCI ref" "show chart ${oci} --version 0.11.0" "$(tail -n 1 "${FAKE_HELM_LOG}")"
+
+chart 0.10.0 0.3.4
+warn=$(PATH="${tmp}/bin:${PATH}" FAKE_PUBLISHED="0.10.0" CHART_OCI="${oci}" "${script}" "${tmp}/Chart.yaml" 0.4.0 2>&1 >/dev/null || true)
+check "no warning when the computed version is not published" "" "${warn}"
+
+chart 0.10.0 0.3.4
+rm -f "${FAKE_HELM_LOG}"
+"${script}" "${tmp}/Chart.yaml" 0.4.0 >/dev/null 2>&1
+check "without CHART_OCI helm is not called" "no" "$([ -e "${FAKE_HELM_LOG}" ] && echo yes || echo no)"
+
+# Only bash, sed and grep on PATH: no helm.
+mkdir -p "${tmp}/nohelm"
+for t in bash sed grep; do ln -s "$(command -v "${t}")" "${tmp}/nohelm/${t}"; done
+chart 0.10.0 0.3.4
+warn=$(PATH="${tmp}/nohelm" CHART_OCI="${oci}" "${script}" "${tmp}/Chart.yaml" 0.4.0 2>&1 >/dev/null || true)
+check "warns when helm is missing instead of passing silently" "::warning::helm not found; cannot check whether chart 0.11.0 is already published at ${oci}" "${warn}"
 
 chart 1.2.3 0.3.4
 out=$("${script}" "${tmp}/Chart.yaml" 0.2.0 2>/dev/null)

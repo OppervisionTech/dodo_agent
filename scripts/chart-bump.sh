@@ -8,8 +8,11 @@
 #   chart changes at its own pace (values, templates), so it must never be
 #   overwritten with the agent version, which can go backwards or collide.
 # - Prints "chart_version=<new>" and "changed=true|false" for the caller.
-# - With an already-published chart version, the caller is warned (see
-#   CHART_TAGS: a newline list of existing tags/versions, optional).
+# - With an already-published chart version, the caller is warned. CHART_OCI
+#   (optional) is the chart's OCI ref, e.g.
+#   oci://ghcr.io/oppervisiontech/charts/aegis-agent: the chart is published
+#   only there (helm-publish.yml in dodo_helm_charts), never as a git tag, so
+#   the check is "helm show chart --version" (fails = not published).
 set -euo pipefail
 
 chart=${1:?usage: chart-bump.sh <Chart.yaml> <agent version>}
@@ -40,8 +43,12 @@ rest=${current#*.}
 minor=${rest%%.*}
 next="${major}.$((minor + 1)).0"
 
-if [ -n "${CHART_TAGS:-}" ] && printf '%s\n' "${CHART_TAGS}" | grep -Eqx "(aegis-agent-?)?v?${next//./\\.}"; then
-  echo "::warning::chart version ${next} already exists in the charts repo; check it before merging" >&2
+if [ -n "${CHART_OCI:-}" ]; then
+  if ! command -v helm >/dev/null 2>&1; then
+    echo "::warning::helm not found; cannot check whether chart ${next} is already published at ${CHART_OCI}" >&2
+  elif helm show chart "${CHART_OCI}" --version "${next}" >/dev/null 2>&1; then
+    echo "::warning::chart version ${next} is already published at ${CHART_OCI}; helm-publish skips it, bump the chart version before merging" >&2
+  fi
 fi
 
 sed -i -E "s/^version: .*/version: ${next}/; s/^appVersion: .*/appVersion: \"${agent}\"/" "${chart}"
