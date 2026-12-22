@@ -121,6 +121,9 @@ jobs:
     name: Docker Image
     runs-on: ubuntu-latest
     needs: build-binaries
+    outputs:
+      # sha256 of the pushed image index: the chart pins the default image by it.
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -171,6 +174,7 @@ jobs:
             type=sha
 
       - uses: docker/build-push-action@v5
+        id: build
         with:
           context: .
           # amd64 only, like agent-cd-local: the arm64 build under QEMU fails
@@ -181,6 +185,14 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Record the image digest
+        run: |
+          {
+            echo "### Image"
+            echo
+            echo "\`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   verify-public-image:
     name: Verify anonymous image pull
@@ -277,12 +289,18 @@ jobs:
   chart-bump:
     name: Open chart bump PR
     runs-on: ubuntu-latest
-    needs: [verify-public-image, release]
+    needs: [docker, verify-public-image, release]
     if: ${{ !contains(github.ref_name, '-') }} # skip pre-releases (v1.2.3-rc1)
     env:
       GH_TOKEN: ${{ secrets.CHARTS_PR_TOKEN }}
       CHARTS_REPO: OppervisionTech/dodo_helm_charts
+      IMAGE_REF: ghcr.io/oppervisiontech/aegis-agent@${{ needs.docker.outputs.digest }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/chart-bump.sh
+          sparse-checkout-cone-mode: false
+          path: agent
       - name: Bump aegis-agent chart and open PR
         run: |
           set -euo pipefail
@@ -295,17 +313,22 @@ jobs:
           git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${CHARTS_REPO}.git" charts
           cd charts
           chart=charts/aegis-agent/Chart.yaml
-          if grep -q "^appVersion: \"${version}\"" "$chart"; then
-            echo "chart already at appVersion ${version}"
+          # Only appVersion is the agent's; the chart version gets a minor bump
+          # of its own (scripts/chart-bump.sh, tested in tests/test-chart-bump.sh).
+          CHART_TAGS=$(git ls-remote --tags origin | sed 's|.*refs/tags/||; s|\^{}$||')
+          export CHART_TAGS
+          result=$(../agent/scripts/chart-bump.sh "$chart" "${version}")
+          printf '%s\n' "$result"
+          if printf '%s\n' "$result" | grep -q '^changed=false$'; then
             exit 0
           fi
-          sed -i "s/^version: .*/version: ${version}/; s/^appVersion: .*/appVersion: \"${version}\"/" "$chart"
+          chart_version=$(printf '%s\n' "$result" | sed -n 's/^chart_version=//p')
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
-          git commit -am "chore(aegis-agent): chart ${version} (agent ${GITHUB_REF_NAME})"
+          git commit -am "chore(aegis-agent): chart ${chart_version} para o agent ${GITHUB_REF_NAME}"
           git push --force origin "$branch"
           gh pr view "$branch" -R "$CHARTS_REPO" >/dev/null 2>&1 || gh pr create -R "$CHARTS_REPO" \
             --base main --head "$branch" \
-            --title "chore(aegis-agent): chart ${version}" \
-            --body "Automated: agent ${GITHUB_REF_NAME} image is published and verified. Bumps chart \`version\` and \`appVersion\` to ${version}. Merging publishes the chart."
+            --title "chore(aegis-agent): chart ${chart_version} (agent ${version})" \
+            --body "Automated: agent ${GITHUB_REF_NAME} image is published and verified. Sets \`appVersion\` to ${version} and bumps the chart \`version\` to ${chart_version} (minor). Image to pin: \`${IMAGE_REF}\`. Merging publishes the chart."

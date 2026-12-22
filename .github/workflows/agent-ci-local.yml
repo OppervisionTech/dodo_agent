@@ -43,6 +43,7 @@ jobs:
           python3 tests/test-release-contract.py
           python3 tests/test-staging-bundle.py
           python3 tests/test-coverage-contract.py
+          bash tests/test-chart-bump.sh
 
   clippy:
     name: Clippy Lint
@@ -57,10 +58,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: |
+          # --workspace --all-targets: tests and every crate, not only the
+          # library code of the root package (Zs9nRAQc).
           if [ "${{ matrix.feature }}" = "linux" ]; then
-            cargo clippy --features linux -- -D warnings
+            cargo clippy --workspace --all-targets --features linux -- -D warnings
           else
-            cargo clippy --no-default-features --features ${{ matrix.feature }} -- -D warnings
+            cargo clippy --workspace --all-targets --no-default-features --features ${{ matrix.feature }} -- -D warnings
           fi
 
   test:
@@ -71,6 +74,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --features linux --all
+      # The Lite build compiles different code (no agent_platform::linux), so
+      # its tests run too (Zs9nRAQc).
+      - run: cargo test --no-default-features --features lite --workspace
 
   windows-cross:
     name: Windows cross build
