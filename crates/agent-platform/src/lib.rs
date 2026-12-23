@@ -9,6 +9,22 @@ pub mod windows;
 #[cfg(feature = "lite")]
 pub mod lite;
 
+#[cfg(test)]
+#[path = "../../../tests/support/logs.rs"]
+mod test_logs;
+
+/// Held by every test that forks while another test may have an executable
+/// fixture open for writing: the child inherits that descriptor and the exec
+/// of the fixture fails with ETXTBSY (HU305).
+#[cfg(all(test, unix))]
+pub(crate) static FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(test, unix))]
+pub(crate) fn fork_lock() -> std::sync::MutexGuard<'static, ()> {
+    // A failed test poisons the lock; the next test still runs.
+    FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -247,6 +263,42 @@ pub fn default_compression() -> common::CompressionType {
     return common::CompressionType::Zstd;
 }
 
+/// Logical CPUs and physical cores (HU301 D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuCounts {
+    pub logical: u32,
+    pub physical: u32,
+}
+
+/// What [`Platform::verify_host_identity`] found where the identity of this
+/// process came from (HU301 D3). Whatever it finds, the process keeps the
+/// identity it started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostIdentityCheck {
+    /// The source still holds the identity of this process.
+    Unchanged,
+    /// The persisted `host-id` was gone and was published again with the
+    /// identity of this process, without replacing anything.
+    Restored,
+    /// The source is gone and was not restored (a machine-id file).
+    Missing,
+    /// The source holds another valid identity. It was left untouched.
+    Different,
+    /// The agent's user may not read the source. It was left untouched.
+    Unreadable,
+    /// The source is not an identity: corrupt, too large, a directory, a
+    /// FIFO, a device or, for the persisted `host-id`, a symbolic link. It
+    /// was left untouched.
+    Invalid,
+    /// A source that comes before the one of this process now holds
+    /// another identity (a machine-id written after the boot): the next
+    /// start uses it. Nothing was written.
+    Superseded,
+    /// Nothing to check: `DODO_HOST_ID`, no identity resolved yet, or a
+    /// platform without the check.
+    NotVerified,
+}
+
 /// Platform abstraction trait for OS-specific operations.
 pub trait Platform: Send + Sync {
     fn info(&self) -> PlatformResult<PlatformInfo>;
@@ -269,6 +321,22 @@ pub trait Platform: Send + Sync {
     fn cgroup_memory(&self) -> PlatformResult<Option<CgroupMemoryInfo>>;
     fn file_hash(&self, path: &str) -> PlatformResult<String>;
     fn read_file_string(&self, path: &str) -> PlatformResult<String>;
+
+    /// The CPU counts of [`Platform::info`]. Linux and Lite read only
+    /// `/proc/cpuinfo`, without the rest of `info()` (HU301 D8).
+    fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
+        let info = self.info()?;
+        Ok(CpuCounts {
+            logical: info.cpu_count_logical,
+            physical: info.cpu_count_physical,
+        })
+    }
+
+    /// Re-reads where the boot identity came from, without ever generating
+    /// one, and warns when it changed (HU301 D3).
+    fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
+        Ok(HostIdentityCheck::NotVerified)
+    }
 }
 
 /// Create the appropriate platform implementation for the current build.

@@ -29,8 +29,19 @@ agent_id_path: "/var/lib/aegis/agent_id"
 
 labels: {}
 
+# Added as `env` / `version` to traces, metrics and logs (DQL `env:` / `version:`).
+# DODO_ENV / DODO_VERSION override these. An app's own resource attributes
+# (deployment.environment, service.version) take precedence. Restart to apply.
+# env: "production"
+# version: "1.4.2"
+
 redaction_patterns: []
 
+# interval_seconds is optional: without it a collector runs at its own
+# default. Each collector accepts a range (for example cpu 1-3600, logs 1-60,
+# heartbeat 10-30, kubernetes 15-300, otel only 1); a value outside it is a
+# validation error and the config is refused. A change applies without a
+# restart, except on security. Ranges: crates/agent-config/src/intervals.rs.
 collectors:
   - name: cpu
     enabled: true
@@ -64,6 +75,10 @@ collectors:
     parameters:
       scan_paths: "/etc/ssl/certs,/etc/pki/tls/certs"
 
+  # max_lines_per_sec (default 10000) holds per second of elapsed time, and a
+  # pass never takes more than 100000 lines: the effective limit is the lower
+  # of max_lines_per_sec and 100000 / interval_seconds. At 10000 lines/s, an
+  # interval above 10 s drops lines below max_lines_per_sec.
   - name: logs
     enabled: true
     interval_seconds: 1
@@ -116,3 +131,23 @@ collectors:
     interval_seconds: 10
     # Set DODO_AGENT_REDIS_URL env var to activate.
     # Example: redis://:password@localhost:6379
+
+  - name: nginx
+    enabled: true
+    interval_seconds: 15
+    # Set DODO_AGENT_NGINX_URL env var to activate (stub_status page).
+    # Example: http://127.0.0.1:8080/nginx_status
+
+  - name: mysql
+    enabled: true
+    interval_seconds: 15
+    # Set DODO_AGENT_MYSQL_DSN env var to activate.
+    # Example: mysql://dodo_monitor:password@localhost:3306/
+    # Grant: SELECT ON performance_schema.*
+
+  - name: kafka
+    enabled: true
+    interval_seconds: 30
+    # Set DODO_AGENT_KAFKA_BROKERS env var to activate (PLAINTEXT only).
+    # Example: kafka-1:9092,kafka-2:9092
+    # Set it on ONE agent per Kafka cluster.

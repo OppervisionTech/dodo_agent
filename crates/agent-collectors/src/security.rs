@@ -6,8 +6,9 @@
 //! FILE_INTEGRITY (hash changes on monitored files).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::{Collector, CollectorError, Envelope, SignalType};
 use agent_platform::{ListeningPort, Platform};
@@ -24,11 +25,16 @@ const DEFAULT_MONITORED_FILES: &[&str] = &[
 ];
 
 /// Snapshot of a listening port for comparison.
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PortKey {
     port: u16,
     protocol: String,
     bind_address: String,
+}
+
+fn is_loopback(addr: &str) -> bool {
+    let a = addr.trim_start_matches('[').trim_end_matches(']');
+    a.starts_with("127.") || a == "::1" || a == "localhost"
 }
 
 impl From<&ListeningPort> for PortKey {
@@ -38,6 +44,85 @@ impl From<&ListeningPort> for PortKey {
             protocol: lp.protocol.clone(),
             bind_address: lp.bind_address.clone(),
         }
+    }
+}
+
+/// Port alert policy: where seen ports persist, how long the learning
+/// baseline lasts, and which ports/processes never alert.
+#[derive(Debug, Clone, Default)]
+pub struct PortPolicy {
+    /// File that keeps seen ports across restarts. `None` keeps them in memory.
+    pub state_path: Option<PathBuf>,
+    /// After the first start, ports are only learned (no alerts) for this long.
+    pub learning: Duration,
+    /// Ports that never alert (e.g. 22, 80, 443).
+    pub allow_ports: HashSet<u16>,
+    /// (process name, port) pairs that never alert. A name alone is not
+    /// trusted: any binary can be called "nginx".
+    pub allow_process_ports: HashSet<(String, u16)>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PortMemory {
+    /// Unix seconds of the first start that created this file.
+    learning_started_at: u64,
+    ports: HashSet<PortKey>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl PortMemory {
+    fn load(path: Option<&PathBuf>) -> Self {
+        let loaded = path
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<PortMemory>(&b).ok());
+        loaded.unwrap_or_else(|| PortMemory {
+            learning_started_at: now_secs(),
+            ports: HashSet::new(),
+        })
+    }
+
+    fn save(&self, path: Option<&PathBuf>) {
+        let Some(path) = path else { return };
+        if let Err(e) = self.persist(path) {
+            tracing::warn!(path = %path.display(), error = %e, "could not persist seen ports");
+        }
+    }
+
+    /// Replaces the file in one step, through a temporary of this writer alone
+    /// that is synced first: no reader sees a torn file (HU306).
+    fn persist(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&serde_json::to_vec(self)?)?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    fn learning(&self, window: Duration) -> bool {
+        now_secs().saturating_sub(self.learning_started_at) < window.as_secs()
     }
 }
 
@@ -51,6 +136,11 @@ struct PreviousState {
 pub struct SecurityCollector {
     platform: Arc<dyn Platform>,
     previous: Mutex<Option<PreviousState>>,
+    /// Ports already reported since the agent started: a dev server or a
+    /// short-lived listener that comes and goes is one event, not one per cycle.
+    /// Persisted to `policy.state_path` so a restart does not re-alert.
+    seen_ports: Mutex<PortMemory>,
+    policy: PortPolicy,
     monitored_files: Vec<String>,
 }
 
@@ -76,8 +166,33 @@ impl SecurityCollector {
         Self {
             platform,
             previous: Mutex::new(None),
+            seen_ports: Mutex::new(PortMemory::load(None)),
+            policy: PortPolicy::default(),
             monitored_files,
         }
+    }
+
+    /// Apply a port policy: loads persisted seen ports from `state_path`.
+    pub fn with_port_policy(mut self, policy: PortPolicy) -> Self {
+        self.seen_ports = Mutex::new(PortMemory::load(policy.state_path.as_ref()));
+        self.policy = policy;
+        self
+    }
+
+    /// True when a port change should alert: not loopback, not allowlisted,
+    /// not seen before (recorded either way), and past the learning window.
+    fn should_alert(&self, mem: &mut PortMemory, key: &PortKey, process: &str) -> bool {
+        if is_loopback(&key.bind_address) {
+            return false;
+        }
+        let first_time = mem.ports.insert(key.clone());
+        first_time
+            && !mem.learning(self.policy.learning)
+            && !self.policy.allow_ports.contains(&key.port)
+            && !self
+                .policy
+                .allow_process_ports
+                .contains(&(process.to_string(), key.port))
     }
 }
 
@@ -147,8 +262,18 @@ impl Collector for SecurityCollector {
                 let prev_keys: HashSet<&PortKey> = prev.ports.keys().collect();
                 let curr_keys: HashSet<&PortKey> = current_port_map.keys().collect();
 
-                // New ports (in current but not in previous)
+                // New ports (in current but not in previous). Loopback binds are
+                // not reachable from outside, and a port seen before is not new.
+                let mut seen = self.seen_ports.lock().await;
+                let before = seen.ports.len();
                 for key in curr_keys.difference(&prev_keys) {
+                    let process = current_port_map
+                        .get(*key)
+                        .map(|lp| lp.process_name.as_str())
+                        .unwrap_or("");
+                    if !self.should_alert(&mut seen, key, process) {
+                        continue;
+                    }
                     if let Some(lp) = current_port_map.get(key) {
                         tracing::info!(
                             port = lp.port,
@@ -158,7 +283,7 @@ impl Collector for SecurityCollector {
                         );
                         envelopes.push(security_event_envelope(
                             "PORT_CHANGE",
-                            "medium",
+                            "low",
                             &format!(
                                 "New listening port detected: {}:{}/{} ({})",
                                 lp.bind_address, lp.port, lp.protocol, lp.process_name
@@ -177,6 +302,15 @@ impl Collector for SecurityCollector {
 
                 // Removed ports (in previous but not in current)
                 for key in prev_keys.difference(&curr_keys) {
+                    // A listener that already came and went once stays quiet.
+                    let process = prev
+                        .ports
+                        .get(*key)
+                        .map(|lp| lp.process_name.as_str())
+                        .unwrap_or("");
+                    if !self.should_alert(&mut seen, key, process) {
+                        continue;
+                    }
                     if let Some(lp) = prev.ports.get(key) {
                         tracing::info!(
                             port = lp.port,
@@ -201,6 +335,11 @@ impl Collector for SecurityCollector {
                         ));
                     }
                 }
+
+                if seen.ports.len() != before {
+                    seen.save(self.policy.state_path.as_ref());
+                }
+                drop(seen);
 
                 // --- File integrity changes ---
                 for (path, current_hash) in &current_file_hashes {
@@ -271,6 +410,23 @@ impl Collector for SecurityCollector {
                 );
             }
 
+            if prev_guard.is_none() {
+                // Baseline: ports open at start are known, so their later
+                // close/reopen stays quiet across restarts too.
+                let mut seen = self.seen_ports.lock().await;
+                let before = seen.ports.len();
+                for key in current_port_map.keys() {
+                    if !is_loopback(&key.bind_address) {
+                        seen.ports.insert(key.clone());
+                    }
+                }
+                if seen.ports.len() != before
+                    || self.policy.state_path.as_ref().is_some_and(|p| !p.exists())
+                {
+                    seen.save(self.policy.state_path.as_ref());
+                }
+            }
+
             // Store current state as previous
             *prev_guard = Some(PreviousState {
                 ports: current_port_map,
@@ -334,5 +490,107 @@ mod tests {
             collector.monitored_files.len(),
             DEFAULT_MONITORED_FILES.len() + 1
         );
+    }
+
+    #[test]
+    fn loopback_binds_are_not_exposed() {
+        for a in ["127.0.0.1", "127.0.0.53", "::1", "[::1]", "localhost"] {
+            assert!(is_loopback(a), "{a}");
+        }
+        for a in ["0.0.0.0", "::", "192.168.0.10", "10.244.0.5"] {
+            assert!(!is_loopback(a), "{a}");
+        }
+    }
+
+    fn key(port: u16) -> PortKey {
+        PortKey {
+            port,
+            protocol: "tcp".into(),
+            bind_address: "0.0.0.0".into(),
+        }
+    }
+
+    fn collector(policy: PortPolicy) -> SecurityCollector {
+        let platform = Arc::new(MockPlatform::new()) as Arc<dyn Platform>;
+        SecurityCollector::new(platform, None).with_port_policy(policy)
+    }
+
+    #[tokio::test]
+    async fn seen_port_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("seen-ports-{}", std::process::id()));
+        let path = dir.join("seen_ports.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let policy = PortPolicy {
+            state_path: Some(path.clone()),
+            ..Default::default()
+        };
+
+        let first = collector(policy.clone());
+        {
+            let mut mem = first.seen_ports.lock().await;
+            assert!(first.should_alert(&mut mem, &key(8080), "node"));
+            mem.save(policy.state_path.as_ref());
+        }
+
+        // "Restart": a new collector loads the file and stays quiet.
+        let second = collector(policy);
+        let mut mem = second.seen_ports.lock().await;
+        assert!(!second.should_alert(&mut mem, &key(8080), "node"));
+        assert!(second.should_alert(&mut mem, &key(9090), "node"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn learning_window_and_allowlist_suppress() {
+        let learning = collector(PortPolicy {
+            learning: Duration::from_secs(24 * 3600),
+            ..Default::default()
+        });
+        let mut mem = learning.seen_ports.lock().await;
+        assert!(!learning.should_alert(&mut mem, &key(8080), "node"));
+        assert!(mem.ports.contains(&key(8080)), "learned during baseline");
+        drop(mem);
+
+        let allow = collector(PortPolicy {
+            allow_ports: [443].into_iter().collect(),
+            allow_process_ports: [("nginx".to_string(), 8081)].into_iter().collect(),
+            ..Default::default()
+        });
+        let mut mem = allow.seen_ports.lock().await;
+        assert!(!allow.should_alert(&mut mem, &key(443), "x"));
+        assert!(!allow.should_alert(&mut mem, &key(8081), "nginx"));
+        // Same name on another port is not trusted.
+        assert!(allow.should_alert(&mut mem, &key(8082), "nginx"));
+        assert!(!allow.should_alert(
+            &mut mem,
+            &PortKey {
+                bind_address: "127.0.0.1".into(),
+                ..key(9000)
+            },
+            "x"
+        ));
+        assert!(allow.should_alert(&mut mem, &key(9001), "x"));
+    }
+
+    #[test]
+    fn concurrent_saves_of_seen_ports_never_collide() {
+        // HU306: one temporary name shared by every writer.
+        let directory = std::env::temp_dir().join(format!("dodo-ports-{}", uuid::Uuid::new_v4()));
+        let path = directory.join("seen-ports.json");
+        let memory = PortMemory::load(None);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..100 {
+                        memory.persist(&path).unwrap();
+                    }
+                });
+            }
+        });
+        serde_json::from_slice::<PortMemory>(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

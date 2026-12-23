@@ -14,6 +14,14 @@ pub fn merge(local: &LocalAgentConfig, remote: &LocalAgentConfig) -> LocalAgentC
         merged.labels = remote.labels.clone();
     }
 
+    if remote.env.is_some() {
+        merged.env = remote.env.clone();
+    }
+
+    if remote.version.is_some() {
+        merged.version = remote.version.clone();
+    }
+
     if !remote.redaction_patterns.is_empty() {
         merged.redaction_patterns = remote.redaction_patterns.clone();
     }
@@ -51,7 +59,7 @@ mod tests {
             collectors: vec![crate::CollectorLocalConfig {
                 name: "cpu".to_string(),
                 enabled: true,
-                interval_seconds: 10,
+                interval_seconds: Some(10),
                 parameters: Default::default(),
             }],
             ..Default::default()
@@ -59,7 +67,7 @@ mod tests {
 
         let merged = merge(&local, &remote);
         assert_eq!(merged.collectors.len(), 1);
-        assert_eq!(merged.collectors[0].interval_seconds, 10);
+        assert_eq!(merged.collectors[0].interval_seconds, Some(10));
     }
 
     #[test]

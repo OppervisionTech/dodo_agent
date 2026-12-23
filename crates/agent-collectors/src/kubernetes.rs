@@ -11,7 +11,9 @@
 //!    the same rollout; the backend deduplicates on (workload, revision).
 //! 2. **Pod resources on this node** — requests, limits and usage (from
 //!    metrics.k8s.io) per container, the input for container rightsizing.
-//! 3. **This node** — allocatable CPU/memory and its instance type, so cost
+//! 3. **Cluster object state** — Deployment replicas, HPAs and PVCs, from one
+//!    agent only (see `kubernetes_state`).
+//! 4. **This node** — allocatable CPU/memory and its instance type, so cost
 //!    can be attributed to workloads.
 //!
 //! # SECURITY
@@ -20,7 +22,6 @@
 //!   server's certificate is verified against that CA (no system roots).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,9 +29,16 @@ use agent_core::{Collector, CollectorError, Envelope, SignalType};
 use agent_platform::Platform;
 use serde_json::{json, Value};
 
+use crate::kubernetes_state;
+
 const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
-/// Pod/node resource metrics every Nth tick (15s ticks → once a minute).
-const RESOURCES_EVERY: u64 = 4;
+/// Pod/node resources and cluster state go out once a minute by the clock,
+/// whatever the pass interval; from a minute up, on every pass (HU286 D5).
+const RESOURCES_EVERY: Duration = Duration::from_secs(60);
+/// A pass this close to the minute counts. The clock is the start of the
+/// pass (HU286 review I2), so this only covers the tick's imprecision: a pass
+/// starts on its tick give or take the timer and the runtime's scheduling.
+const RESOURCES_SLACK: Duration = Duration::from_secs(1);
 const WORKLOAD_KINDS: [(&str, &str); 3] = [
     ("Deployment", "/apis/apps/v1/deployments?limit=500"),
     ("StatefulSet", "/apis/apps/v1/statefulsets?limit=500"),
@@ -125,13 +133,19 @@ pub struct KubernetesCollector {
     /// key → last seen state; None until the first scan primed it (the
     /// first scan never emits: an agent restart is not a rollout).
     workloads: Mutex<Option<HashMap<String, WorkloadState>>>,
-    ticks: AtomicU64,
+    /// Pods and container restart counts seen in the last scan of this node.
+    pods: Mutex<Option<PodLifecycle>>,
+    /// When the resources block last went out (tokio clock, so tests can
+    /// drive it); None until the first pass.
+    resources_sent: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl KubernetesCollector {
     pub fn new(platform: Arc<dyn Platform>) -> Self {
         let in_kubernetes = std::env::var("KUBERNETES_SERVICE_HOST").is_ok();
-        let pod_name = std::env::var("HOSTNAME").ok();
+        let pod_name = std::env::var("POD_NAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok();
         let namespace = std::env::var("POD_NAMESPACE")
             .or_else(|_| std::env::var("KUBERNETES_NAMESPACE"))
             .ok();
@@ -165,13 +179,34 @@ impl KubernetesCollector {
             node_name,
             api,
             workloads: Mutex::new(None),
-            ticks: AtomicU64::new(0),
+            pods: Mutex::new(None),
+            resources_sent: Mutex::new(None),
         }
     }
 
     /// Whether the agent detected a Kubernetes environment.
     pub fn is_kubernetes(&self) -> bool {
         self.in_kubernetes
+    }
+
+    /// Whether the pass that started at `now` sends the pod/node resources
+    /// and the cluster state: the first pass, then once [`RESOURCES_EVERY`]
+    /// has gone by. `now` is the start of the pass, read before the workload
+    /// scan, whose latency varies (HU286 review I2).
+    fn resources_due(&self, now: tokio::time::Instant) -> bool {
+        let mut sent = match self.resources_sent.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let due = sent.map_or(true, |at| {
+            now.saturating_duration_since(at)
+                .saturating_add(RESOURCES_SLACK)
+                >= RESOURCES_EVERY
+        });
+        if due {
+            *sent = Some(now);
+        }
+        due
     }
 
     async fn scan_workloads(&self, api: &K8sApi) -> Vec<Envelope> {
@@ -214,6 +249,56 @@ impl KubernetesCollector {
             .collect()
     }
 
+    /// Every item of a list, following `continue` (bounded).
+    async fn list_all(&self, api: &K8sApi, path: &str) -> Result<Value, CollectorError> {
+        let mut items = Vec::new();
+        let mut next = String::new();
+        for _ in 0..20 {
+            let mut page = api.get(&format!("{path}{next}")).await?;
+            if let Some(Value::Array(page_items)) = page.get_mut("items").map(Value::take) {
+                items.extend(page_items);
+            }
+            match page.pointer("/metadata/continue").and_then(Value::as_str) {
+                Some(token) if !token.is_empty() => next = format!("&continue={token}"),
+                _ => break,
+            }
+        }
+        Ok(json!({ "items": items }))
+    }
+
+    async fn scan_state(&self, api: &K8sApi) -> Vec<Envelope> {
+        if let (Some(ns), Some(pod)) = (self.namespace.as_deref(), self.pod_name.as_deref()) {
+            let path = format!("/api/v1/namespaces/{ns}/pods?limit=500");
+            match self.list_all(api, &path).await {
+                Ok(pods) if !kubernetes_state::is_reporter(&pods, pod) => return Vec::new(),
+                Ok(_) => {}
+                // Without knowing, stay quiet rather than report N times.
+                Err(e) => {
+                    tracing::debug!(error = %e, "reporter election failed");
+                    return Vec::new();
+                }
+            }
+        }
+        type Build = fn(&Value) -> Vec<Envelope>;
+        let sources: [(&str, Build); 3] = [
+            (
+                kubernetes_state::DEPLOYMENTS_PATH,
+                kubernetes_state::deployment_metrics,
+            ),
+            (kubernetes_state::HPA_PATH, kubernetes_state::hpa_metrics),
+            (kubernetes_state::PVC_PATH, kubernetes_state::pvc_metrics),
+        ];
+        let mut out = Vec::new();
+        for (path, build) in sources {
+            // Each kind on its own: an older ClusterRole may not allow all.
+            match self.list_all(api, path).await {
+                Ok(list) => out.extend(build(&list)),
+                Err(e) => tracing::debug!(error = %e, "cluster state list failed"),
+            }
+        }
+        out
+    }
+
     async fn scan_resources(&self, api: &K8sApi, node: &str) -> Vec<Envelope> {
         let mut out = Vec::new();
         let node_obj = api.get(&format!("/api/v1/nodes/{node}")).await.ok();
@@ -244,6 +329,13 @@ impl KubernetesCollector {
             node,
             &instance_type,
         ));
+        let mut guard = match self.pods.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let primed = guard.is_some();
+        let state = guard.get_or_insert_with(PodLifecycle::default);
+        out.extend(state.scan(&pods, node, primed));
         out
     }
 }
@@ -268,6 +360,8 @@ impl Collector for KubernetesCollector {
         Box<dyn std::future::Future<Output = Result<Vec<Envelope>, CollectorError>> + Send + '_>,
     > {
         Box::pin(async move {
+            // The pass starts here: the resources block goes by this instant.
+            let started = tokio::time::Instant::now();
             if !self.in_kubernetes {
                 // Not in K8s — silently return empty (not an error).
                 return Ok(Vec::new());
@@ -293,8 +387,8 @@ impl Collector for KubernetesCollector {
             };
             envelopes.extend(self.scan_workloads(api).await);
 
-            let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
-            if tick % RESOURCES_EVERY == 0 {
+            if self.resources_due(started) {
+                envelopes.extend(self.scan_state(api).await);
                 if let Some(node) = self.node_name.as_deref() {
                     envelopes.extend(self.scan_resources(api, node).await);
                 }
@@ -416,6 +510,211 @@ fn rollout_envelope(w: &WorkloadSnapshot, previous: Option<&WorkloadState>) -> E
             "previous_version": if previous_image.is_empty() { String::new() } else { image_version(&previous_image) },
         }),
     )
+}
+
+/// A pod as remembered between scans.
+#[derive(Debug, Clone)]
+struct SeenPod {
+    namespace: String,
+    name: String,
+    workload: String,
+    workload_kind: String,
+    /// pod-template-hash / controller-revision-hash: which revision it ran.
+    revision: String,
+}
+
+/// Pod lifecycle on this node between scans: container restarts (OOMKilled,
+/// crashes) and pods that went away (killed, evicted, deleted). Each change
+/// becomes a log line and per-scan metrics the backend alerts on.
+#[derive(Debug, Default)]
+pub(crate) struct PodLifecycle {
+    /// pod uid → pod
+    pods: HashMap<String, SeenPod>,
+    /// (namespace, pod, container) → restartCount
+    restarts: HashMap<(String, String, String), u64>,
+}
+
+impl PodLifecycle {
+    /// Compare this scan with the last one. `primed` is false on the first
+    /// scan, which only records state (an agent restart is not an event).
+    pub(crate) fn scan(&mut self, pods: &Value, node: &str, primed: bool) -> Vec<Envelope> {
+        let mut out = Vec::new();
+        let mut seen: HashMap<String, SeenPod> = HashMap::new();
+        let mut restarts: HashMap<(String, String, String), u64> = HashMap::new();
+        for pod in pods
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let str_at = |p: &str| pod.pointer(p).and_then(Value::as_str).unwrap_or("");
+            let (uid, ns, name) = (
+                str_at("/metadata/uid"),
+                str_at("/metadata/namespace"),
+                str_at("/metadata/name"),
+            );
+            if uid.is_empty() {
+                continue;
+            }
+            let (workload_kind, workload) = pod_workload(pod);
+            let terminating = pod.pointer("/metadata/deletionTimestamp").is_some();
+            let statuses = pod
+                .pointer("/status/containerStatuses")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let ready = !statuses.is_empty()
+                && statuses
+                    .iter()
+                    .all(|c| c.get("ready").and_then(Value::as_bool) == Some(true));
+            out.push(crate::helpers::metric_envelope(
+                "k8s.pod.ready",
+                if ready { 1.0 } else { 0.0 },
+                &[
+                    ("namespace", ns),
+                    ("pod", name),
+                    ("workload", workload.as_str()),
+                    ("workload_kind", workload_kind.as_str()),
+                    ("node", node),
+                ],
+                "gauge",
+            ));
+            for c in &statuses {
+                let cname = c.get("name").and_then(Value::as_str).unwrap_or("");
+                let count = c.get("restartCount").and_then(Value::as_u64).unwrap_or(0);
+                let key = (ns.to_string(), name.to_string(), cname.to_string());
+                let before = self.restarts.get(&key).copied();
+                restarts.insert(key, count);
+                // A pod seen for the first time brings its old restarts: not new.
+                // A pod being deleted is not restarting either: kubelet may bump
+                // restartCount while it tears containers down (kubectl delete,
+                // rollout), which read as a crash next to the real "terminated".
+                let increase = match before {
+                    Some(b) if primed && !terminating && count > b => count - b,
+                    _ => 0,
+                };
+                let reason = c
+                    .pointer("/lastState/terminated/reason")
+                    .and_then(Value::as_str)
+                    .or_else(|| c.pointer("/state/waiting/reason").and_then(Value::as_str))
+                    .unwrap_or("");
+                let labels = [
+                    ("namespace", ns),
+                    ("pod", name),
+                    ("container", cname),
+                    ("workload", workload.as_str()),
+                    ("workload_kind", workload_kind.as_str()),
+                    ("node", node),
+                    ("reason", reason),
+                ];
+                out.push(crate::helpers::metric_envelope(
+                    "k8s.container.restarts",
+                    count as f64,
+                    &labels,
+                    "gauge",
+                ));
+                out.push(crate::helpers::metric_envelope(
+                    "k8s.container.restarts.increase",
+                    increase as f64,
+                    &labels,
+                    "gauge",
+                ));
+                if increase > 0 {
+                    let exit = c
+                        .pointer("/lastState/terminated/exitCode")
+                        .and_then(Value::as_i64)
+                        .map(|e| format!(", exit code {e}"))
+                        .unwrap_or_default();
+                    let why = if reason.is_empty() { "unknown" } else { reason };
+                    out.push(crate::helpers::log_envelope(
+                        &format!(
+                            "Container {cname} of pod {ns}/{name} restarted {increase}x ({why}{exit})"
+                        ),
+                        if reason == "OOMKilled" { "ERROR" } else { "WARN" },
+                        "kubernetes",
+                        &labels,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            let revision = label(pod, "pod-template-hash")
+                .or_else(|| label(pod, "controller-revision-hash"))
+                .unwrap_or_default();
+            seen.insert(
+                uid.to_string(),
+                SeenPod {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                    workload,
+                    workload_kind,
+                    revision,
+                },
+            );
+        }
+
+        // Pods gone since the last scan, counted per workload.
+        let mut gone: HashMap<(String, String, String), u64> = HashMap::new();
+        if primed {
+            for (uid, p) in &self.pods {
+                if seen.contains_key(uid) {
+                    continue;
+                }
+                // Replaced by a rollout (a pod of the same workload now runs
+                // another revision): a deploy, not a failure.
+                let rolled = !p.revision.is_empty()
+                    && seen.values().any(|q| {
+                        q.namespace == p.namespace
+                            && q.workload == p.workload
+                            && !q.revision.is_empty()
+                            && q.revision != p.revision
+                    });
+                if rolled {
+                    continue;
+                }
+                *gone
+                    .entry((
+                        p.namespace.clone(),
+                        p.workload.clone(),
+                        p.workload_kind.clone(),
+                    ))
+                    .or_default() += 1;
+                out.push(crate::helpers::log_envelope(
+                    &format!(
+                        "Pod {}/{} of {} {} terminated",
+                        p.namespace, p.name, p.workload_kind, p.workload
+                    ),
+                    "ERROR",
+                    "kubernetes",
+                    &[
+                        ("namespace", p.namespace.as_str()),
+                        ("pod", p.name.as_str()),
+                        ("workload", p.workload.as_str()),
+                        ("workload_kind", p.workload_kind.as_str()),
+                        ("node", node),
+                    ],
+                    None,
+                    None,
+                ));
+            }
+        }
+        for ((ns, workload, kind), n) in &gone {
+            out.push(crate::helpers::metric_envelope(
+                "k8s.workload.pods_terminated",
+                *n as f64,
+                &[
+                    ("namespace", ns.as_str()),
+                    ("workload", workload.as_str()),
+                    ("workload_kind", kind.as_str()),
+                    ("node", node),
+                ],
+                "gauge",
+            ));
+        }
+        self.pods = seen;
+        self.restarts = restarts;
+        out
+    }
 }
 
 /// CPU quantity ("250m", "2", "1.5") in cores.
@@ -641,6 +940,22 @@ pub(crate) fn pod_resource_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cluster state against a real API server through `kubectl proxy`.
+    #[tokio::test]
+    #[ignore = "needs a cluster: K8S_PROXY_URL=http://127.0.0.1:8001"]
+    async fn live_cluster_state() {
+        let api = K8sApi {
+            base: std::env::var("K8S_PROXY_URL").expect("K8S_PROXY_URL"),
+            token: String::new(),
+            client: reqwest::Client::new(),
+        };
+        let mut c = KubernetesCollector::new(Arc::from(agent_platform::create_platform()));
+        c.namespace = None; // no DaemonSet around: report
+        for env in c.scan_state(&api).await {
+            crate::helpers::print_metric(&env);
+        }
+    }
     use agent_platform::common::MockPlatform;
 
     #[tokio::test]
@@ -658,6 +973,160 @@ mod tests {
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new());
         let collector = KubernetesCollector::new(platform);
         assert_eq!(collector.name(), "kubernetes");
+    }
+
+    fn mock_collector() -> KubernetesCollector {
+        KubernetesCollector::new(Arc::new(MockPlatform::new()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_go_out_once_a_minute_at_any_interval() {
+        // HU286 AC6, D5: the block follows the clock, not the pass count.
+        for interval in [15, 30] {
+            let collector = mock_collector();
+            let start = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            while start.elapsed() < Duration::from_secs(300) {
+                if collector.resources_due(tokio::time::Instant::now()) {
+                    sent.push(start.elapsed().as_secs());
+                }
+                tokio::time::advance(Duration::from_secs(interval)).await;
+            }
+            assert_eq!(sent, [0, 60, 120, 180, 240], "passes of {interval} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_go_out_every_pass_from_a_minute_up() {
+        let collector = mock_collector();
+        for pass in 0..3 {
+            assert!(
+                collector.resources_due(tokio::time::Instant::now()),
+                "pass {pass} of 90 s"
+            );
+            tokio::time::advance(Duration::from_secs(90)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_a_hair_before_the_minute_still_counts() {
+        // One second of slack for the tick's imprecision: a pass starts on
+        // its tick give or take the timer and the runtime's scheduling.
+        let collector = mock_collector();
+        assert!(collector.resources_due(tokio::time::Instant::now()));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            !collector.resources_due(tokio::time::Instant::now()),
+            "30 s"
+        );
+        tokio::time::advance(Duration::from_millis(29_600)).await;
+        assert!(
+            collector.resources_due(tokio::time::Instant::now()),
+            "59.6 s"
+        );
+        tokio::time::advance(Duration::from_secs(58)).await;
+        assert!(
+            !collector.resources_due(tokio::time::Instant::now()),
+            "58 s"
+        );
+    }
+
+    /// A minimal HTTP/1.1 stand-in for the kube-apiserver: every GET gets an
+    /// empty list. The first request after `delay` is set waits that long,
+    /// and every path is recorded.
+    struct FakeApi {
+        base: String,
+        delay: Arc<Mutex<Duration>>,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn fake_api() -> FakeApi {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let delay = Arc::new(Mutex::new(Duration::ZERO));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let (d, p) = (delay.clone(), paths.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (d, p) = (d.clone(), p.clone());
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&pending[..end]).to_string();
+                            pending.drain(..end + 4);
+                            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                            p.lock().unwrap().push(path);
+                            let wait = std::mem::take(&mut *d.lock().unwrap());
+                            tokio::time::sleep(wait).await;
+                            let body = r#"{"items":[]}"#;
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if socket.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        FakeApi { base, delay, paths }
+    }
+
+    /// A collector in a fake cluster: no reporter election (no namespace or
+    /// pod), and a node, so the resources block asks for that node.
+    fn fake_cluster_collector(api: &FakeApi) -> KubernetesCollector {
+        let mut collector = mock_collector();
+        collector.in_kubernetes = true;
+        collector.namespace = None;
+        collector.pod_name = None;
+        collector.node_name = Some("node-1".into());
+        collector.api = Some(K8sApi {
+            base: api.base.clone(),
+            token: String::new(),
+            client: reqwest::Client::new(),
+        });
+        collector
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_follow_the_pass_start_whatever_the_scan_latency() {
+        // HU286 review I2: the block's clock is the start of the pass. The
+        // workload scan comes first and its latency varies: a first pass
+        // 2.2 s slower than the next ones made the minute's pass miss the
+        // block (15 s: 0, 75, 135 s).
+        for interval in [15u64, 30, 60] {
+            let api = fake_api().await;
+            let collector = fake_cluster_collector(&api);
+            let start = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            for k in 0..=(300 / interval) {
+                tokio::time::sleep_until(start + Duration::from_secs(interval * k)).await;
+                let latency = if k == 0 { 2_500 } else { 300 };
+                *api.delay.lock().unwrap() = Duration::from_millis(latency);
+                let before = api.paths.lock().unwrap().len();
+                collector.collect().await.unwrap();
+                let paths = api.paths.lock().unwrap();
+                if paths[before..].iter().any(|p| p == "/api/v1/nodes/node-1") {
+                    sent.push(interval * k);
+                }
+            }
+            assert_eq!(sent, [0, 60, 120, 180, 240, 300], "passes of {interval} s");
+        }
     }
 
     #[test]
@@ -765,5 +1234,85 @@ mod tests {
             pod_workload(&pods["items"][0]),
             ("Deployment".to_string(), "checkout-api".to_string())
         );
+    }
+
+    fn pod(uid: &str, name: &str, restarts: u64, reason: &str) -> Value {
+        json!({
+            "metadata": {"uid": uid, "namespace": "shop", "name": name,
+                "ownerReferences": [{"kind": "ReplicaSet", "name": "api-5d8f"}]},
+            "status": {"containerStatuses": [{"name": "app", "ready": true,
+                "restartCount": restarts,
+                "lastState": {"terminated": {"reason": reason, "exitCode": 137}}}]}
+        })
+    }
+
+    fn logs(env: &[Envelope]) -> usize {
+        env.iter()
+            .filter(|e| e.signal_type == SignalType::Log)
+            .count()
+    }
+
+    #[test]
+    fn first_scan_only_records_state() {
+        let mut lc = PodLifecycle::default();
+        let out = lc.scan(
+            &json!({"items": [pod("u1", "api-1", 3, "OOMKilled")]}),
+            "n1",
+            false,
+        );
+        assert_eq!(logs(&out), 0);
+    }
+
+    #[test]
+    fn restart_increase_logs_reason() {
+        let mut lc = PodLifecycle::default();
+        lc.scan(&json!({"items": [pod("u1", "api-1", 0, "")]}), "n1", false);
+        let out = lc.scan(
+            &json!({"items": [pod("u1", "api-1", 2, "OOMKilled")]}),
+            "n1",
+            true,
+        );
+        assert_eq!(logs(&out), 1);
+    }
+
+    #[test]
+    fn restart_while_terminating_is_not_reported() {
+        let mut lc = PodLifecycle::default();
+        lc.scan(&json!({"items": [pod("u1", "api-1", 0, "")]}), "n1", false);
+        let mut dying = pod("u1", "api-1", 1, "Error");
+        dying["metadata"]["deletionTimestamp"] = json!("2026-11-24T01:13:49Z");
+        let out = lc.scan(&json!({"items": [dying]}), "n1", true);
+        assert_eq!(logs(&out), 0, "a pod being deleted is not a restart");
+    }
+
+    #[test]
+    fn pod_replaced_by_a_rollout_is_not_reported() {
+        let with_rev = |uid: &str, name: &str, rev: &str| {
+            let mut p = pod(uid, name, 0, "");
+            p["metadata"]["labels"] = json!({"pod-template-hash": rev});
+            p
+        };
+        let mut lc = PodLifecycle::default();
+        lc.scan(
+            &json!({"items": [with_rev("u1", "api-1", "aaa")]}),
+            "n1",
+            false,
+        );
+        let out = lc.scan(
+            &json!({"items": [with_rev("u2", "api-2", "bbb")]}),
+            "n1",
+            true,
+        );
+        assert_eq!(logs(&out), 0);
+    }
+
+    #[test]
+    fn pod_gone_is_reported() {
+        let mut lc = PodLifecycle::default();
+        lc.scan(&json!({"items": [pod("u1", "api-1", 0, "")]}), "n1", false);
+        let out = lc.scan(&json!({"items": [pod("u2", "api-2", 0, "")]}), "n1", true);
+        // the old pod is gone; the new one is not a restart
+        assert_eq!(logs(&out), 1);
+        assert_eq!(out.len(), 1 + 2 + 1 + 1); // ready, restarts x2, log, terminated
     }
 }

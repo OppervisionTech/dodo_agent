@@ -173,23 +173,25 @@ impl Collector for CpuCollector {
             // ------------------------------------------------------------------
             // CPU counts
             // ------------------------------------------------------------------
-            match self.platform.info() {
-                Ok(info) => {
+            // Not info(): every 5 s, it would also resolve the host
+            // identity and read six files (HU301 D8).
+            match self.platform.cpu_counts() {
+                Ok(counts) => {
                     envelopes.push(metric_envelope(
                         "cpu.count.logical",
-                        info.cpu_count_logical as f64,
+                        counts.logical as f64,
                         &[],
                         "gauge",
                     ));
                     envelopes.push(metric_envelope(
                         "cpu.count.physical",
-                        info.cpu_count_physical as f64,
+                        counts.physical as f64,
                         &[],
                         "gauge",
                     ));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed to read platform info for CPU counts");
+                    tracing::warn!(error = %e, "failed to read CPU counts");
                 }
             }
 
@@ -232,6 +234,7 @@ impl Collector for CpuCollector {
 mod tests {
     use super::*;
     use crate::helpers::MetricPayload;
+    use crate::test_platform::TestPlatform;
     use agent_platform::common::MockPlatform;
     use prost::Message;
 
@@ -279,5 +282,35 @@ mod tests {
         let names = metric_names(&envelopes);
         assert!(names.contains(&"cpu.load.1m".to_string()));
         assert!(names.contains(&"cpu.count.logical".to_string()));
+    }
+
+    /// HU301 AC7, D8: the CPU counts no longer go through `info()`, which
+    /// resolves the host identity and reads six files, so a failing
+    /// `info()` costs neither the counts nor a call every 5 s.
+    #[tokio::test]
+    async fn cpu_counts_do_not_call_info() {
+        let platform = Arc::new(TestPlatform {
+            info_fails: true,
+            ..TestPlatform::default()
+        });
+        let collector = CpuCollector::new(platform.clone());
+        for _ in 0..10 {
+            let envelopes = collector.collect().await.unwrap();
+            let counts: Vec<(String, f64)> = envelopes
+                .iter()
+                .filter_map(|e| MetricPayload::decode(e.payload.as_slice()).ok())
+                .filter(|p| p.name.starts_with("cpu.count."))
+                .map(|p| (p.name, p.value))
+                .collect();
+            assert_eq!(
+                counts,
+                [
+                    ("cpu.count.logical".to_string(), 8.0),
+                    ("cpu.count.physical".to_string(), 4.0)
+                ]
+            );
+        }
+        assert_eq!(TestPlatform::calls(&platform.info_calls), 0);
+        assert_eq!(TestPlatform::calls(&platform.cpu_counts_calls), 10);
     }
 }

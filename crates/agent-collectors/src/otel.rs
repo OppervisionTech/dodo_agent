@@ -33,8 +33,52 @@ use crate::helpers;
 // Constants
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 const GRPC_LISTEN_ADDR: &str = "127.0.0.1:4317";
+#[cfg(test)]
 const HTTP_LISTEN_ADDR: &str = "127.0.0.1:4318";
+const GRPC_PORT: u16 = 4317;
+const HTTP_PORT: u16 = 4318;
+
+/// Env var that lets containers on the same host reach the receiver, e.g.
+/// `DODO_OTEL_BIND_HOST=172.17.0.1` (docker0 bridge). Only loopback or
+/// private (RFC1918 / IPv6 ULA) addresses are accepted: the receiver has no
+/// auth, so it must never be exposed on 0.0.0.0 or a public interface.
+pub const OTEL_BIND_HOST_ENV: &str = "DODO_OTEL_BIND_HOST";
+
+/// Returns true when `ip` is safe to bind the unauthenticated receiver on.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn is_allowed_bind_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// Resolves the bind IP from an optional override, falling back to loopback
+/// when unset, unparsable, or not private.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn resolve_bind_ip(raw: Option<&str>) -> std::net::IpAddr {
+    let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => loopback,
+        Some(v) => match v.parse::<std::net::IpAddr>() {
+            Ok(ip) if is_allowed_bind_ip(ip) => ip,
+            _ => {
+                warn!(
+                    value = v,
+                    "{OTEL_BIND_HOST_ENV} must be a loopback or private IP; using 127.0.0.1"
+                );
+                loopback
+            }
+        },
+    }
+}
+
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn bind_ip() -> std::net::IpAddr {
+    resolve_bind_ip(std::env::var(OTEL_BIND_HOST_ENV).ok().as_deref())
+}
 const BUFFER_CAPACITY: usize = 10_000;
 const CAPACITY_REJECTION: &str = "receiver capacity exceeded";
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -343,6 +387,8 @@ pub(crate) mod otlp {
     pub struct LogRecord {
         #[prost(fixed64, tag = "1")]
         pub time_unix_nano: u64,
+        #[prost(fixed64, tag = "11")]
+        pub observed_time_unix_nano: u64,
         #[prost(enumeration = "SeverityNumber", tag = "2")]
         pub severity_number: i32,
         #[prost(string, tag = "3")]
@@ -567,7 +613,7 @@ fn convert_traces(req: &otlp::ExportTraceServiceRequest) -> Vec<Envelope> {
                     .unwrap_or("UNSET");
 
                 let mut attrs: Vec<(&str, &str)> = Vec::new();
-                let attr_strings: Vec<(String, String)> = span
+                let mut attr_strings: Vec<(String, String)> = span
                     .attributes
                     .iter()
                     .filter_map(|kv| {
@@ -588,6 +634,8 @@ fn convert_traces(req: &otlp::ExportTraceServiceRequest) -> Vec<Envelope> {
                         })
                     })
                     .collect();
+                push_resource_tags(resource_attrs, &mut attr_strings);
+                push_k8s_tags(resource_attrs, &mut attr_strings);
                 for (k, v) in &attr_strings {
                     attrs.push((k.as_str(), v.as_str()));
                 }
@@ -628,7 +676,8 @@ fn convert_metrics(req: &otlp::ExportMetricsServiceRequest) -> Vec<Envelope> {
                 match &metric.data {
                     Some(otlp::metric::Data::Gauge(gauge)) => {
                         for dp in &gauge.data_points {
-                            let (value, labels) = extract_number_dp(dp, &service_name);
+                            let (value, labels) =
+                                extract_number_dp(dp, &service_name, resource_attrs);
                             let label_refs: Vec<(&str, &str)> = labels
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -644,7 +693,8 @@ fn convert_metrics(req: &otlp::ExportMetricsServiceRequest) -> Vec<Envelope> {
                     Some(otlp::metric::Data::Sum(sum)) => {
                         let mtype = if sum.is_monotonic { "counter" } else { "gauge" };
                         for dp in &sum.data_points {
-                            let (value, labels) = extract_number_dp(dp, &service_name);
+                            let (value, labels) =
+                                extract_number_dp(dp, &service_name, resource_attrs);
                             let label_refs: Vec<(&str, &str)> = labels
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -662,6 +712,7 @@ fn convert_metrics(req: &otlp::ExportMetricsServiceRequest) -> Vec<Envelope> {
                             let mut labels: Vec<(String, String)> =
                                 dp.attributes.iter().filter_map(kv_to_string_pair).collect();
                             labels.push(("service.name".to_string(), service_name.clone()));
+                            push_resource_tags(resource_attrs, &mut labels);
                             let label_refs: Vec<(&str, &str)> = labels
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -730,19 +781,31 @@ fn convert_logs(req: &otlp::ExportLogsServiceRequest) -> Vec<Envelope> {
                     .filter_map(kv_to_string_pair)
                     .collect();
                 attrs.push(("service.name".to_string(), service_name.clone()));
+                push_resource_tags(resource_attrs, &mut attrs);
                 let attr_refs: Vec<(&str, &str)> = attrs
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
 
-                envelopes.push(helpers::log_envelope(
+                let mut env = helpers::log_envelope(
                     &body,
                     severity,
                     "otel",
                     &attr_refs,
                     trace_id.as_deref(),
                     span_id.as_deref(),
-                ));
+                );
+                // Keep the time the app logged it, not when the agent batched
+                // it: logs must line up with the spans and metrics they explain.
+                let event_ns = if record.time_unix_nano > 0 {
+                    record.time_unix_nano
+                } else {
+                    record.observed_time_unix_nano
+                };
+                if event_ns > 0 && event_ns <= i64::MAX as u64 {
+                    env.timestamp_unix_ns = event_ns as i64;
+                }
+                envelopes.push(env);
             }
         }
     }
@@ -752,6 +815,7 @@ fn convert_logs(req: &otlp::ExportLogsServiceRequest) -> Vec<Envelope> {
 fn extract_number_dp(
     dp: &otlp::NumberDataPoint,
     service_name: &str,
+    resource_attrs: &[otlp::KeyValue],
 ) -> (f64, Vec<(String, String)>) {
     let value = match &dp.value {
         Some(otlp::number_data_point::Value::AsDouble(d)) => *d,
@@ -761,7 +825,38 @@ fn extract_number_dp(
     let mut labels: Vec<(String, String)> =
         dp.attributes.iter().filter_map(kv_to_string_pair).collect();
     labels.push(("service.name".to_string(), service_name.to_string()));
+    push_resource_tags(resource_attrs, &mut labels);
     (value, labels)
+}
+
+/// Carry the app's resource env/version (e.g. `deployment.environment`,
+/// `service.version`) as `env`/`version`, so it wins over the agent config.
+/// The record's own attributes win over the resource.
+fn push_resource_tags(resource_attrs: &[otlp::KeyValue], attrs: &mut Vec<(String, String)>) {
+    for (tag, keys) in helpers::UNIFIED_TAG_KEYS {
+        if attrs.iter().any(|(k, _)| keys.contains(&k.as_str())) {
+            continue;
+        }
+        let value = keys
+            .iter()
+            .find_map(|k| otlp::get_attribute(resource_attrs, k).filter(|v| !v.is_empty()));
+        if let Some(value) = value {
+            attrs.push((tag.to_string(), value));
+        }
+    }
+}
+
+/// Keep the app's Kubernetes identity on spans, so the UI can link a span to
+/// its pod metrics. Not applied to metrics: it would multiply series.
+fn push_k8s_tags(resource_attrs: &[otlp::KeyValue], attrs: &mut Vec<(String, String)>) {
+    for key in ["k8s.pod.name", "k8s.namespace.name"] {
+        if attrs.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        if let Some(value) = otlp::get_attribute(resource_attrs, key).filter(|v| !v.is_empty()) {
+            attrs.push((key.to_string(), value));
+        }
+    }
 }
 
 fn kv_to_string_pair(kv: &otlp::KeyValue) -> Option<(String, String)> {
@@ -804,6 +899,43 @@ mod hex {
 // gRPC server (tonic)
 // ---------------------------------------------------------------------------
 
+/// Bind `addr`, retrying while the port is taken: on a hot reload the new OTLP
+/// servers start before the old ones let the port go (HU280). Retries until
+/// `cancel` fires, backing off up to 1 s, and warns once if the port stays
+/// taken past a few seconds (another process may own it).
+#[cfg(feature = "otel")]
+async fn bind_with_retry(
+    addr: std::net::SocketAddr,
+    cancel: CancellationToken,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let mut pause = std::time::Duration::from_millis(50);
+    let mut waited = std::time::Duration::ZERO;
+    let mut warned = false;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if !warned && waited >= std::time::Duration::from_secs(5) {
+                    warn!(addr = %addr, "OTLP port still in use; retrying until it is free");
+                    warned = true;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "cancelled while waiting for the port",
+                        ));
+                    }
+                    _ = tokio::time::sleep(pause) => {}
+                }
+                waited += pause;
+                pause = (pause * 2).min(std::time::Duration::from_secs(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(feature = "otel")]
 mod grpc_server {
     use super::*;
@@ -819,12 +951,12 @@ mod grpc_server {
         shared: Arc<OtelShared>,
         cancel: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let addr: SocketAddr = GRPC_LISTEN_ADDR.parse()?;
+        let addr = SocketAddr::new(bind_ip(), GRPC_PORT);
 
-        // Validate bind address is localhost
+        // Validate bind address is loopback or private
         assert!(
-            addr.ip().is_loopback(),
-            "OTEL gRPC MUST bind to loopback only"
+            is_allowed_bind_ip(addr.ip()),
+            "OTEL gRPC MUST bind to loopback or a private address only"
         );
 
         let handler = Arc::new(OtlpGrpc {
@@ -832,7 +964,7 @@ mod grpc_server {
         });
 
         // Use raw hyper to handle gRPC (simpler than building full tonic services)
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = super::bind_with_retry(addr, cancel.clone()).await?;
         info!(addr = %addr, "OTEL gRPC listener started");
 
         loop {
@@ -1053,11 +1185,11 @@ mod http_server {
         shared: Arc<OtelShared>,
         cancel: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let addr: SocketAddr = HTTP_LISTEN_ADDR.parse()?;
+        let addr = SocketAddr::new(bind_ip(), HTTP_PORT);
 
         assert!(
-            addr.ip().is_loopback(),
-            "OTEL HTTP MUST bind to loopback only"
+            is_allowed_bind_ip(addr.ip()),
+            "OTEL HTTP MUST bind to loopback or a private address only"
         );
 
         let app = axum::Router::new()
@@ -1070,7 +1202,7 @@ mod http_server {
             .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
             .with_state(shared);
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = super::bind_with_retry(addr, cancel.clone()).await?;
         info!(addr = %addr, "OTEL HTTP listener started");
 
         axum::serve(listener, app)
@@ -1368,8 +1500,9 @@ impl OtelCollector {
             });
 
             info!(
-                grpc_addr = GRPC_LISTEN_ADDR,
-                http_addr = HTTP_LISTEN_ADDR,
+                bind_ip = %bind_ip(),
+                grpc_port = GRPC_PORT,
+                http_port = HTTP_PORT,
                 rate_limit = rate_limit,
                 buffer_capacity = BUFFER_CAPACITY,
                 "OTEL passthrough collector started"
@@ -1478,6 +1611,37 @@ impl Drop for OtelCollector {
 mod tests {
     use super::*;
     use crate::helpers::{log_level, LogPayload, MetricPayload, MetricType};
+
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn listener_bind_waits_for_the_previous_owner_to_release_the_port() {
+        // HU280: on a hot reload the new OTLP servers start before the old
+        // ones stop, so the port is briefly taken.
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = first.local_addr().expect("addr");
+        let waiting = tokio::spawn(bind_with_retry(addr, CancellationToken::new()));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "must wait while the port is taken");
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+            .await
+            .expect("bound in time")
+            .expect("join")
+            .expect("bound");
+        assert_eq!(second.local_addr().expect("addr"), addr);
+
+        // Cancellation ends the wait with an error.
+        let cancel = CancellationToken::new();
+        let waiting = tokio::spawn(bind_with_retry(addr, cancel.clone()));
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("stops when cancelled")
+            .expect("join");
+        assert!(result.is_err());
+    }
     use prost::Message;
 
     fn shared(capacity: usize, rate: u64) -> (OtelShared, mpsc::Receiver<Envelope>) {
@@ -1646,6 +1810,27 @@ mod tests {
     fn listen_addresses_are_localhost() {
         assert!(GRPC_LISTEN_ADDR.starts_with("127.0.0.1"));
         assert!(HTTP_LISTEN_ADDR.starts_with("127.0.0.1"));
+        assert!(GRPC_LISTEN_ADDR.ends_with(&GRPC_PORT.to_string()));
+        assert!(HTTP_LISTEN_ADDR.ends_with(&HTTP_PORT.to_string()));
+    }
+
+    #[test]
+    fn bind_host_override_only_accepts_private_addresses() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_bind_ip(None), lo);
+        assert_eq!(resolve_bind_ip(Some("")), lo);
+        assert_eq!(
+            resolve_bind_ip(Some("172.17.0.1")),
+            "172.17.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_bind_ip(Some("10.0.0.5")),
+            "10.0.0.5".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(resolve_bind_ip(Some("0.0.0.0")), lo);
+        assert_eq!(resolve_bind_ip(Some("8.8.8.8")), lo);
+        assert_eq!(resolve_bind_ip(Some("::")), lo);
+        assert_eq!(resolve_bind_ip(Some("garbage")), lo);
     }
 
     #[test]
@@ -1768,6 +1953,7 @@ mod tests {
                     scope: None,
                     log_records: vec![otlp::LogRecord {
                         time_unix_nano: 100,
+                        observed_time_unix_nano: 0,
                         severity_number: 17, // ERROR
                         severity_text: "ERROR".to_string(),
                         body: Some(otlp::AnyValue {
@@ -1825,5 +2011,33 @@ mod tests {
         // Drain
         rx.recv().await;
         rx.recv().await;
+    }
+}
+
+#[cfg(test)]
+mod k8s_tag_tests {
+    use super::*;
+
+    #[test]
+    fn copies_pod_name_without_overriding_span_attribute() {
+        let kv = |k: &str, v: &str| otlp::KeyValue {
+            key: k.to_string(),
+            value: Some(otlp::AnyValue {
+                value: Some(otlp::any_value::Value::StringValue(v.to_string())),
+            }),
+        };
+        let resource = [
+            kv("k8s.pod.name", "shop-api-1"),
+            kv("k8s.namespace.name", "shop"),
+        ];
+        let mut attrs = vec![("k8s.namespace.name".to_string(), "own".to_string())];
+        push_k8s_tags(&resource, &mut attrs);
+        assert_eq!(
+            attrs,
+            vec![
+                ("k8s.namespace.name".to_string(), "own".to_string()),
+                ("k8s.pod.name".to_string(), "shop-api-1".to_string()),
+            ]
+        );
     }
 }

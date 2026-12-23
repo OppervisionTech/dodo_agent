@@ -1,6 +1,11 @@
+pub mod intervals;
 pub mod loader;
 pub mod merger;
 pub mod watcher;
+
+#[cfg(test)]
+#[path = "../../../tests/support/logs.rs"]
+mod test_logs;
 
 use thiserror::Error;
 
@@ -9,7 +14,7 @@ pub enum ConfigError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("YAML parse error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_saphyr::Error),
     #[error("validation error: {0}")]
     Validation(String),
     #[error("config pull error: {0}")]
@@ -33,6 +38,13 @@ pub struct LocalAgentConfig {
     pub collectors: Vec<CollectorLocalConfig>,
     #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
+    /// Deployment environment (e.g. "production"), sent as the `env` tag on
+    /// traces, metrics and logs. `DODO_ENV` overrides it.
+    #[serde(default)]
+    pub env: Option<String>,
+    /// Deployed version, sent as the `version` tag. `DODO_VERSION` overrides it.
+    #[serde(default)]
+    pub version: Option<String>,
     #[serde(default)]
     pub redaction_patterns: Vec<String>,
     #[serde(default = "default_config_pull_interval")]
@@ -107,6 +119,8 @@ impl Default for LocalAgentConfig {
             logging: LoggingLocalConfig::default(),
             collectors: default_collectors(),
             labels: std::collections::HashMap::new(),
+            env: None,
+            version: None,
             redaction_patterns: Vec::new(),
             config_pull_interval_seconds: 60,
             agent_id_path: default_agent_id_path(),
@@ -255,126 +269,153 @@ impl Default for LoggingLocalConfig {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CollectorLocalConfig {
     pub name: String,
     #[serde(default = "bool_true")]
     pub enabled: bool,
-    #[serde(default)]
-    pub interval_seconds: u32,
+    /// Seconds between collection passes. Absent (or `~`) means the
+    /// collector's own default; the range per collector is in
+    /// [`intervals`] (HU286 D1, D2). Absent stays out of the JSON, and so
+    /// out of the config hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u32>,
     #[serde(default)]
     pub parameters: std::collections::HashMap<String, String>,
 }
 
+/// The collectors run without a config file. Intervals are left to each
+/// collector's own default (HU286 D1).
 fn default_collectors() -> Vec<CollectorLocalConfig> {
     vec![
         CollectorLocalConfig {
             name: "otel".into(),
             enabled: true,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "cpu".into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "memory".into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "disk".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "network".into(),
             enabled: true,
-            interval_seconds: 5,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "process".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "security".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "certs".into(),
             enabled: true,
-            interval_seconds: 3600,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "logs".into(),
             enabled: true,
-            interval_seconds: 1,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "inventory".into(),
             enabled: true,
-            interval_seconds: 3600,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "self_metrics".into(),
             enabled: true,
-            interval_seconds: 30,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "heartbeat".into(),
             enabled: true,
-            interval_seconds: 30,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "docker".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "postgres".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "mongodb".into(),
             enabled: true,
-            interval_seconds: 15,
+            interval_seconds: None,
             parameters: Default::default(),
         },
         CollectorLocalConfig {
             name: "redis".into(),
             enabled: true,
-            interval_seconds: 10,
+            interval_seconds: None,
+            parameters: Default::default(),
+        },
+        CollectorLocalConfig {
+            name: "nginx".into(),
+            enabled: true,
+            interval_seconds: None,
+            parameters: Default::default(),
+        },
+        CollectorLocalConfig {
+            name: "mysql".into(),
+            enabled: true,
+            interval_seconds: None,
+            parameters: Default::default(),
+        },
+        CollectorLocalConfig {
+            name: "kafka".into(),
+            enabled: true,
+            interval_seconds: None,
             parameters: Default::default(),
         },
     ]
 }
 
-/// Items that support hot reload vs items that require restart.
-pub fn is_hot_reloadable(field: &str) -> bool {
-    matches!(
-        field,
-        "collectors" | "labels" | "buffer" | "logging" | "redaction_patterns"
-    )
-}
-
-pub fn requires_restart(field: &str) -> bool {
-    matches!(field, "endpoint" | "tls")
+/// One key per collector entry: "name#n" for the n-th entry with that name.
+/// The reload classification and the runtime use the same keys (HU280).
+pub fn collector_keys(collectors: &[CollectorLocalConfig]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    collectors
+        .iter()
+        .map(|c| {
+            let index = seen.entry(c.name.as_str()).or_default();
+            let key = format!("{}#{}", c.name, index);
+            *index += 1;
+            key
+        })
+        .collect()
 }

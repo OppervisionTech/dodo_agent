@@ -4,7 +4,8 @@
 //! log format (JSON, logfmt, syslog, plaintext). Extracts trace_id and
 //! span_id when present. Enforces rate limits and truncation.
 //!
-//! Interval: 1 second (streaming approximation via polling).
+//! Interval: 1 second by default (streaming approximation via polling). The
+//! line limit is per second of elapsed time, so it holds at any interval.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +106,56 @@ const MAX_LINE_LENGTH: usize = 16 * 1024;
 /// Default maximum lines per second (rate limit).
 const DEFAULT_MAX_LINES_PER_SEC: usize = 10_000;
 
+/// Least time a pass is budgeted for: the first pass of an instance, and
+/// passes closer than a second, get one second of lines (HU286 D4).
+const MIN_BUDGET_WINDOW: Duration = Duration::from_secs(1);
+
+/// Most time a pass is budgeted for: twice the longest logs interval, so a
+/// skipped pass is covered but a stall does not let minutes of lines through.
+const MAX_BUDGET_WINDOW: Duration = Duration::from_secs(120);
+
+/// Most lines one pass may emit, whatever the rate and the time since the
+/// previous pass (HU286 review I3). A pass holds its envelopes in memory
+/// (~254 bytes each, so ~25 MB) and builds them in ~0.2 s, inside the 2 s
+/// timeout of a 1 s interval; it is 10 s at the default 10,000 lines/s.
+const MAX_LINES_PER_PASS: usize = 100_000;
+
+/// Which limit sets a pass's budget, named in the rate limit WARN (HU286 D4,
+/// review round 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// `max_lines_per_sec` over the time since the previous pass.
+    PerSec,
+    /// [`MAX_LINES_PER_PASS`]: past 100,000 / `max_lines_per_sec` seconds, it
+    /// drops lines below `max_lines_per_sec`.
+    PerPass,
+}
+
+impl Cap {
+    fn as_str(self) -> &'static str {
+        match self {
+            Cap::PerSec => "per_sec",
+            Cap::PerPass => "per_pass",
+        }
+    }
+}
+
+/// Lines a pass may emit, and the limit that sets them: `per_sec` for each
+/// second of `elapsed`, kept between [`MIN_BUDGET_WINDOW`] and
+/// [`MAX_BUDGET_WINDOW`], and never more than [`MAX_LINES_PER_PASS`].
+fn line_budget(per_sec: usize, elapsed: Option<Duration>) -> (usize, Cap) {
+    let window = elapsed
+        .unwrap_or(MIN_BUDGET_WINDOW)
+        .clamp(MIN_BUDGET_WINDOW, MAX_BUDGET_WINDOW);
+    let lines = (per_sec as u128).saturating_mul(window.as_millis()) / 1_000;
+    let lines = usize::try_from(lines).unwrap_or(usize::MAX);
+    if lines > MAX_LINES_PER_PASS {
+        (MAX_LINES_PER_PASS, Cap::PerPass)
+    } else {
+        (lines, Cap::PerSec)
+    }
+}
+
 /// Tracked state per log file.
 struct FileState {
     /// Current byte offset in the file.
@@ -129,8 +180,11 @@ pub struct LogsCollector {
     log_path_patterns: Vec<String>,
     /// Per-file offset state for tailing.
     file_states: Mutex<HashMap<String, FileState>>,
-    /// Maximum lines per collection interval.
+    /// Maximum lines per second; a pass may emit this for each second since
+    /// the previous pass (see [`line_budget`]).
     max_lines_per_sec: usize,
+    /// When the previous pass started (tokio clock, so tests can drive it).
+    last_pass: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl LogsCollector {
@@ -148,6 +202,7 @@ impl LogsCollector {
             log_path_patterns: log_paths,
             file_states: Mutex::new(HashMap::new()),
             max_lines_per_sec: max_lines_per_sec.unwrap_or(DEFAULT_MAX_LINES_PER_SEC),
+            last_pass: Mutex::new(None),
         }
     }
 
@@ -215,38 +270,95 @@ impl LogsCollector {
         }
     }
 
+    /// Strip the CRI container-log prefix (`<rfc3339> <stdout|stderr> <F|P> `)
+    /// so format and level detection see the application's own text. The
+    /// stream name must never decide the level: "stderr" used to match "ERR".
+    fn cri_body(line: &str) -> &str {
+        let mut parts = line.splitn(4, ' ');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(ts), Some("stdout" | "stderr"), Some("F" | "P"), Some(body))
+                if ts.len() >= 20 && ts.as_bytes()[4] == b'-' =>
+            {
+                body
+            }
+            _ => line,
+        }
+    }
+
     /// Extract severity from a log line (best effort).
     fn extract_severity(line: &str, format: LogFormat) -> &'static str {
-        match format {
-            LogFormat::Json => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    if let Some(level) = v
-                        .get("level")
-                        .or_else(|| v.get("severity"))
-                        .or_else(|| v.get("log.level"))
-                        .and_then(|v| v.as_str())
-                    {
-                        return Self::normalize_severity(level);
-                    }
-                }
-                "INFO"
-            }
-            _ => {
-                let upper = line.to_uppercase();
-                if upper.contains("FATAL") || upper.contains("PANIC") || upper.contains("CRIT") {
-                    "FATAL"
-                } else if upper.contains("ERROR") || upper.contains("ERR") {
-                    "ERROR"
-                } else if upper.contains("WARN") {
-                    "WARN"
-                } else if upper.contains("DEBUG") {
-                    "DEBUG"
-                } else if upper.contains("TRACE") {
-                    "TRACE"
-                } else {
-                    "INFO"
+        let body = Self::cri_body(line).trim_start();
+        if let LogFormat::Json = format {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                if let Some(level) = v
+                    .get("level")
+                    .or_else(|| v.get("severity"))
+                    .or_else(|| v.get("log.level"))
+                    .or_else(|| v.get("lvl"))
+                    .and_then(|v| v.as_str())
+                {
+                    return Self::normalize_severity(level);
                 }
             }
+            return "INFO";
+        }
+        // klog: "I1120 14:10:39.513594 ..." (I/W/E/F + MMDD + space)
+        let b = body.as_bytes();
+        if b.len() > 6 && b[1..5].iter().all(u8::is_ascii_digit) && b[5] == b' ' {
+            match b[0] {
+                b'I' => return "INFO",
+                b'W' => return "WARN",
+                b'E' => return "ERROR",
+                b'F' => return "FATAL",
+                _ => {}
+            }
+        }
+        // logfmt level=x / lvl=x
+        for kv in body.split_whitespace() {
+            if let Some(v) = kv
+                .strip_prefix("level=")
+                .or_else(|| kv.strip_prefix("lvl="))
+            {
+                return Self::normalize_severity(v.trim_matches('"'));
+            }
+        }
+        // First level-looking word among the leading tokens ("[notice]",
+        // "INFO:", "2026/11/20 14:07:15 [error]", "WARNING ...").
+        // URLs, paths and key=value words never carry the level (an httpx
+        // "HTTP Request: POST http://h/?param_not_error_re=..." is INFO).
+        for tok in body
+            .split_whitespace()
+            .take(10)
+            .filter(|w| !w.contains(['/', '=', '?', '&']))
+            .flat_map(|w| w.split(|c: char| !c.is_ascii_alphabetic()))
+            .filter(|t| !t.is_empty())
+        {
+            match tok.to_ascii_uppercase().as_str() {
+                "TRACE" => return "TRACE",
+                "DEBUG" => return "DEBUG",
+                "INFO" | "NOTICE" => return "INFO",
+                "WARN" | "WARNING" => return "WARN",
+                "ERROR" | "ERR" => return "ERROR",
+                // No bare "ALERT": too common a word ("alert-events" topics).
+                "FATAL" | "PANIC" | "CRITICAL" | "CRIT" | "EMERG" => return "FATAL",
+                _ => {}
+            }
+        }
+        // No marker: only unmistakable failure words make it an error.
+        let upper = body.to_ascii_uppercase();
+        if upper.contains("PANIC:") || upper.contains("FATAL") {
+            "FATAL"
+        } else if upper.contains("TRACEBACK (MOST RECENT CALL LAST)")
+            || upper.contains("EXCEPTION")
+            || upper
+                .split_whitespace()
+                .filter(|w| !w.contains(['/', '=', '?', '&']))
+                .flat_map(|w| w.split(|c: char| !c.is_ascii_alphabetic()))
+                .any(|w| w.ends_with("ERROR") || w.ends_with("EXCEPTION"))
+        {
+            "ERROR"
+        } else {
+            "INFO"
         }
     }
 
@@ -300,6 +412,13 @@ impl Collector for LogsCollector {
             let mut envelopes = Vec::new();
             let mut total_lines: usize = 0;
             let mut states = self.file_states.lock().await;
+            let (budget, cap) = {
+                let now = tokio::time::Instant::now();
+                let mut last = self.last_pass.lock().await;
+                let elapsed = last.map(|at| now.saturating_duration_since(at));
+                *last = Some(now);
+                line_budget(self.max_lines_per_sec, elapsed)
+            };
 
             // Re-expand glob patterns each cycle to pick up new log files
             let resolved_paths = expand_paths(&self.log_path_patterns);
@@ -343,9 +462,11 @@ impl Collector for LogsCollector {
                 let lines: Vec<&str> = new_content.lines().collect();
 
                 for line in lines {
-                    if total_lines >= self.max_lines_per_sec {
+                    if total_lines >= budget {
                         tracing::warn!(
                             limit = self.max_lines_per_sec,
+                            budget,
+                            cap = cap.as_str(),
                             "log rate limit reached, dropping remaining lines"
                         );
                         break;
@@ -356,7 +477,7 @@ impl Collector for LogsCollector {
                         continue;
                     }
 
-                    let format = Self::detect_format(line);
+                    let format = Self::detect_format(Self::cri_body(line));
                     let severity = Self::extract_severity(line, format);
                     let (trace_id, span_id) = Self::extract_trace_context(line);
 
@@ -460,6 +581,29 @@ mod tests {
     }
 
     #[test]
+    fn severity_ignores_cri_stream_and_reads_the_body() {
+        let cases = [
+            ("2026-11-20T14:10:39.514378035Z stderr F I1120 14:10:39.513594 1 leaderelection.go:271] ok", "INFO"),
+            ("2026-11-20T14:07:15.855314846Z stderr F 2026/11/20 14:07:15 [notice] 1407#0: purge", "INFO"),
+            ("2026-11-20T14:01:01.584805316Z stderr F HTTP Request: GET http://x \"HTTP/1.1 200 OK\"", "INFO"),
+            ("2026-11-20T14:10:44.642510933Z stdout F {\"level\":\"WARN\",\"msg\":\"reconnecting\"}", "WARN"),
+            ("2026-11-20T14:11:11.479806992Z stderr F TypeError: fetch failed", "ERROR"),
+            ("2026-11-20T14:11:11.479806992Z stderr F served 3 requests, errors=0", "INFO"),
+            ("2026-11-20T14:11:11.479806992Z stderr F E1120 14:10:39.5 1 x.go:1] sync failed", "ERROR"),
+            ("2026-11-20T14:11:11.479806992Z stderr F Traceback (most recent call last):", "ERROR"),
+            ("time=1 level=error msg=boom", "ERROR"),
+            ("2026-11-20T20:30:00.1Z stderr F HTTP Request: POST http://ch:8123/?database=dodo_logs&param_not_error_re=x \"HTTP/1.1 200 OK\"", "INFO"),
+            ("2026-11-20T20:30:00.1Z stderr F GET /api/errors/list 200", "INFO"),
+            ("2026-11-20T21:23:00.1Z stderr F Updating subscribed topics to: frozenset({'alert-events'})", "INFO"),
+            ("2026/11/20 [error] 12#0: upstream timed out", "ERROR"),
+        ];
+        for (line, want) in cases {
+            let fmt = LogsCollector::detect_format(LogsCollector::cri_body(line));
+            assert_eq!(LogsCollector::extract_severity(line, fmt), want, "{line}");
+        }
+    }
+
+    #[test]
     fn truncates_long_lines() {
         let long_line = "x".repeat(MAX_LINE_LENGTH + 100);
         let truncated = LogsCollector::truncate_line(&long_line);
@@ -511,7 +655,7 @@ mod tests {
         let file = dir.join("var/log/pods/staging_api-1_uid9/api/0.log");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "ERROR boom\n").unwrap();
-        let platform = Arc::new(agent_platform::linux::LinuxPlatform::new()) as Arc<dyn Platform>;
+        let platform = Arc::<dyn Platform>::from(agent_platform::create_platform());
         let collector = LogsCollector::new(platform, vec![file.display().to_string()], None);
         let envelopes = collector.collect().await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -523,6 +667,161 @@ mod tests {
         );
         assert_eq!(log.fields.get("pod").map(String::as_str), Some("api-1"));
         assert_eq!(log.fields.get("container").map(String::as_str), Some("api"));
+    }
+
+    #[test]
+    fn a_huge_rate_does_not_overflow_the_budget() {
+        let window = Some(Duration::from_secs(600));
+        assert_eq!(
+            line_budget(usize::MAX, window),
+            (MAX_LINES_PER_PASS, Cap::PerPass)
+        );
+        assert_eq!(
+            line_budget(3, Some(Duration::from_millis(1_500))),
+            (4, Cap::PerSec)
+        );
+    }
+
+    /// A collector tailing one empty file in its own temp dir.
+    #[cfg(target_os = "linux")]
+    fn tail_collector(name: &str, rate: usize) -> (std::path::PathBuf, LogsCollector) {
+        let dir = std::env::temp_dir().join(format!("aegis-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.log");
+        std::fs::write(&file, "").unwrap();
+        let platform = Arc::<dyn Platform>::from(agent_platform::create_platform());
+        let collector = LogsCollector::new(platform, vec![file.display().to_string()], Some(rate));
+        (dir, collector)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_lines(dir: &std::path::Path, count: usize) {
+        use std::io::Write;
+        let lines: String = (0..count).map(|i| format!("line {i}\n")).collect();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("app.log"))
+            .unwrap();
+        file.write_all(lines.as_bytes()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_line_budget_follows_the_time_since_the_last_pass() {
+        // HU286 AC5, D4: max_lines_per_sec is per second of elapsed time, not
+        // per pass. The first pass of an instance gets one second.
+        let (dir, collector) = tail_collector("budget", 500);
+        append_lines(&dir, 3_000);
+        let first = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        append_lines(&dir, 3_000);
+        let five = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        append_lines(&dir, 600);
+        let one = collector.collect().await.unwrap().len();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        append_lines(&dir, 600);
+        let early = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(first, 500, "first pass: one second");
+        assert_eq!(five, 2_500, "5 s since the last pass");
+        assert_eq!(one, 500, "1 s passes keep the old limit");
+        assert_eq!(early, 500, "never less than one second");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_line_budget_stops_at_120_seconds() {
+        // HU286 D4: a stalled pass does not open the gate for minutes of lines.
+        let (dir, collector) = tail_collector("budget-cap", 10);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        append_lines(&dir, 3_000);
+        let late = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(late, 1_200, "at most 120 s of budget");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_is_for_the_pass_across_all_files() {
+        // HU286 review M6: 3,000 and 10 new lines in two files under a 500
+        // limit make 500 lines in the pass, not 500 per file.
+        let dir = std::env::temp_dir().join(format!("aegis-budget-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("a.log"), dir.join("b.log")];
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        let platform = Arc::<dyn Platform>::from(agent_platform::create_platform());
+        let paths = files.iter().map(|f| f.display().to_string()).collect();
+        let collector = LogsCollector::new(platform, paths, Some(500));
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for (file, count) in files.iter().zip([3_000, 10]) {
+            let lines: String = (0..count).map(|i| format!("line {i}\n")).collect();
+            std::fs::write(file, lines).unwrap();
+        }
+        let got = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, 500);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_never_takes_more_than_the_absolute_line_cap() {
+        // HU286 review I3: after a 300 s stall at the default 10,000 lines/s,
+        // the 120 s window alone would let 1.2 million lines into one pass
+        // (over 300 MB of envelopes). A pass stops at 100,000 lines.
+        let (dir, collector) = tail_collector("budget-absolute", 10_000);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        append_lines(&dir, 150_000);
+        let late = collector.collect().await.unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(late, 100_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn the_warn_says_which_limit_cut_the_pass() {
+        // HU286 review round 2: the WARN tells the per-second limit from the
+        // per-pass cap, which drops lines below max_lines_per_sec once the
+        // interval passes 100,000 / max_lines_per_sec seconds.
+        let (logs, _guard) = crate::test_logs::capture();
+        let (dir, collector) = tail_collector("cut-per-sec", 500);
+        append_lines(&dir, 3_000);
+        collector.collect().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (dir, collector) = tail_collector("cut-per-pass", 10_000);
+        collector.collect().await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        append_lines(&dir, 150_000);
+        collector.collect().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let cuts = logs.lines_with("log rate limit reached");
+        assert_eq!(cuts.len(), 2, "{cuts:?}");
+        assert!(cuts.iter().all(|cut| cut.starts_with(" WARN ")), "{cuts:?}");
+        assert!(cuts[0].ends_with(" cap=\"per_sec\""), "{cuts:?}");
+        assert!(cuts[1].ends_with(" cap=\"per_pass\""), "{cuts:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn steady_lines_below_the_rate_are_never_dropped() {
+        // HU286 SAC5: 400 lines/s under a 500 limit, at 1, 5 and 60 s passes.
+        for interval in [1_usize, 5, 60] {
+            let (dir, collector) = tail_collector(&format!("steady-{interval}"), 500);
+            collector.collect().await.unwrap();
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                tokio::time::advance(Duration::from_secs(interval as u64)).await;
+                append_lines(&dir, 400 * interval);
+                got.push(collector.collect().await.unwrap().len());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(got, [400 * interval; 3], "passes of {interval} s");
+        }
     }
 
     #[test]

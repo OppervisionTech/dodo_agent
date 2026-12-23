@@ -24,14 +24,19 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 # gRPC / Protobuf
-tonic = { version = "0.12", features = ["tls", "tls-roots"] }
+# No router (it would bring axum 0.8, unused); ring as the TLS provider and the
+# OS root store for Kong's public certificate. "server" stays: tonic 0.13 only
+# maps HTTP/2 resets to gRPC codes with it (REFUSED_STREAM -> Unavailable is
+# what the retry policy repeats). HU279.
+tonic = { version = "0.13.1", default-features = false, features = ["channel", "server", "codegen", "prost", "tls-ring", "tls-native-roots"] }
 prost = "0.13"
 prost-types = "0.13"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+# Rust puro, sem unsafe (HU279). Produção só desserializa; o serializer é dev-only.
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 # Error handling
 thiserror = "2"
@@ -66,10 +71,14 @@ axum = "0.7"
 # Database clients (feature-gated in agent-collectors)
 tokio-postgres = "0.7"
 mongodb = "3"
+# rustls + ring: no C TLS library to cross-compile.
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
 
 # TLS
 rustls = "0.23"
-rustls-pemfile = "2"
+# PEM parsing (PemObject); replaces the unmaintained rustls-pemfile (HU279).
+# "std" makes pem::Error a std::error::Error.
+rustls-pki-types = { version = "1.16", features = ["std"] }
 tokio-rustls = "0.26"
 
 # X.509
@@ -105,6 +114,9 @@ docker = ["agent-collectors/docker"]
 postgres = ["agent-collectors/postgres"]
 mongodb = ["agent-collectors/mongodb"]
 redis-collector = ["agent-collectors/redis-collector"]
+nginx = ["agent-collectors/nginx"]
+kafka-collector = ["agent-collectors/kafka-collector"]
+mysql-collector = ["agent-collectors/mysql-collector"]
 
 linux = [
     "agent-platform/linux",
@@ -115,6 +127,9 @@ linux = [
     "postgres",
     "mongodb",
     "redis-collector",
+    "nginx",
+    "kafka-collector",
+    "mysql-collector",
     "dep:agent-ebpf",
 ]
 windows = [
@@ -124,12 +139,17 @@ windows = [
     "postgres",
     "mongodb",
     "redis-collector",
+    "nginx",
+    "kafka-collector",
+    "mysql-collector",
 ]
 lite = [
     "otel",
     "agent-platform/lite",
     "docker",
     "redis-collector",
+    "nginx",
+    "kafka-collector",
 ]
 
 [dependencies]
@@ -147,6 +167,9 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 uuid = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+reqwest = { workspace = true }
+ring = "0.17"
 
 [[bin]]
 name = "aegis-agent"

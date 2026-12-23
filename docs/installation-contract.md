@@ -49,7 +49,18 @@ only when the destination is absent; agent_id and buffers remain in place.
 - `/healthz` checks the local HTTP process; `/readyz` checks queue availability.
   Neither proves backend enrollment, delivery or storage.
 
-The receiver remains loopback-only. Docker installer mode is Linux host-network
+The receiver binds loopback by default. To let containers on the same host
+(managed apps in Docker/compose) export to it, set
+`DODO_OTEL_BIND_HOST=<private IP>` in `/etc/aegis/agent.env` (for example the
+docker0 bridge `172.17.0.1`) and restart the agent; apps then use
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://172.17.0.1:4317` (gRPC) or `:4318`
+(HTTP/protobuf), with `OTEL_SERVICE_NAME` and
+`OTEL_RESOURCE_ATTRIBUTES=deployment.environment=<env>`. No app-side auth: the
+agent authenticates upstream with mTLS. Only loopback or private (RFC1918 / ULA)
+addresses are accepted; `0.0.0.0` or public IPs fall back to `127.0.0.1` with a
+warning. Diagnose with `curl http://<bind>:4318/readyz` and the agent log line
+`OTEL passthrough collector started`. Rollback: remove the variable and restart.
+Docker installer mode is Linux host-network
 only and persists `/var/lib/aegis` in `dodo-agent-data`. It does not publish
 container ports which cannot reach the container's loopback. Docker Desktop,
 Kubernetes and managed application hosting require their own supported deployment

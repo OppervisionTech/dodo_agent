@@ -24,7 +24,7 @@ A single Rust binary that runs on every monitored host, collects all telemetry s
 | Security & Ports | 15 s | inotify, eBPF, auditd |
 | TLS Certificates | 1 h | /etc/ssl, K8s secrets |
 | Logs & Journaling | streaming | journald, syslog, app logs |
-| OTEL Passthrough | continuous | localhost:4317/4318 |
+| OTEL Passthrough | continuous | localhost:4317/4318 (`DODO_OTEL_BIND_HOST` for private/bridge IP) |
 | Kubernetes & Containers | 15 s | K8s API, cAdvisor |
 | Inventory & Identity | boot + 1 h | /etc, IMDSv2, WMI |
 | Self-metrics | 30 s | internal counters |
@@ -84,6 +84,8 @@ cargo clippy --features linux
 ## Configuration
 
 The agent reads a YAML config file (default: `/etc/aegis/agent.yaml`). See [`config/agent.yaml`](config/agent.yaml) for the default configuration.
+
+Optional `env` and `version` (or `DODO_ENV` / `DODO_VERSION`, which override the file) tag every OTLP and agent-native trace, metric and log, so queries such as `env:production version:1.4.2` work. Resource attributes sent by the app (`deployment.environment`, `service.version`) take precedence. Changing them requires a restart. Envelopes submitted through the native SDK batch API are forwarded unchanged.
 
 Key behaviors:
 - **Batching**: flush every 5 s or 500 envelopes (whichever comes first)

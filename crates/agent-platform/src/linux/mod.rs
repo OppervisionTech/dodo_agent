@@ -1,6 +1,6 @@
 use crate::*;
 
-use crate::common::{resolve_machine_id_from_paths, FALLBACK_HOST_ID_PATH, LEGACY_HOST_ID_PATH};
+use crate::common::{IdentityCell, IdentitySources};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -21,6 +21,8 @@ fn filesystem_count(value: impl Into<u64>) -> u64 {
 pub struct LinuxPlatform {
     root: PathBuf,
     command_dir: Option<PathBuf>,
+    /// The host identity, resolved once (HU301 D1).
+    identity: IdentityCell,
 }
 
 impl LinuxPlatform {
@@ -28,6 +30,7 @@ impl LinuxPlatform {
         Self {
             root: PathBuf::from("/"),
             command_dir: None,
+            identity: IdentityCell::new(IdentitySources::of_this_host()),
         }
     }
 
@@ -158,6 +161,17 @@ impl LinuxPlatform {
         None
     }
 
+    /// Logical CPUs are the "processor" lines of /proc/cpuinfo.
+    fn count_cpus(cpuinfo: &str) -> CpuCounts {
+        CpuCounts {
+            logical: cpuinfo
+                .lines()
+                .filter(|l| l.starts_with("processor"))
+                .count() as u32,
+            physical: Self::count_physical_cores(cpuinfo),
+        }
+    }
+
     /// Count physical CPU cores from /proc/cpuinfo by counting unique core id + physical id pairs.
     fn count_physical_cores(cpuinfo: &str) -> u32 {
         let mut core_ids: std::collections::HashSet<(String, String)> =
@@ -234,23 +248,9 @@ impl Platform for LinuxPlatform {
             })
             .unwrap_or_else(|_| "unknown".to_string());
 
-        let machine_id = resolve_machine_id_from_paths(
-            [
-                self.path("/etc/machine-id"),
-                self.path("/var/lib/dbus/machine-id"),
-            ],
-            self.path(FALLBACK_HOST_ID_PATH)
-                .to_str()
-                .ok_or_else(|| PlatformError::Parse("host-id path is not UTF-8".to_string()))?,
-            Some(&self.path(LEGACY_HOST_ID_PATH)),
-        )?;
+        let machine_id = self.identity.get()?.id().to_string();
 
-        let cpuinfo = fs::read_to_string(self.path("/proc/cpuinfo")).map_err(PlatformError::Io)?;
-        let cpu_count_logical = cpuinfo
-            .lines()
-            .filter(|l| l.starts_with("processor"))
-            .count() as u32;
-        let cpu_count_physical = Self::count_physical_cores(&cpuinfo);
+        let cpus = self.cpu_counts()?;
 
         let meminfo = fs::read_to_string(self.path("/proc/meminfo")).map_err(PlatformError::Io)?;
         let mem_map = Self::parse_kv_file(&meminfo);
@@ -272,8 +272,8 @@ impl Platform for LinuxPlatform {
             kernel_version,
             architecture,
             machine_id,
-            cpu_count_logical,
-            cpu_count_physical,
+            cpu_count_logical: cpus.logical,
+            cpu_count_physical: cpus.physical,
             total_memory_bytes,
             boot_time_unix,
         })
@@ -396,10 +396,17 @@ impl Platform for LinuxPlatform {
         let hugepages_total = kv.get("HugePages_Total").copied().unwrap_or(0);
         let hugepages_free = kv.get("HugePages_Free").copied().unwrap_or(0);
 
-        let used = total
-            .saturating_sub(free)
-            .saturating_sub(buffers)
-            .saturating_sub(cached);
+        // Used = MemTotal - MemAvailable, the same number `free`, Datadog and
+        // Dynatrace show. Kernels without MemAvailable (< 3.14) fall back to
+        // total - free - buffers - cached.
+        let used = if available > 0 {
+            total.saturating_sub(available)
+        } else {
+            total
+                .saturating_sub(free)
+                .saturating_sub(buffers)
+                .saturating_sub(cached)
+        };
 
         Ok(MemoryInfo {
             total_bytes: total,
@@ -467,8 +474,12 @@ impl Platform for LinuxPlatform {
 
             let block_size = filesystem_count(stat.f_frsize);
             let total_bytes = filesystem_count(stat.f_blocks) * block_size;
-            let free_bytes = filesystem_count(stat.f_bfree) * block_size;
-            let used_bytes = total_bytes.saturating_sub(free_bytes);
+            let used_bytes =
+                total_bytes.saturating_sub(filesystem_count(stat.f_bfree) * block_size);
+            // Free = what unprivileged users can still write (df's "Avail"),
+            // so used / (used + free) matches df's Use% (root-reserved blocks
+            // are neither used nor free).
+            let free_bytes = filesystem_count(stat.f_bavail) * block_size;
 
             // Skip zero-size filesystems
             if total_bytes == 0 {
@@ -1236,6 +1247,15 @@ impl Platform for LinuxPlatform {
 
     fn read_file_string(&self, path: &str) -> PlatformResult<String> {
         fs::read_to_string(path).map_err(PlatformError::Io)
+    }
+
+    fn cpu_counts(&self) -> PlatformResult<CpuCounts> {
+        let cpuinfo = fs::read_to_string(self.path("/proc/cpuinfo")).map_err(PlatformError::Io)?;
+        Ok(Self::count_cpus(&cpuinfo))
+    }
+
+    fn verify_host_identity(&self) -> PlatformResult<HostIdentityCheck> {
+        self.identity.verify()
     }
 }
 
