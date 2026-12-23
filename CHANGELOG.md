@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Kubernetes pod/node resources and cluster state go out on the first pass and then on the first pass at least 60 s after the last one, by the clock: every 60 s when the interval divides 60 (15, 20 or 30 s), every 90 s at 45 s, and on every pass at 60 s or more (#87).
 - The reported `config_hash` changes once after the upgrade: entries without `interval_seconds` no longer count as `0` (#87).
 
+## [0.3.6](https://github.com/OppervisionTech/dodo_agent/compare/v0.3.5...v0.3.6) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** url 2.5.9 (RUSTSEC-2026-0592) ([f3908e7](https://github.com/OppervisionTech/dodo_agent/commit/f3908e7cee4726e30eac6a0f33d6bb35325e13bc))
+* **otel:** decode OTLP histogram count and buckets as fixed64 ([b49f563](https://github.com/OppervisionTech/dodo_agent/commit/b49f563929c3795d5c38a40afa6e4190d40e2df3))
+
 ## [0.3.5] - 2026-11-16
 
 ### Fixed
