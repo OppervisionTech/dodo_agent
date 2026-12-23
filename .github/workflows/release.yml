@@ -315,8 +315,9 @@ jobs:
           chart=charts/aegis-agent/Chart.yaml
           # Only appVersion is the agent's; the chart version gets a minor bump
           # of its own (scripts/chart-bump.sh, tested in tests/test-chart-bump.sh).
-          CHART_TAGS=$(git ls-remote --tags origin | sed 's|.*refs/tags/||; s|\^{}$||')
-          export CHART_TAGS
+          # The chart lives only in GHCR (OCI), not as git tags: the script
+          # warns if the computed version is already published there.
+          export CHART_OCI=oci://ghcr.io/oppervisiontech/charts/aegis-agent
           result=$(../agent/scripts/chart-bump.sh "$chart" "${version}")
           printf '%s\n' "$result"
           if printf '%s\n' "$result" | grep -q '^changed=false$'; then
