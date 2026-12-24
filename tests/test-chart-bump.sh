@@ -40,6 +40,35 @@ out=$("${script}" "${tmp}/Chart.yaml" 0.4.0-rc1 2>/dev/null)
 check "pre-release is not bumped" "changed=false" "${out}"
 check "pre-release leaves the file alone" 'appVersion: "0.3.4"' "$(grep '^appVersion' "${tmp}/Chart.yaml")"
 
+# image.digest in values.yaml follows the bump (rBJ7TMo3). stateInit.image.digest
+# (four spaces) must stay as it is.
+values() {
+  cat >"${tmp}/values.yaml" <<YAML
+image:
+  repository: ghcr.io/oppervisiontech/aegis-agent
+  tag: ""
+  digest: ""
+stateInit:
+  image:
+    digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+YAML
+}
+d=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+chart 0.10.0 0.3.4
+values
+"${script}" "${tmp}/Chart.yaml" 0.4.0 "${d}" >/dev/null 2>&1
+check "digest is written to image.digest" "  digest: \"${d}\"" "$(grep '^  digest:' "${tmp}/values.yaml")"
+check "stateInit digest is untouched" '    digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"' "$(grep '^    digest:' "${tmp}/values.yaml")"
+chart 0.10.0 0.3.4
+values
+if "${script}" "${tmp}/Chart.yaml" 0.4.0 "latest" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+check "a digest that is not sha256 plus 64 hex fails" "1" "${rc}"
+check "and changes nothing" 'appVersion: "0.3.4"' "$(grep '^appVersion' "${tmp}/Chart.yaml")"
+chart 0.10.0 0.3.4
+values
+"${script}" "${tmp}/Chart.yaml" 0.4.0 >/dev/null 2>&1
+check "without a digest the values file is left alone" '  digest: ""' "$(grep '^  digest:' "${tmp}/values.yaml")"
+
 # Fake helm: "show chart <ref> --version <v>" succeeds only for the versions in
 # FAKE_PUBLISHED, like the real one against GHCR; every call is logged.
 mkdir -p "${tmp}/bin"
