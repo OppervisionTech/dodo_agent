@@ -155,12 +155,22 @@ SPEC → THREAT (STRIDE obrigatório) → IMPLEMENT → REVIEW (adversarial) →
 
 ## Git Workflow
 
-### Main-First Strategy
+### Fluxo develop → staging → main (prática atual)
 
-- `main` é **sempre production-ready**
-- Features SEMPRE criam branch a partir de `main`
-- PR direto para `main` (sem develop, staging, etc.)
-- Squash merge para manter histórico limpo
+- Features e fixes saem de `develop` e voltam por PR para `develop`.
+- Promoção: PR `develop` → `staging`, depois `staging` → `main`. Use **merge
+  commit** nas promoções, não squash (um squash já quebrou o ancestral entre as
+  branches no #97).
+- `main` é a branch de release. Um push nela roda o release-please, que abre o
+  PR "chore(main): release X". Ao mergear esse PR sai a tag `vX.Y.Z`, que
+  dispara o `release.yml` (binários, imagem no GHCR, GitHub Release em
+  `dodo-agent-releases` e PR de bump no `dodo_helm_charts`).
+- O release-please não atualiza o `Cargo.lock`: no PR de release rode
+  `cargo update -w` e faça commit na branch do PR, senão o build `--locked`
+  falha.
+- Hotfix: ainda sem processo definido. Pelo fluxo acima, corrija em `develop` e
+  promova pelas mesmas etapas.
+- Features: squash merge para `develop`.
 
 ### Branch Naming
 
