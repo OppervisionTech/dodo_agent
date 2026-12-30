@@ -50,7 +50,33 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ (github.event.inputs.environment || 'staging') == 'prod' }}
 
-      - uses: docker/build-push-action@v5
+      # Scan antes de publicar, como no reusable-build-push-ghcr.yml do
+      # dodo_devops_templates: build local, Trivy, e só então o push.
+      - name: Build (local, sem push)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: aegis-agent:scan-${{ github.sha }}
+          cache-from: type=gha
+          build-args: |
+            VARIANT=linux
+
+      - name: Security scan (Trivy CVE)
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master de 2026-12-01 (pós-v0.36.0, Trivy v0.77.0)
+        with:
+          image-ref: aegis-agent:scan-${{ github.sha }}
+          format: table
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          vuln-type: os,library
+
+      - name: Push (só após o Trivy aprovar)
+        uses: docker/build-push-action@v5
         id: build
         with:
           context: .
