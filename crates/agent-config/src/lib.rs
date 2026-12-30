@@ -87,15 +87,21 @@ impl Default for HealthLocalConfig {
     }
 }
 
-/// Last-resort fallback only — not environment-aware. `get.sh` and the
-/// `aegis-agent` Helm chart always write an explicit `enrollment_endpoint`
-/// key into the generated config (deriving it per environment, since gRPC
-/// ingest and HTTPS enrollment are not guaranteed to share a hostname
-/// outside of production — see `derive_enrollment_endpoint()` in get.sh).
-/// This default only matters for hand-written configs that omit the key
-/// entirely, and always points at production.
+/// Production enrollment endpoint: the default when a config omits the key.
+/// `get.sh` and the `aegis-agent` Helm chart always write the key, so this
+/// only matters for hand-written configs. It must stay equal to the
+/// production pair in `get.sh` (`PRODUCTION_ENROLLMENT_ENDPOINT`); the
+/// `production_defaults` test checks it. Staging is opt-in only, through an
+/// explicit config or `DODO_ENROLLMENT_ENDPOINT`.
+pub const PRODUCTION_ENROLLMENT_ENDPOINT: &str = "https://api.dodo.oppervision.com.br/v1/enroll";
+
+/// Production gRPC ingest endpoint, the default `endpoint.address`. Same rule
+/// as [`PRODUCTION_ENROLLMENT_ENDPOINT`] (`PRODUCTION_GRPC_ENDPOINT` in
+/// `get.sh`).
+pub const PRODUCTION_GRPC_ENDPOINT: &str = "ingest.dodo.oppervision.com.br:443";
+
 fn default_enrollment_endpoint() -> String {
-    "https://api.stg.dodo.oppervision.com.br/v1/enroll".to_string()
+    PRODUCTION_ENROLLMENT_ENDPOINT.to_string()
 }
 
 fn default_endpoint() -> EndpointLocalConfig {
@@ -143,7 +149,7 @@ pub struct EndpointLocalConfig {
 }
 
 fn default_address() -> String {
-    "grpc.stg.dodo.oppervision.com.br:443".to_string()
+    PRODUCTION_GRPC_ENDPOINT.to_string()
 }
 fn default_timeout_ms() -> u32 {
     15000

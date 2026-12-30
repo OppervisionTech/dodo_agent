@@ -132,7 +132,7 @@ fn known_configs_declare_intervals_inside_the_ranges() {
         (file.display().to_string(), contents)
     })
     .collect();
-    for (script, heredocs) in [("get.sh", 2), ("scripts/install.sh", 1)] {
+    for (script, heredocs) in [("get.sh", 2)] {
         let blocks = installer_collectors(script);
         assert_eq!(blocks.len(), heredocs, "{script}: agent.yaml heredocs");
         for (i, block) in blocks.into_iter().enumerate() {

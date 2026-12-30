@@ -110,4 +110,4 @@ docker-lite:
 
 # Install locally (requires root)
 install:
-	sudo ./scripts/install.sh
+	sudo bash ./get.sh --mode server

@@ -135,7 +135,7 @@
     "retry_max": 3,
     "timeout_ms": 15000
   },
-  "enrollment_endpoint": "https://api.stg.dodo.oppervision.com.br/v1/enroll",
+  "enrollment_endpoint": "https://api.dodo.oppervision.com.br/v1/enroll",
   "env": null,
   "health": {
     "enabled": true,

@@ -32,8 +32,9 @@ pub fn load_from_file(path: &str) -> ConfigResult<LocalAgentConfig> {
 }
 
 /// Read and parse a present config file. A file without any setting (empty,
-/// only comments or document markers, or `{}`) is an error: the defaults point
-/// at staging, and a present file must never start the agent there (HU280 D6).
+/// only comments or document markers, or `{}`) is an error: a present file
+/// must never start the agent on the built-in defaults by accident (HU280 D6;
+/// the defaults pointed at staging then and point at production now).
 fn read_settings(path: &str) -> ConfigResult<LocalAgentConfig> {
     let contents = std::fs::read_to_string(path)?;
     if !has_settings(&contents) {
@@ -465,8 +466,8 @@ mod tests {
 
     #[test]
     fn present_files_without_settings_are_errors() {
-        // HU280 (D6, AC5): the defaults point at staging, so a present file
-        // with no settings must not start the agent there.
+        // HU280 (D6, AC5): a present file with no settings must not start
+        // the agent on the built-in defaults.
         for contents in [
             "",
             "\n\n",

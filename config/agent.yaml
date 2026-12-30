@@ -2,7 +2,7 @@
 # Override values via remote config pull (every 60s).
 
 endpoint:
-  address: "grpc.stg.dodo.oppervision.com.br:443"
+  address: "ingest.dodo.oppervision.com.br:443"
   timeout_ms: 15000
   retry_max: 3
   retry_backoff_ms: 1000
