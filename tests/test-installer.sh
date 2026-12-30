@@ -27,6 +27,49 @@ validate_inputs
 (DODO_ENDPOINT='grpc.example.test'; validate_inputs) >/dev/null 2>&1 && fail 'endpoint without port accepted'
 (parse_args --help) | grep -q -- "--mode server|k8s|dev" || fail "--help does not print usage"
 
+# HU-agent-producao (AC2, AC3, SAC2): production is the only default; staging
+# is opt-in through its gRPC endpoint; any other endpoint needs both values.
+prod_grpc=ingest.dodo.oppervision.com.br:443
+prod_enroll=https://api.dodo.oppervision.com.br/v1/enroll
+[[ "$DEFAULT_GRPC_ENDPOINT" == "$prod_grpc" ]] || fail 'default gRPC endpoint is not production'
+[[ "$DEFAULT_ENROLLMENT_ENDPOINT" == "$prod_enroll" ]] || fail 'default enrollment endpoint is not production'
+# Prompt defaults use the constant, never a literal host.
+grep -nE 'prompt_if_empty DODO_ENDPOINT .*"[a-z]' "$repo/get.sh" | grep -v DEFAULT_GRPC_ENDPOINT \
+  && fail 'a gRPC endpoint prompt has a literal default'
+derived=$(DODO_ENDPOINT=$prod_grpc DODO_ENROLLMENT_ENDPOINT='' DODO_NON_INTERACTIVE=true
+  derive_enrollment_endpoint; printf '%s' "$DODO_ENROLLMENT_ENDPOINT")
+[[ "$derived" == "$prod_enroll" ]] || fail 'production pair not derived'
+derived=$(DODO_ENDPOINT=grpc.dodo-stg.oppervision.com.br:443 DODO_ENROLLMENT_ENDPOINT='' DODO_NON_INTERACTIVE=true
+  derive_enrollment_endpoint; printf '%s' "$DODO_ENROLLMENT_ENDPOINT")
+[[ "$derived" == https://api.dodo-stg.oppervision.com.br/v1/enroll ]] || fail 'staging pair not derived'
+(DODO_ENDPOINT=grpc.example.test:443 DODO_ENROLLMENT_ENDPOINT='' DODO_NON_INTERACTIVE=true
+  derive_enrollment_endpoint) >/dev/null 2>&1 && fail 'custom endpoint derived an enrollment endpoint'
+[[ "$(DODO_ENDPOINT=$prod_grpc DODO_ENROLLMENT_ENDPOINT=$prod_enroll target_environment)" == production ]] \
+  || fail 'production pair not labelled production'
+[[ "$(DODO_ENDPOINT=grpc.dodo-stg.oppervision.com.br:443 \
+  DODO_ENROLLMENT_ENDPOINT=https://api.dodo-stg.oppervision.com.br/v1/enroll target_environment)" == staging ]] \
+  || fail 'staging pair not labelled staging'
+[[ "$(DODO_ENDPOINT=$prod_grpc DODO_ENROLLMENT_ENDPOINT=https://api.example.test/v1/enroll target_environment)" == staging ]] \
+  || fail 'mixed pair labelled production'
+(DODO_ENDPOINT=$prod_grpc DODO_ENROLLMENT_ENDPOINT=$prod_enroll warn_if_not_production) 2>&1 | grep -q . \
+  && fail 'production install printed the staging warning'
+(DODO_ENDPOINT=grpc.dodo-stg.oppervision.com.br:443 \
+  DODO_ENROLLMENT_ENDPOINT=https://api.dodo-stg.oppervision.com.br/v1/enroll warn_if_not_production) 2>&1 \
+  | grep -q 'NOT production' || fail 'staging install did not warn'
+# k8s mode hands Helm the pair and the matching environment label.
+helm_call() {
+  helm() { printf '%s\n' "$@"; }
+  info() { :; }; ok() { :; }
+  DODO_NAMESPACE=dodo DODO_VERSION=latest DODO_TLS_SECRET='' _helm_deploy
+}
+args=$(DODO_ENDPOINT=$prod_grpc DODO_ENROLLMENT_ENDPOINT=$prod_enroll helm_call)
+grep -qx "agent.ingestorEndpoint=$prod_grpc" <<<"$args" || fail 'helm: production gRPC endpoint missing'
+grep -qx "enrollment.endpoint=$prod_enroll" <<<"$args" || fail 'helm: production enrollment endpoint missing'
+grep -qx 'agent.labels.environment=production' <<<"$args" || fail 'helm: production label missing'
+args=$(DODO_ENDPOINT=grpc.dodo-stg.oppervision.com.br:443 \
+  DODO_ENROLLMENT_ENDPOINT=https://api.dodo-stg.oppervision.com.br/v1/enroll helm_call)
+grep -qx 'agent.labels.environment=staging' <<<"$args" || fail 'helm: staging install labelled production'
+
 # Checksum is fail-closed and reads only the hash from the .sha256 file.
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT

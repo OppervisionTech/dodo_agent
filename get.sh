@@ -196,28 +196,41 @@ detect_platform() {
 
 # ─── Enrollment Endpoint Derivation ───────────────────────────────────────────
 
-# Default (live) gRPC endpoint whose enrollment endpoint we can safely infer.
-# gRPC goes to grpc.*, enrollment (HTTPS) to api.* on the same Kong.
-readonly DEFAULT_GRPC_ENDPOINT="grpc.stg.dodo.oppervision.com.br:443"
-readonly DEFAULT_ENROLLMENT_ENDPOINT="https://api.stg.dodo.oppervision.com.br/v1/enroll"
+# Closed table of known endpoint pairs. gRPC goes to one host, enrollment
+# (HTTPS) to another on the same Kong. Production is the only default; staging
+# is opt-in by passing its gRPC endpoint (--endpoint), never by omission.
+# The Rust defaults (crates/agent-config/src/lib.rs) must match the production
+# pair; crates/agent-config/tests/production_defaults.rs checks both, and that
+# no staging host appears anywhere else in the repo.
+readonly PRODUCTION_GRPC_ENDPOINT="ingest.dodo.oppervision.com.br:443"
+readonly PRODUCTION_ENROLLMENT_ENDPOINT="https://api.dodo.oppervision.com.br/v1/enroll"
+readonly STAGING_GRPC_ENDPOINT="grpc.dodo-stg.oppervision.com.br:443"
+readonly STAGING_ENROLLMENT_ENDPOINT="https://api.dodo-stg.oppervision.com.br/v1/enroll"
+readonly DEFAULT_GRPC_ENDPOINT="${PRODUCTION_GRPC_ENDPOINT}"
+readonly DEFAULT_ENROLLMENT_ENDPOINT="${PRODUCTION_ENROLLMENT_ENDPOINT}"
 
 # Populates DODO_ENROLLMENT_ENDPOINT if not already set via --enrollment-endpoint.
 #
 # We deliberately do NOT derive the enrollment host from DODO_ENDPOINT's host in
 # the general case: gRPC ingest and HTTPS enrollment are not guaranteed to share
-# a hostname per environment (e.g. staging uses grpc.staging.oppervision.com.br
-# for gRPC but api.staging.oppervision.com.br for enrollment, to keep ALPN
-# unambiguous between h2/grpcs and https on Kong). Only the known default
-# endpoint is safe to infer automatically.
+# a hostname per environment (production uses ingest.* for gRPC and api.* for
+# enrollment, to keep ALPN unambiguous between h2/grpcs and https on Kong).
+# Only the gRPC endpoints of the known pairs above are safe to infer.
 derive_enrollment_endpoint() {
   if [[ -n "${DODO_ENROLLMENT_ENDPOINT}" ]]; then
     return 0
   fi
 
-  if [[ "${DODO_ENDPOINT}" == "${DEFAULT_GRPC_ENDPOINT}" ]]; then
-    DODO_ENROLLMENT_ENDPOINT="${DEFAULT_ENROLLMENT_ENDPOINT}"
-    return 0
-  fi
+  case "${DODO_ENDPOINT}" in
+    "${PRODUCTION_GRPC_ENDPOINT}")
+      DODO_ENROLLMENT_ENDPOINT="${PRODUCTION_ENROLLMENT_ENDPOINT}"
+      return 0
+      ;;
+    "${STAGING_GRPC_ENDPOINT}")
+      DODO_ENROLLMENT_ENDPOINT="${STAGING_ENROLLMENT_ENDPOINT}"
+      return 0
+      ;;
+  esac
 
   if [[ "${DODO_NON_INTERACTIVE}" == "true" ]]; then
     error "Custom --endpoint '${DODO_ENDPOINT}' has no known matching enrollment endpoint. Pass --enrollment-endpoint explicitly (gRPC ingest and HTTPS enrollment can live on different hostnames per environment)."
@@ -226,6 +239,24 @@ derive_enrollment_endpoint() {
   warn "Custom endpoint detected — enrollment endpoint cannot be safely guessed (gRPC and enrollment hosts can differ per environment)."
   prompt_if_empty DODO_ENROLLMENT_ENDPOINT "Enrollment endpoint (full HTTPS URL, e.g. https://api.example.com/v1/enroll)" ""
   [[ -n "${DODO_ENROLLMENT_ENDPOINT}" ]] || error "Enrollment endpoint is required for a custom --endpoint."
+}
+
+# "production" only for the production pair; anything else (the staging pair or
+# a custom endpoint) is a test environment. Used for the k8s environment label.
+target_environment() {
+  if [[ "${DODO_ENDPOINT}" == "${PRODUCTION_GRPC_ENDPOINT}" \
+     && "${DODO_ENROLLMENT_ENDPOINT}" == "${PRODUCTION_ENROLLMENT_ENDPOINT}" ]]; then
+    printf 'production'
+  else
+    printf 'staging'
+  fi
+}
+
+# Loud notice whenever the install does not target production.
+warn_if_not_production() {
+  if [[ "$(target_environment)" != "production" ]]; then
+    warn "Target is NOT production (${DODO_ENDPOINT}): staging/test environment — do not use with customer data."
+  fi
 }
 
 # ─── Input Prompt Helpers ─────────────────────────────────────────────────────
@@ -830,12 +861,13 @@ server() {
   check_deps_server
 
   prompt_if_empty DODO_API_KEY  "API Key"                          ""                     "true"
-  prompt_if_empty DODO_ENDPOINT "AegisOps gRPC endpoint"          "grpc.stg.dodo.oppervision.com.br:443"
+  prompt_if_empty DODO_ENDPOINT "AegisOps gRPC endpoint"          "${DEFAULT_GRPC_ENDPOINT}"
   prompt_if_empty DODO_VERSION  "Agent version"                   "latest"
 
   [[ -n "${DODO_API_KEY}" ]] || error "API key is required for server mode. Use --api-key or set DODO_API_KEY."
 
   derive_enrollment_endpoint
+  warn_if_not_production
 
   step "Creating system user '${SERVICE_USER}'"
   if ! id "${SERVICE_USER}" &>/dev/null; then
@@ -981,7 +1013,7 @@ _helm_deploy() {
   local helm_args=(
     "--namespace" "${DODO_NAMESPACE}"
     "--set" "agent.ingestorEndpoint=${DODO_ENDPOINT}"
-    "--set" "agent.labels.environment=production"
+    "--set" "agent.labels.environment=$(target_environment)"
     "--wait"
     "--timeout" "120s"
   )
@@ -1022,13 +1054,14 @@ k8s() {
   check_deps_k8s
 
   prompt_if_empty DODO_API_KEY    "API Key"                                ""                     "true"
-  prompt_if_empty DODO_ENDPOINT   "gRPC endpoint"                         "grpc.stg.dodo.oppervision.com.br:443"
+  prompt_if_empty DODO_ENDPOINT   "gRPC endpoint"                         "${DEFAULT_GRPC_ENDPOINT}"
   prompt_if_empty DODO_NAMESPACE  "Kubernetes namespace"                  "dodo"
   prompt_if_empty DODO_TLS_SECRET "Static TLS secret name (leave blank to self-enroll automatically)" ""
 
   [[ -n "${DODO_API_KEY}" ]] || error "API key is required. Use --api-key or set DODO_API_KEY."
 
   derive_enrollment_endpoint
+  warn_if_not_production
 
   local ctx
   ctx="$(kubectl config current-context 2>/dev/null || echo 'unknown')"
