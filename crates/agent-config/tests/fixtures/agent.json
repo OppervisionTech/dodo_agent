@@ -137,12 +137,12 @@
   ],
   "config_pull_interval_seconds": 60,
   "endpoint": {
-    "address": "grpc.stg.dodo.oppervision.com.br:443",
+    "address": "ingest.dodo.oppervision.com.br:443",
     "retry_backoff_ms": 1000,
     "retry_max": 3,
     "timeout_ms": 15000
   },
-  "enrollment_endpoint": "https://api.stg.dodo.oppervision.com.br/v1/enroll",
+  "enrollment_endpoint": "https://api.dodo.oppervision.com.br/v1/enroll",
   "env": null,
   "health": {
     "enabled": true,
